@@ -20,6 +20,7 @@ import {
 } from './api';
 import { clearFirestoreSyncCache, syncUserAndWorkspaceToFirestore } from './firestoreService';
 import { aiEmployeeService } from './aiEmployeeService';
+import { clearGmailToken } from './gmailService';
 
 const CURRENT_USER_STORAGE_KEY = 'churnshield_auth_current_user';
 const SESSIONS_STORAGE_KEY = 'churnshield_auth_sessions';
@@ -253,6 +254,7 @@ class AuthService {
       onAuthStateChanged(fbAuth, async (fbUser: FbUser | null) => {
         if (!fbUser) {
           clearFirestoreSyncCache();
+          clearGmailToken();
           return;
         }
         if (this.oauthInProgress) {
@@ -938,6 +940,7 @@ class AuthService {
 
     setStoredAuthToken(null);
     clearFirestoreSyncCache();
+    clearGmailToken();
     aiEmployeeService.clearWorkspaceState();
     this.currentUser = null;
     this.persistCurrentUser();

@@ -11,7 +11,9 @@ import {
   Gift,
   Clock,
   AlertCircle,
-  ShieldCheck
+  ShieldCheck,
+  Plug,
+  Activity
 } from 'lucide-react';
 import { authService } from '../services/authService';
 
@@ -75,6 +77,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: FileText,
       badge: 'Daily',
       badgeColor: 'bg-gray-100 text-gray-700'
+    },
+    {
+      id: 'integrations',
+      label: 'Integrations',
+      icon: Plug,
+      badge: null
+    },
+    {
+      id: 'usage-intelligence',
+      label: 'Usage Intelligence',
+      icon: Activity,
+      badge: null
     },
     {
       id: 'billing',

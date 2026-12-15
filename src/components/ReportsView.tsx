@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { aiEmployeeService } from '../services/aiEmployeeService';
 import { isCriticalRiskScore } from '../config/riskThresholds';
+import { assessCustomerTelemetry, summarizePortfolioTelemetry } from '../utils/telemetryCompleteness';
 
 interface ReportsViewProps {
   customers: Customer[];
@@ -41,6 +42,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   }, []);
 
   const activeReport = reports[selectedReportIndex] || null;
+  const telemetrySummary = summarizePortfolioTelemetry(customers);
 
   const handleSendOwnerDigest = async () => {
     setIsSendingOwnerDigest(true);
@@ -151,7 +153,9 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             <div className="p-3 bg-orange-50/50 rounded-xl border border-orange-100">
               <span className="text-orange-700 text-[11px] block">Revenue at Risk</span>
               <strong className="text-base font-extrabold text-orange-600 font-mono mt-0.5 block">
-                {formatCurrency(activeReport.revenueAtRisk)}
+                {telemetrySummary.hasMrrValues || activeReport.revenueAtRisk > 0
+                  ? formatCurrency(activeReport.revenueAtRisk)
+                  : 'Not connected'}
               </strong>
             </div>
 
@@ -210,7 +214,9 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                         Score {p.riskScore}
                       </span>
                       <span className="font-mono text-gray-700 font-semibold">
-                        {formatCurrency(p.revenueAtRisk)} MRR
+                        {assessCustomerTelemetry(p.customer).hasBillingData || p.revenueAtRisk > 0
+                          ? `${formatCurrency(p.revenueAtRisk)} MRR`
+                          : 'MRR not connected'}
                       </span>
                     </div>
 

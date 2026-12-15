@@ -12,6 +12,7 @@ import { DashboardView } from './components/DashboardView';
 import { CustomerTableView } from './components/CustomerTableView';
 import { RetentionPlaybooksView } from './components/RetentionPlaybooksView';
 import { DataIntegrationView } from './components/DataIntegrationView';
+import { UsageIntelligenceView } from './components/UsageIntelligenceView';
 import { AnalyticsView } from './components/AnalyticsView';
 import { RoiCalculatorView } from './components/RoiCalculatorView';
 import { DailyAlertsView } from './components/DailyAlertsView';
@@ -119,7 +120,13 @@ function getRouteMetadata(view: string): { title: string; description: string; i
     case 'integrations':
       return {
         title: 'Data Integrations & CSV Import | Churnveda',
-        description: 'Connect telemetry from Razorpay, Mixpanel, Intercom, or import CSV.',
+        description: 'Connect telemetry from Stripe, Razorpay, PostHog, Mixpanel, Amplitude, GA4, Clarity, or import CSV.',
+        isPrivate: true
+      };
+    case 'usage-intelligence':
+      return {
+        title: 'Customer Usage Intelligence | Churnveda',
+        description: 'Feature adoption, customer engagement trends, declining workflows, and website UX friction signals.',
         isPrivate: true
       };
     case 'pricing':
@@ -282,6 +289,9 @@ function parseRouteHash(hashString: string): { view: string; params: Record<stri
   if (resolvedView === 'billing/verify' || resolvedView === 'billing-verify') {
     resolvedView = 'billing_verify';
   }
+  if (resolvedView === 'settings/integrations' || resolvedView === 'settings/channels') {
+    resolvedView = 'integrations';
+  }
   return { view: resolvedView, params };
 }
 
@@ -413,6 +423,7 @@ export default function App() {
   const [isAiLoading, setIsAiLoading] = useState<boolean>(false);
   const [isBatchAnalyzing, setIsBatchAnalyzing] = useState<boolean>(false);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [stripeCallbackError, setStripeCallbackError] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<{ text: string; type: 'success' | 'info' | 'error' } | null>(null);
 
   const showToast = useCallback((text: string, type: 'success' | 'info' | 'error' = 'success') => {
@@ -436,7 +447,13 @@ export default function App() {
       const planTier = currentUser?.plan || currentUser?.selectedPlan || 'growth';
       const planEdition = currentUser?.planEdition;
       const topLimit = getPlanLimits(planTier, planEdition).topAtRiskCustomers;
-      const res = await aiEmployeeService.runScan(allCustomers, currentUser?.email, planTier, planEdition);
+      const res = await aiEmployeeService.runScan(
+        allCustomers,
+        currentUser?.email,
+        planTier,
+        planEdition,
+        currentUser?.name || undefined
+      );
       setTop5Priorities(res.top5);
       setRetentionMessages(res.messages);
       showToast(`Scan complete. Analyzed ${allCustomers.length} customers, prepared today's Top ${topLimit}.`, 'success');
@@ -445,14 +462,14 @@ export default function App() {
     } finally {
       setIsScanning(false);
     }
-  }, [allCustomers, currentUser?.email, currentUser?.plan, currentUser?.planEdition, currentUser?.selectedPlan, showToast]);
+  }, [allCustomers, currentUser?.email, currentUser?.name, currentUser?.plan, currentUser?.planEdition, currentUser?.selectedPlan, showToast]);
 
   // Message approval action
   const handleApproveMessage = useCallback(async (msgId: string) => {
     try {
       await aiEmployeeService.approveMessage(msgId);
       setRetentionMessages(aiEmployeeService.getMessages());
-      showToast('Message approved. Now ready to send.', 'success');
+      showToast('Message approved. Ready for delivery via authorized channel.', 'success');
     } catch (err) {
       showToast('Failed to approve message', 'error');
     }
@@ -464,10 +481,16 @@ export default function App() {
       const settings = aiEmployeeService.getSettings();
       const planTier = currentUser?.plan || currentUser?.selectedPlan || 'growth';
       const topLimit = getPlanLimits(planTier, currentUser?.planEdition).topAtRiskCustomers;
-      const priorities = identifyTop5Priorities(allCustomers, settings.messageTone, retentionMessages, topLimit);
+      const priorities = identifyTop5Priorities(
+        allCustomers,
+        settings.messageTone,
+        retentionMessages,
+        topLimit,
+        currentUser?.name || undefined
+      );
       setTop5Priorities(priorities);
     }
-  }, [allCustomers, currentUser?.plan, currentUser?.planEdition, currentUser?.selectedPlan, retentionMessages, top5Priorities.length]);
+  }, [allCustomers, currentUser?.name, currentUser?.plan, currentUser?.planEdition, currentUser?.selectedPlan, retentionMessages, top5Priorities.length]);
 
   // Keep messages synced with aiEmployeeService
   useEffect(() => {
@@ -505,7 +528,12 @@ export default function App() {
 
   // Synchronize hash with activeView
   const handleNavigate = useCallback((view: string, params?: Record<string, string>) => {
-    const normalizedView = view === 'billing/verify' || view === 'billing-verify' ? 'billing_verify' : view;
+    const normalizedView =
+      view === 'billing/verify' || view === 'billing-verify'
+        ? 'billing_verify'
+        : view === 'settings/integrations' || view === 'settings/channels'
+        ? 'integrations'
+        : view;
     setActiveView(normalizedView);
     setRouteParams(params || {});
     const query = params && Object.keys(params).length > 0
@@ -652,6 +680,66 @@ export default function App() {
     loadAlerts();
   }, [currentUser?.id, currentUser?.workspaceId, refreshWorkspaceCustomers, loadIntegrations, loadAlerts]);
 
+  // Auto-open onboarding cleanly for newly signed-up or empty workspaces that haven't dismissed/completed setup yet
+  useEffect(() => {
+    if (!authInitialized || !currentUser || customerStore.loading) return;
+    const isTrialingOrActive = currentUser.billingStatus === 'trialing' || currentUser.billingStatus === 'active';
+    if (!isTrialingOrActive) return;
+    if (['login', 'signup', '2fa-prompt', 'forgot-password', 'reset-password', 'billing_verify', 'billing/verify', 'success'].includes(activeView)) {
+      return;
+    }
+    const wsKey = `churnveda_onboarding_done_${currentUser.workspaceId || currentUser.id}`;
+    const alreadyCompleted = typeof localStorage !== 'undefined' && localStorage.getItem(wsKey) === 'true';
+    if (!alreadyCompleted && allCustomers.length === 0 && !routeParams.stripe_connected && !routeParams.stripe_error) {
+      setShowOnboarding(true);
+    }
+  }, [
+    authInitialized,
+    currentUser,
+    customerStore.loading,
+    allCustomers.length,
+    activeView,
+    routeParams.stripe_connected,
+    routeParams.stripe_error
+  ]);
+
+  // Handle Stripe OAuth callback parameters when redirected back from Stripe Connect
+  useEffect(() => {
+    if (!currentUser) return;
+    if (routeParams.stripe_connected === 'true') {
+      setStripeCallbackError(null);
+      setActiveView('integrations');
+      loadIntegrations();
+      refreshWorkspaceCustomers();
+      const acctLabel = routeParams.stripe_account ? ` (${routeParams.stripe_account})` : '';
+      showToast(`Stripe account${acctLabel} connected and initial sync started.`, 'success');
+      try {
+        window.history.replaceState(null, '', '/integrations');
+      } catch {
+        // ignore sandboxed iframe URL restriction
+      }
+      setRouteParams({});
+    } else if (routeParams.stripe_error) {
+      setStripeCallbackError(routeParams.stripe_error);
+      setActiveView('integrations');
+      showToast(routeParams.stripe_error, 'error');
+      try {
+        window.history.replaceState(null, '', '/integrations');
+      } catch {
+        // ignore sandboxed iframe URL restriction
+      }
+      setRouteParams({});
+    }
+  }, [
+    currentUser,
+    routeParams.stripe_connected,
+    routeParams.stripe_account,
+    routeParams.stripe_error,
+    loadIntegrations,
+    refreshWorkspaceCustomers,
+    showToast
+  ]);
+
   // Handle Search
   const handleSearchChange = (val: string) => {
     setSearchValue(val);
@@ -761,10 +849,10 @@ export default function App() {
       await customerStore.recordOutcome(data);
       const targetCust = allCustomers.find((c) => c.id === data.customerId);
       const customerName = targetCust?.company_name || targetCust?.name || 'Customer';
-      const mrrValue = data.mrrProtected ?? targetCust?.mrr ?? 1200;
+      const mrrValue = data.mrrProtected ?? targetCust?.mrr ?? 0;
 
       if (data.status === 'recovered') {
-        showToast(`🎉 Protected $${mrrValue.toLocaleString('en-US')} MRR for ${customerName}! Logged to closed-loop analytics.`, 'success');
+        showToast(`Protected $${mrrValue.toLocaleString('en-US')} MRR for ${customerName}. Logged to outcome analytics.`, 'success');
       } else {
         showToast(`Attribution logged: ${data.churnReason || 'Churn'} recorded for ${customerName}. Recalibrating health weights.`, 'info');
       }
@@ -795,9 +883,9 @@ export default function App() {
       const res = await apiService.syncAllIntegrations();
       setIntegrations(res.integrations);
       await customerStore.refreshCustomerData();
-      showToast('All data integrations synced successfully! Models refreshed.');
-    } catch (err) {
-      showToast('Sync failed', 'error');
+      showToast('Connected integrations synced successfully! Models refreshed.');
+    } catch (err: any) {
+      showToast(err?.message || 'Sync failed', 'error');
     } finally {
       setIsSyncing(false);
     }
@@ -811,25 +899,14 @@ export default function App() {
       setIntegrations((prev) => prev.map((item) => (item.id === id ? res.integration : item)));
       await customerStore.refreshCustomerData();
       showToast(`Synced ${res.integration.name} (${res.integration.syncedRecordsCount} records).`);
-    } catch (err) {
-      showToast('Sync failed', 'error');
+    } catch (err: any) {
+      showToast(err?.message || 'Sync failed', 'error');
     } finally {
       setIsSyncing(false);
     }
   };
 
-  // Toggle Integration
-  const handleToggleIntegration = async (id: string, enabled: boolean) => {
-    try {
-      const res = await apiService.toggleIntegration(id, enabled);
-      setIntegrations((prev) => prev.map((item) => (item.id === id ? res.integration : item)));
-      showToast(`${res.integration.name} is now ${enabled ? 'Connected' : 'Disconnected'}`);
-    } catch (err) {
-      showToast('Failed to update integration state', 'error');
-    }
-  };
-
-  // Import custom CSV, PDF, or mock JSON customers
+  // Import custom CSV, PDF, or mapped customer records
   const handleImportCustomers = async (payload: {
     rawCsv?: string;
     rawPdfBase64?: string;
@@ -839,16 +916,18 @@ export default function App() {
     deduplicationMode?: 'overwrite' | 'skip';
     validateOnly?: boolean;
     importValidOnly?: boolean;
+    columnMapping?: Record<string, string>;
   }) => {
     const res = await customerStore.importCustomers(payload);
-    showToast('Customer dataset successfully refreshed!', 'success');
+    if (!payload.validateOnly) {
+      showToast('Customer dataset successfully refreshed!', 'success');
+    }
     return res;
   };
 
   // Send Test Digest
   const handleSendTestDigest = async (email: string, slackWebhook?: string) => {
     const res = await apiService.sendTestAlert(email, slackWebhook);
-    showToast('Dispatched morning test digest via email & webhook!');
     return res;
   };
 
@@ -941,6 +1020,7 @@ export default function App() {
     'settings/governance',
     'security-settings',
     'integrations',
+    'usage-intelligence',
     'admin'
   ].includes(activeView);
 
@@ -996,30 +1076,29 @@ export default function App() {
         readyMessagesCount={retentionMessages.filter(m => m.status === 'ready').length}
       />
 
-      {/* Demo Sandbox Alert Banner */}
-      {!dismissDemoBanner && !isAuthView && (
+      {/* Sample Sandbox Alert Banner — shown ONLY when sample/demo records are actually present */}
+      {allCustomers.some((c) => c.isDemo === true || c.is_demo_data === true) && !dismissDemoBanner && !isAuthView && (
         <div className="bg-gradient-to-r from-amber-50 via-orange-50 to-amber-50 border-b border-amber-200/90 px-4 py-2.5 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3 shadow-2xs">
           <div className="flex items-center gap-2">
             <span className="px-2 py-0.5 rounded-md bg-amber-200/90 font-black text-[10px] uppercase tracking-wider text-amber-950 border border-amber-300">
-              Demo Sandbox Active
+              Sample Sandbox Active
             </span>
             <span className="font-medium text-amber-900">
-              Operating on sample B2B SaaS accounts (Indian SaaS & global cohorts). Real client data is logically isolated.
+              Your workspace currently includes sample sandbox accounts. Real imported or Stripe-synced records remain separate.
             </span>
           </div>
           <div className="flex items-center gap-2">
             <button
-              onClick={() => setShowOnboarding(true)}
-              className="px-2.5 py-1 bg-amber-900 hover:bg-amber-800 text-white rounded-lg font-bold text-[11px] transition-colors shadow-2xs cursor-pointer flex items-center gap-1.5"
+              onClick={handleClearDemoData}
+              className="px-2.5 py-1 bg-amber-900 hover:bg-amber-800 text-white rounded-lg font-bold text-[11px] transition-colors shadow-2xs cursor-pointer"
             >
-              <Sparkles className="w-3 h-3 text-amber-200" />
-              <span>4-Step Setup Flow</span>
+              Clear Sample Data
             </button>
             <button
               onClick={() => handleNavigate('integrations')}
               className="px-2.5 py-1 bg-white hover:bg-amber-100/60 border border-amber-300 text-amber-900 rounded-lg font-semibold text-[11px] transition-colors cursor-pointer"
             >
-              Connect Real APIs
+              Connect Billing / Import CSV
             </button>
             <button
               onClick={() => setDismissDemoBanner(true)}
@@ -1143,13 +1222,15 @@ export default function App() {
 
           {/* Main Content Area */}
           <main className="flex-1 p-3 sm:p-6 lg:p-8 overflow-y-auto max-w-7xl mx-auto w-full min-w-0">
-            {/* Mobile Tab Bar (Strict 7 MVP Items) */}
+            {/* Mobile Tab Bar */}
             <div className="lg:hidden flex items-center gap-2 overflow-x-auto pb-3 mb-4 scrollbar-none text-xs font-semibold">
               {[
                 { id: 'home', label: 'Home' },
                 { id: 'customers', label: `Customers (${allCustomers.length})` },
                 { id: 'ai-employee', label: 'AI Employee' },
                 { id: 'messages', label: `Messages (${retentionMessages.filter(m => m.status === 'ready').length})` },
+                { id: 'integrations', label: 'Integrations' },
+                { id: 'usage-intelligence', label: 'Usage Intel' },
                 { id: 'reports', label: 'Reports' },
                 { id: 'billing', label: 'Billing' },
                 { id: 'settings', label: 'Settings' },
@@ -1201,6 +1282,8 @@ export default function App() {
             {activeView === 'alerts' && (
               <DailyAlertsView
                 alerts={alerts}
+                customers={allCustomers}
+                currentUserEmail={currentUser?.email || ''}
                 onOpenCustomer={(id) => setSelectedCustomerId(id)}
                 onSendTestDigest={handleSendTestDigest}
                 onShowToast={showToast}
@@ -1246,7 +1329,7 @@ export default function App() {
                   </div>
                   <div className="flex items-center gap-2">
                     <button
-                      onClick={() => handleNavigate('integrations')}
+                      onClick={() => handleNavigate('integrations', { tab: 'import' })}
                       className="px-3.5 py-2 bg-blue-900 hover:bg-blue-800 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
                     >
                       <UploadCloud className="w-3.5 h-3.5" />
@@ -1349,28 +1432,33 @@ export default function App() {
               />
             )}
 
-            {/* CSV / Data Import Page (Accessible via "Import CSV" button) */}
+            {/* Dedicated Integrations Hub */}
             {activeView === 'integrations' && (
-              <div className="space-y-4">
-                <div className="flex items-center justify-between">
-                  <button
-                    onClick={() => handleNavigate('customers')}
-                    className="text-xs font-semibold text-blue-900 hover:underline flex items-center gap-1 cursor-pointer"
-                  >
-                    ← Back to Customers
-                  </button>
-                </div>
-                <DataIntegrationView
-                  integrations={integrations}
-                  onSyncAll={handleSyncAll}
-                  onSyncOne={handleSyncOne}
-                  onToggleIntegration={handleToggleIntegration}
-                  onImportCustomers={handleImportCustomers}
-                  isSyncing={isSyncing}
-                  onNavigate={handleNavigate}
-                  onShowToast={showToast}
-                />
-              </div>
+              <DataIntegrationView
+                integrations={integrations}
+                workspaceId={currentUser?.workspaceId}
+                onSyncAll={handleSyncAll}
+                onSyncOne={handleSyncOne}
+                onRefreshIntegrations={loadIntegrations}
+                onRefreshCustomers={refreshWorkspaceCustomers}
+                onImportCustomers={handleImportCustomers}
+                isSyncing={isSyncing}
+                onNavigate={handleNavigate}
+                onShowToast={showToast}
+                initialSection={routeParams.tab === 'import' ? 'import' : 'catalog'}
+                stripeCallbackError={stripeCallbackError}
+              />
+            )}
+
+            {/* Customer Usage Intelligence Dashboard */}
+            {activeView === 'usage-intelligence' && (
+              <UsageIntelligenceView
+                customers={allCustomers}
+                onNavigate={handleNavigate}
+                onSelectCustomer={(cust) => setSelectedCustomerId(cust.id)}
+                onCustomersUpdated={refreshWorkspaceCustomers}
+                onShowToast={showToast}
+              />
             )}
 
             {/* Settings Views: 2FA, Active Sessions, and Governance */}
@@ -1433,19 +1521,37 @@ export default function App() {
         />
       )}
 
-      {/* 4-Step Retention OS First-Value Onboarding Modal */}
+      {/* Customer Onboarding Wizard */}
       <OnboardingModal
         isOpen={showOnboarding}
         currentUser={currentUser}
-        onClose={() => setShowOnboarding(false)}
-        onComplete={() => {
+        onUpdateUserProfile={(partial) => {
+          setCurrentUser((prev) => (prev ? { ...prev, ...partial } : prev));
+        }}
+        onClose={() => {
+          if (currentUser && typeof localStorage !== 'undefined') {
+            localStorage.setItem(`churnveda_onboarding_done_${currentUser.workspaceId || currentUser.id}`, 'true');
+          }
           setShowOnboarding(false);
-          handleNavigate('action-queue');
-          showToast('First-value onboarding complete! First retention action queue unlocked.', 'success');
+        }}
+        onComplete={() => {
+          if (currentUser && typeof localStorage !== 'undefined') {
+            localStorage.setItem(`churnveda_onboarding_done_${currentUser.workspaceId || currentUser.id}`, 'true');
+          }
+          setShowOnboarding(false);
+          handleNavigate('home');
+          showToast('Workspace setup complete.', 'success');
+        }}
+        onOpenIntegrations={(tab) => {
+          if (currentUser && typeof localStorage !== 'undefined') {
+            localStorage.setItem(`churnveda_onboarding_done_${currentUser.workspaceId || currentUser.id}`, 'true');
+          }
+          handleNavigate('integrations', tab === 'import' ? { tab: 'import' } : undefined);
         }}
         onLoadDemoData={async () => {
-          await customerStore.refreshCustomerData();
-          showToast('Loaded 50 curated SaaS B2B retention records!', 'success');
+          const count = await customerStore.loadDemoData();
+          showToast(`Loaded ${count} isolated sample sandbox account(s).`, 'success');
+          return count;
         }}
         onImportCsv={async (file: File) => {
           const text = await file.text();
@@ -1453,15 +1559,20 @@ export default function App() {
             rawCsv: text,
             fileType: 'csv',
             fileName: file.name,
-            deduplicationMode: 'overwrite'
+            deduplicationMode: 'overwrite',
+            importValidOnly: true
           });
-          showToast(`Successfully imported ${file.name}!`, 'success');
+          showToast(`Imported ${file.name}.`, 'success');
         }}
-        onFirstActionTaken={(cust) => {
-          handleMarkSaved(cust.id);
+        onRunRealAnalysis={async () => {
+          await customerStore.batchScoreCustomers();
+          await handleRunScan();
         }}
-        topCustomer={allCustomers.find((c) => c.riskCategory === 'Critical') || allCustomers[0] || null}
+        onInspectCustomer={(cust) => setSelectedCustomerId(cust.id)}
+        onGoToMessages={() => handleNavigate('messages')}
         customers={allCustomers}
+        top5Priorities={top5Priorities}
+        retentionMessages={retentionMessages}
       />
 
       {/* Cookie Consent Banner (Explicit choices & blocks non-essential cookies) */}

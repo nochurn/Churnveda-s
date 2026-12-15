@@ -9,27 +9,21 @@ import {
   Lock,
   Mail,
   Sparkles,
-  Globe,
-  MessageSquare,
-  Smartphone,
-  RefreshCw,
-  AlertTriangle,
-  CheckCircle2,
-  XCircle,
   Trash2,
   Download,
   User,
   Building2,
   CreditCard,
   Laptop,
-  ArrowRight
+  ArrowRight,
+  AlertTriangle
 } from 'lucide-react';
 import { aiEmployeeService } from '../services/aiEmployeeService';
-import { apiService, OutboundStatusResponse, TestOutboundConfigResponse } from '../services/api';
+import { apiService } from '../services/api';
 import { auth as firebaseAuth, db as firestoreDb } from '../lib/firebaseClient';
 import { deleteDoc, doc } from 'firebase/firestore';
 
-type SettingsTab = 'profile' | 'employee' | 'notifications' | 'integrations' | 'security';
+type SettingsTab = 'profile' | 'employee' | 'notifications' | 'security';
 
 interface SettingsViewProps {
   currentUser: UserProfile | null;
@@ -53,12 +47,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     settings.ownerNotificationEmail || currentUser?.email || ''
   );
   const [isSaving, setIsSaving] = useState<boolean>(false);
-
-  // Outbound Integrations State
-  const [outboundStatus, setOutboundStatus] = useState<OutboundStatusResponse | null>(null);
-  const [isLoadingStatus, setIsLoadingStatus] = useState<boolean>(false);
-  const [testingChannel, setTestingChannel] = useState<'whatsapp' | 'email' | null>(null);
-  const [testResult, setTestResult] = useState<TestOutboundConfigResponse | null>(null);
 
   // Self-Serve Account Deletion State
   const [showDeleteModal, setShowDeleteModal] = useState<boolean>(false);
@@ -117,43 +105,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const loadOutboundStatus = async () => {
-    setIsLoadingStatus(true);
-    try {
-      const data = await apiService.fetchOutboundStatus();
-      setOutboundStatus(data);
-    } catch {
-      // ignore background status fetch failure
-    } finally {
-      setIsLoadingStatus(false);
-    }
-  };
-
-  useEffect(() => {
-    loadOutboundStatus();
-  }, []);
-
-  const handleTestChannel = async (channel: 'whatsapp' | 'email') => {
-    setTestingChannel(channel);
-    setTestResult(null);
-    try {
-      const res = await apiService.testOutboundConfig(channel);
-      setTestResult(res);
-      if (res.verified) {
-        onShowToast(`Connection verified: ${res.message}`, 'success');
-      } else if (res.status === 'not_configured') {
-        onShowToast(`${channel === 'whatsapp' ? 'WhatsApp' : 'Email'} delivery is not enabled yet.`, 'info');
-      } else {
-        onShowToast(res.message, 'error');
-      }
-      loadOutboundStatus();
-    } catch (err: any) {
-      onShowToast(`Verification failed: ${err.message}`, 'error');
-    } finally {
-      setTestingChannel(null);
-    }
-  };
-
   const handleUpdate = async <K extends keyof AiEmployeeSettings>(key: K, value: AiEmployeeSettings[K]) => {
     const next = { ...settings, [key]: value };
     setSettings(next);
@@ -197,7 +148,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <span>Settings</span>
           </h1>
           <p className="text-xs text-gray-600 mt-0.5">
-            Manage your profile, workspace preferences, notifications, connected channels, billing, and account security.
+            Manage your profile, workspace preferences, notifications, and account security.
           </p>
         </div>
 
@@ -239,16 +190,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         >
           <Bell className="w-3.5 h-3.5" />
           <span>Notifications</span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab('integrations')}
-          className={`px-4 py-2 rounded-xl transition-colors flex items-center gap-2 cursor-pointer ${
-            activeTab === 'integrations' ? 'bg-blue-900 text-white shadow-xs' : 'text-gray-600 hover:bg-gray-100'
-          }`}
-        >
-          <MessageSquare className="w-3.5 h-3.5" />
-          <span>Connected Channels</span>
         </button>
 
         <button
@@ -493,202 +434,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       )}
 
-      {/* TAB 3: CONNECTED CHANNELS (WhatsApp & Email) */}
-      {activeTab === 'integrations' && (
-        <div className="space-y-6">
-          <div className="bg-white rounded-2xl border border-gray-200 p-6 shadow-xs space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-gray-100 pb-4">
-              <div>
-                <h3 className="font-bold text-base text-gray-900 flex items-center gap-2">
-                  <Globe className="w-5 h-5 text-blue-900" />
-                  <span>Outbound Messaging Channels</span>
-                </h3>
-                <p className="text-xs text-gray-500 mt-0.5">
-                  View delivery availability and verify connections for approved retention outreach.
-                </p>
-              </div>
-
-              <button
-                type="button"
-                onClick={loadOutboundStatus}
-                disabled={isLoadingStatus}
-                className="px-3 py-1.5 bg-gray-50 hover:bg-gray-100 text-gray-700 border border-gray-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isLoadingStatus ? 'animate-spin' : ''}`} />
-                <span>Refresh Status</span>
-              </button>
-            </div>
-
-            {/* Test result announcement banner */}
-            {testResult && (
-              <div
-                className={`p-4 rounded-xl border text-xs flex items-start gap-3 animate-in fade-in duration-200 ${
-                  testResult.verified
-                    ? 'bg-emerald-50/80 border-emerald-200 text-emerald-950'
-                    : testResult.status === 'not_configured'
-                    ? 'bg-amber-50/80 border-amber-200 text-amber-950'
-                    : 'bg-red-50/80 border-red-200 text-red-950'
-                }`}
-              >
-                {testResult.verified ? (
-                  <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
-                ) : testResult.status === 'not_configured' ? (
-                  <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
-                ) : (
-                  <XCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
-                )}
-                <div className="space-y-1 flex-1">
-                  <div className="flex items-center justify-between">
-                    <strong className="font-bold">
-                      {testResult.verified
-                        ? 'Channel Verified'
-                        : testResult.status === 'not_configured'
-                        ? 'Not Enabled'
-                        : 'Verification Issue'}
-                    </strong>
-                    <span className="text-[10px] font-medium uppercase bg-white/70 px-2 py-0.5 rounded border border-current">
-                      No Customer Messages Sent
-                    </span>
-                  </div>
-                  <p className="leading-relaxed">{testResult.message}</p>
-                  {testResult.safeDetails && <p className="text-[11px] opacity-80">{testResult.safeDetails}</p>}
-                </div>
-              </div>
-            )}
-
-            {/* Channel Cards Grid */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 pt-2">
-              {/* WhatsApp Card */}
-              <div className="bg-gray-50/60 rounded-xl border border-gray-200 p-5 space-y-4 flex flex-col justify-between">
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2.5">
-                      <div className="w-9 h-9 rounded-xl bg-emerald-100 border border-emerald-200 text-emerald-800 flex items-center justify-center">
-                        <Smartphone className="w-5 h-5" />
-                      </div>
-                      <div>
-                        <h4 className="font-bold text-sm text-gray-900">WhatsApp Business</h4>
-                        <span className="text-[11px] text-gray-500">Direct customer messaging</span>
-                      </div>
-                    </div>
-
-                    <span
-                      className={`px-2.5 py-1 rounded-full text-xs font-bold flex items-center gap-1.5 ${
-                        outboundStatus?.whatsapp.status === 'connected'
-                          ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
-                          : outboundStatus?.whatsapp.status === 'error'
-                          ? 'bg-red-100 text-red-800 border border-red-200'
-                          : 'bg-amber-100 text-amber-800 border border-amber-200'
-                      }`}
-                    >
-                      <span
-                        className={`w-2 h-2 rounded-full ${
-                          outboundStatus?.whatsapp.status === 'connected'
-                            ? 'bg-emerald-600'
-                            : outboundStatus?.whatsapp.status === 'error'
-                            ? 'bg-red-600'
-                            : 'bg-amber-500'
-                        }`}
-                      />
-                      <span>
-                        {outboundStatus?.whatsapp.status === 'connected'
-                          ? 'Connected'
-                          : outboundStatus?.whatsapp.status === 'error'
-                          ? 'Attention Needed'
-                          : 'Not Enabled'}
-                      </span>
-                    </span>
-                  </div>
-
-                  <p className="text-xs text-gray-600 leading-relaxed">
-                    Delivers approved, personalized check-in messages directly to churn-risk customer phone numbers.
-                  </p>
-                </div>
-
-                <div className="pt-3 border-t border-gray-200/80 flex items-center justify-between gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handleTestChannel('whatsapp')}
-                    disabled={testingChannel === 'whatsapp'}
-                    className="px-3.5 py-2 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white rounded-xl text-xs font-bold transition-colors flex items-center gap-1.5 shadow-2xs cursor-pointer"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${testingChannel === 'whatsapp' ? 'animate-spin' : ''}`} />
-                    <span>{testingChannel === 'whatsapp' ? 'Checking...' : 'Verify Connection'}</span>
-                  </button>
-                  <span className="text-[10px] text-gray-500 italic">No customer message sent</span>
-                </div>
-              </div>
-
-              {/* Email Card */}
-              <div className="bg-gray-50/60 rounded-xl border border-gray-200 p-5 space-y-4 flex flex-col justify-between">
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2.5">
-                      <div className="w-9 h-9 rounded-xl bg-blue-100 border border-blue-200 text-blue-900 flex items-center justify-center">
-                        <Mail className="w-5 h-5" />
-                      </div>
-                      <div>
-                        <h4 className="font-bold text-sm text-gray-900">Email Outreach</h4>
-                        <span className="text-[11px] text-gray-500">
-                          {outboundStatus?.email.configured && outboundStatus.email.fromEmail
-                            ? `Sending as ${outboundStatus.email.fromEmail}`
-                            : 'Founder retention emails'}
-                        </span>
-                      </div>
-                    </div>
-
-                    <span
-                      className={`px-2.5 py-1 rounded-full text-xs font-bold flex items-center gap-1.5 ${
-                        outboundStatus?.email.status === 'connected'
-                          ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
-                          : outboundStatus?.email.status === 'error'
-                          ? 'bg-red-100 text-red-800 border border-red-200'
-                          : 'bg-amber-100 text-amber-800 border border-amber-200'
-                      }`}
-                    >
-                      <span
-                        className={`w-2 h-2 rounded-full ${
-                          outboundStatus?.email.status === 'connected'
-                            ? 'bg-emerald-600'
-                            : outboundStatus?.email.status === 'error'
-                            ? 'bg-red-600'
-                            : 'bg-amber-500'
-                        }`}
-                      />
-                      <span>
-                        {outboundStatus?.email.status === 'connected'
-                          ? 'Connected'
-                          : outboundStatus?.email.status === 'error'
-                          ? 'Attention Needed'
-                          : 'Not Enabled'}
-                      </span>
-                    </span>
-                  </div>
-
-                  <p className="text-xs text-gray-600 leading-relaxed">
-                    Sends founder-style check-in emails with personalized talking points and retention offers after your approval.
-                  </p>
-                </div>
-
-                <div className="pt-3 border-t border-gray-200/80 flex items-center justify-between gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handleTestChannel('email')}
-                    disabled={testingChannel === 'email'}
-                    className="px-3.5 py-2 bg-blue-900 hover:bg-blue-800 disabled:opacity-50 text-white rounded-xl text-xs font-bold transition-colors flex items-center gap-1.5 shadow-2xs cursor-pointer"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${testingChannel === 'email' ? 'animate-spin' : ''}`} />
-                    <span>{testingChannel === 'email' ? 'Checking...' : 'Verify Connection'}</span>
-                  </button>
-                  <span className="text-[10px] text-gray-500 italic">No customer message sent</span>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* TAB 4: ACCOUNT SECURITY */}
+      {/* TAB 3: ACCOUNT SECURITY */}
       {activeTab === 'security' && (
         <div className="bg-white rounded-2xl border border-gray-200 p-6 shadow-xs space-y-5">
           <div className="border-b border-gray-100 pb-3">

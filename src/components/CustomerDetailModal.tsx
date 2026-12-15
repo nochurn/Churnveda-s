@@ -32,6 +32,7 @@ import { generatePlainEnglishRiskExplanation } from '../utils/aiEmployeeEngine';
 import { aiEmployeeService } from '../services/aiEmployeeService';
 import { authService } from '../services/authService';
 import { isAtRiskScore } from '../config/riskThresholds';
+import { assessCustomerTelemetry } from '../utils/telemetryCompleteness';
 
 interface CustomerDetailModalProps {
   customer: Customer | null;
@@ -73,6 +74,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
 
   const riskClasses = getRiskColorClass(customer.riskCategory);
   const plainEnglishRisk = generatePlainEnglishRiskExplanation(customer);
+  const telemetry = assessCustomerTelemetry(customer);
 
   // Retrieve any active message from aiEmployeeService for this customer
   const existingMessages = aiEmployeeService.getMessages().filter(m => m.customerId === customer.id);
@@ -221,6 +223,30 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                 <span className={`text-xs px-2 py-0.5 rounded font-semibold ${riskClasses.badge}`}>
                   Risk Score: {customer.riskScore}/100 · {customer.riskCategory}
                 </span>
+                {typeof customer.previousRiskScore === 'number' && typeof customer.riskScoreDelta === 'number' && customer.riskScoreDelta !== 0 && (
+                  <span
+                    className={`text-[11px] px-2 py-0.5 rounded font-semibold border ${
+                      customer.riskScoreDelta > 0
+                        ? 'bg-red-50 text-red-700 border-red-200'
+                        : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    }`}
+                  >
+                    {customer.riskScoreDelta > 0 ? `+${customer.riskScoreDelta}` : customer.riskScoreDelta} vs prev ({customer.previousRiskScore})
+                  </span>
+                )}
+                {customer.riskConfidence && (
+                  <span
+                    className={`text-[11px] px-2 py-0.5 rounded font-semibold border ${
+                      customer.riskConfidence === 'Insufficient Data'
+                        ? 'bg-amber-50 text-amber-800 border-amber-200'
+                        : customer.riskConfidence === 'High'
+                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                        : 'bg-slate-100 text-slate-700 border-slate-200'
+                    }`}
+                  >
+                    {customer.riskConfidence === 'Insufficient Data' ? 'Insufficient Data' : `${customer.riskConfidence} Confidence`}
+                  </span>
+                )}
                 {customer.status === 'saved' && (
                   <span className="text-xs px-2 py-0.5 rounded font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200">
                     Saved Customer
@@ -323,82 +349,227 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
 
               {/* WHAT WE KNOW (Observed Account Telemetry) */}
               <div className="space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between flex-wrap gap-2">
                   <h4 className="text-xs font-bold uppercase tracking-wider text-gray-700 flex items-center gap-1.5">
                     <ShieldCheck className="w-4 h-4 text-blue-900" />
                     <span>What We Know · Observed Risk Signals</span>
                   </h4>
-                  <span className="text-[11px] text-gray-500">Verified system telemetry</span>
+                  <span className="text-[11px] font-medium text-gray-600">
+                    Signal coverage: {telemetry.completenessPercent}% ({telemetry.availableSignals.length}/4 categories)
+                  </span>
                 </div>
+
+                {telemetry.missingSignals.length > 0 && (
+                  <div className="p-3 bg-amber-50/80 border border-amber-200 rounded-xl text-[11px] text-amber-900 flex items-start gap-2">
+                    <Info className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                    <span>
+                      <strong>Missing telemetry:</strong> {telemetry.missingSignals.join(', ')}. Signals marked &ldquo;Not tracked&rdquo; are excluded rather than treated as healthy.
+                    </span>
+                  </div>
+                )}
 
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                   {/* Signal 1: Usage Decline */}
                   <div className="p-3.5 bg-gray-50 rounded-xl border border-gray-200 space-y-1">
                     <span className="text-[11px] text-gray-500 font-medium">Usage Decline</span>
-                    <div className="flex items-center gap-1 text-base font-bold">
-                      {customer.usageTrendPercentage < 0 ? (
-                        <TrendingDown className="w-4 h-4 text-red-600" />
-                      ) : (
-                        <TrendingUp className="w-4 h-4 text-emerald-600" />
-                      )}
-                      <span className={customer.usageTrendPercentage < 0 ? 'text-red-600' : 'text-emerald-600'}>
-                        {customer.usageTrendPercentage}%
-                      </span>
-                    </div>
-                    <p className="text-[10px] text-gray-500">30-day activity trend</p>
+                    {telemetry.hasUsageTelemetry ? (
+                      <>
+                        <div className="flex items-center gap-1 text-base font-bold">
+                          {customer.usageTrendPercentage < 0 ? (
+                            <TrendingDown className="w-4 h-4 text-red-600" />
+                          ) : (
+                            <TrendingUp className="w-4 h-4 text-emerald-600" />
+                          )}
+                          <span className={customer.usageTrendPercentage < 0 ? 'text-red-600' : 'text-emerald-600'}>
+                            {customer.usageTrendPercentage}%
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-gray-500">30-day activity trend</p>
+                      </>
+                    ) : (
+                      <>
+                        <div className="text-sm font-bold text-gray-500">Not tracked</div>
+                        <p className="text-[10px] text-gray-500">Connect Mixpanel or CSV usage</p>
+                      </>
+                    )}
                   </div>
 
                   {/* Signal 2: Last Login */}
                   <div className="p-3.5 bg-gray-50 rounded-xl border border-gray-200 space-y-1">
                     <span className="text-[11px] text-gray-500 font-medium">Last Login</span>
-                    <div className={`text-base font-bold ${customer.lastLoginDays > 14 ? 'text-red-600' : 'text-gray-900'}`}>
-                      {customer.lastLoginDays > 0 ? `${customer.lastLoginDays} days ago` : 'Today'}
-                    </div>
-                    <p className="text-[10px] text-gray-500">Account member sessions</p>
+                    {telemetry.hasUsageTelemetry ? (
+                      <>
+                        <div className={`text-base font-bold ${customer.lastLoginDays > 14 ? 'text-red-600' : 'text-gray-900'}`}>
+                          {customer.lastLoginDays > 0 ? `${customer.lastLoginDays} days ago` : 'Today'}
+                        </div>
+                        <p className="text-[10px] text-gray-500">Account member sessions</p>
+                      </>
+                    ) : (
+                      <>
+                        <div className="text-sm font-bold text-gray-500">Not tracked</div>
+                        <p className="text-[10px] text-gray-500">No login date imported</p>
+                      </>
+                    )}
                   </div>
 
                   {/* Signal 3: Purchase / Billing */}
                   <div className="p-3.5 bg-gray-50 rounded-xl border border-gray-200 space-y-1">
-                    <span className="text-[11px] text-gray-500 font-medium">Purchase Activity</span>
+                    <span className="text-[11px] text-gray-500 font-medium">Billing &amp; Renewal</span>
                     <div className="text-base font-bold text-gray-900">
                       <span className={`text-xs px-2 py-0.5 rounded font-semibold ${
-                        customer.paymentStatus === 'Current' ? 'bg-emerald-100 text-emerald-800' : 'bg-red-100 text-red-800'
+                        !telemetry.hasBillingData
+                          ? 'bg-gray-200 text-gray-700'
+                          : customer.paymentStatus === 'Current'
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-red-100 text-red-800'
                       }`}>
-                        {customer.paymentStatus}
+                        {telemetry.hasBillingData ? (customer.paymentStatus || 'Current') : 'Not connected'}
                       </span>
                     </div>
-                    <p className="text-[10px] text-gray-500">Customer since {customer.customerSince}</p>
+                    <p className="text-[10px] text-gray-500">
+                      {customer.renewalDaysLeft ? `Renews in ${customer.renewalDaysLeft}d · ` : ''}
+                      Customer since {customer.customerSince || '—'}
+                    </p>
                   </div>
 
                   {/* Signal 4: Support Tickets */}
                   <div className="p-3.5 bg-gray-50 rounded-xl border border-gray-200 space-y-1">
                     <span className="text-[11px] text-gray-500 font-medium">Support Tickets</span>
-                    <div className="text-base font-bold text-gray-900">
-                      {customer.openTicketsCount} Open
-                    </div>
-                    <p className="text-[10px] text-gray-500">
-                      {customer.supportTickets?.filter(t => t.priority === 'Urgent').length || 0} urgent tickets
-                    </p>
+                    {telemetry.hasSupportTelemetry ? (
+                      <>
+                        <div className="text-base font-bold text-gray-900">
+                          {customer.openTicketsCount} Open
+                        </div>
+                        <p className="text-[10px] text-gray-500">
+                          {customer.supportTickets?.filter(t => t.priority === 'Urgent').length || 0} urgent tickets
+                        </p>
+                      </>
+                    ) : (
+                      <>
+                        <div className="text-sm font-bold text-gray-500">Not tracked</div>
+                        <p className="text-[10px] text-gray-500">Connect support or CSV tickets</p>
+                      </>
+                    )}
                   </div>
 
                   {/* Signal 5: Engagement Trend */}
                   <div className="p-3.5 bg-gray-50 rounded-xl border border-gray-200 space-y-1">
                     <span className="text-[11px] text-gray-500 font-medium">Engagement Trend</span>
-                    <div className="text-base font-bold text-gray-900">
-                      {customer.emailOpenRate}% open rate
-                    </div>
-                    <p className="text-[10px] text-gray-500">Email digest open rate</p>
+                    {telemetry.hasEngagementTelemetry ? (
+                      <>
+                        <div className="text-base font-bold text-gray-900">
+                          {customer.emailOpenRate !== undefined ? `${customer.emailOpenRate}% open rate` : `NPS ${customer.npsScore}/10`}
+                        </div>
+                        <p className="text-[10px] text-gray-500">Recorded outreach engagement</p>
+                      </>
+                    ) : (
+                      <>
+                        <div className="text-sm font-bold text-gray-500">Not tracked</div>
+                        <p className="text-[10px] text-gray-500">No email/NPS telemetry</p>
+                      </>
+                    )}
                   </div>
 
                   {/* Signal 6: Revenue / Value */}
                   <div className="p-3.5 bg-gray-50 rounded-xl border border-gray-200 space-y-1">
                     <span className="text-[11px] text-gray-500 font-medium">Revenue / Value</span>
-                    <div className="text-base font-bold text-gray-900 font-mono">
-                      {formatCurrency(customer.mrr)}/mo
-                    </div>
-                    <p className="text-[10px] text-gray-500">LTV: {formatCurrency(customer.ltv)}</p>
+                    {telemetry.hasBillingData || customer.mrr > 0 ? (
+                      <>
+                        <div className="text-base font-bold text-gray-900 font-mono">
+                          {formatCurrency(customer.mrr)}/mo
+                        </div>
+                        <p className="text-[10px] text-gray-500">LTV: {formatCurrency(customer.ltv)}</p>
+                      </>
+                    ) : (
+                      <>
+                        <div className="text-sm font-bold text-gray-500">Not connected</div>
+                        <p className="text-[10px] text-gray-500">Connect Stripe/Razorpay or CSV MRR</p>
+                      </>
+                    )}
                   </div>
                 </div>
+
+                {/* Connected Product Analytics Intelligence */}
+                {customer.analyticsSummary && (
+                  <div className="p-4 rounded-xl border border-blue-200 bg-blue-50/40 space-y-3">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2">
+                        <Activity className="w-4 h-4 text-blue-900" />
+                        <span className="text-xs font-bold text-blue-950 uppercase tracking-wider">
+                          Product Usage Telemetry ({customer.analyticsSummary.providerId.toUpperCase()})
+                        </span>
+                      </div>
+                      <span className="text-[11px] text-blue-900 font-medium">
+                        Matched via {customer.analyticsSummary.identityMatchMethod || 'email'} · Synced {new Date(customer.analyticsSummary.syncedAt).toLocaleDateString()}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                      <div className="bg-white p-2.5 rounded-lg border border-blue-100">
+                        <div className="text-[10px] text-gray-500">Events (30d vs Prior)</div>
+                        <div className="font-bold text-gray-900 font-mono mt-0.5">
+                          {customer.analyticsSummary.totalEventsCurrent} vs {customer.analyticsSummary.totalEventsPrevious}
+                        </div>
+                      </div>
+                      <div className="bg-white p-2.5 rounded-lg border border-blue-100">
+                        <div className="text-[10px] text-gray-500">Weekly Active Users</div>
+                        <div className="font-bold text-gray-900 font-mono mt-0.5">
+                          {customer.analyticsSummary.wauCurrent} (prev {customer.analyticsSummary.wauPrevious})
+                        </div>
+                      </div>
+                      <div className="bg-white p-2.5 rounded-lg border border-blue-100">
+                        <div className="text-[10px] text-gray-500">Active Features</div>
+                        <div className="font-bold text-gray-900 font-mono mt-0.5">
+                          {customer.analyticsSummary.activeFeaturesCount} (prev {customer.analyticsSummary.previousActiveFeaturesCount})
+                        </div>
+                      </div>
+                      <div className="bg-white p-2.5 rounded-lg border border-blue-100">
+                        <div className="text-[10px] text-gray-500">Usage Delta</div>
+                        <div
+                          className={`font-bold font-mono mt-0.5 ${
+                            customer.analyticsSummary.usageChangePercent === null
+                              ? 'text-gray-500'
+                              : customer.analyticsSummary.usageChangePercent < 0
+                              ? 'text-red-600'
+                              : 'text-emerald-600'
+                          }`}
+                        >
+                          {customer.analyticsSummary.usageChangePercent === null
+                            ? 'Baseline'
+                            : `${customer.analyticsSummary.usageChangePercent > 0 ? '+' : ''}${customer.analyticsSummary.usageChangePercent}%`}
+                        </div>
+                      </div>
+                    </div>
+
+                    {(customer.analyticsSummary.decliningFeatures.length > 0 ||
+                      customer.analyticsSummary.missedWorkflows.length > 0) && (
+                      <div className="flex flex-wrap gap-2 pt-1 text-[11px]">
+                        {customer.analyticsSummary.decliningFeatures.map((f) => (
+                          <span
+                            key={`dec-${f}`}
+                            className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-200 font-medium"
+                          >
+                            Declining: {f}
+                          </span>
+                        ))}
+                        {customer.analyticsSummary.missedWorkflows.map((f) => (
+                          <span
+                            key={`miss-${f}`}
+                            className="px-2 py-0.5 rounded bg-red-100 text-red-900 border border-red-200 font-medium"
+                          >
+                            Stopped using: {f}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {customer.riskDataSource && (
+                  <p className="text-[11px] text-gray-500">
+                    Scoring Source: <span className="font-medium text-gray-700">{customer.riskDataSource}</span>
+                  </p>
+                )}
               </div>
 
               {/* Contributing Factor Weights */}
@@ -467,9 +638,10 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                   </span>
                 </div>
                 <div className="grid grid-cols-6 gap-1 text-center text-[10px] font-bold">
-                  {['READY', 'REVIEW', 'APPROVED', 'QUEUED', 'SENDING', 'SENT'].map((st, i) => {
-                    const isDone = ['APPROVED', 'QUEUED', 'SENDING', 'SENT'].includes(currentStatus.toUpperCase());
-                    const isActive = currentStatus.toUpperCase() === st;
+                  {['READY', 'APPROVED', 'QUEUED', 'SENDING', 'SENT', 'COPIED'].map((st) => {
+                    const statusUpper = currentStatus.toUpperCase();
+                    const isDone = statusUpper === 'SENT' || (statusUpper === 'APPROVED' && st === 'READY');
+                    const isActive = statusUpper === st;
                     return (
                       <div
                         key={st}
@@ -499,7 +671,14 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                 <div className="flex items-center gap-4 text-xs text-gray-600 pt-1">
                   <span>Channel: <strong className="text-gray-900 uppercase">{selectedChannel}</strong></span>
                   <span>·</span>
-                  <span>Estimated recovery probability: <strong className="text-emerald-700 font-bold">{customer.retentionRecommendation?.recoveryProbability ?? 45}%</strong></span>
+                  <span>
+                    Estimated recovery probability:{' '}
+                    <strong className="text-emerald-700 font-bold">
+                      {customer.retentionRecommendation?.recoveryProbability !== undefined
+                        ? `${customer.retentionRecommendation.recoveryProbability}%`
+                        : '— (click Regenerate to estimate)'}
+                    </strong>
+                  </span>
                 </div>
               </div>
 
@@ -596,8 +775,8 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
               <div className="bg-gray-50 p-4 rounded-xl border border-gray-200 space-y-3">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="text-xs text-gray-600">
-                    <span className="font-semibold text-gray-900 block">Ready to reach out?</span>
-                    <span>Approving adds the message to the outbound delivery queue with human approval logged.</span>
+                    <span className="font-semibold text-gray-900 block">Approve before sending</span>
+                    <span>Approving logs your sign-off and moves this draft into Messages where you can dispatch it via Gmail, Resend, or WhatsApp Cloud API.</span>
                   </div>
 
                   <div className="flex items-center gap-2.5">
@@ -611,12 +790,20 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
 
                     <button
                       type="button"
-                      disabled={isApproving || currentStatus === 'sent'}
+                      disabled={isApproving || currentStatus === 'sent' || currentStatus === 'approved'}
                       onClick={handleApproveAndSend}
                       className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer"
                     >
                       <Check className="w-4 h-4" />
-                      <span>{isApproving ? 'Approving...' : currentStatus === 'sent' ? 'Message Sent' : 'Approve & Send'}</span>
+                      <span>
+                        {isApproving
+                          ? 'Approving...'
+                          : currentStatus === 'sent'
+                          ? 'Message Sent'
+                          : currentStatus === 'approved'
+                          ? 'Approved'
+                          : 'Approve Draft'}
+                      </span>
                     </button>
                   </div>
                 </div>

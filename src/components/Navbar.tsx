@@ -23,7 +23,8 @@ import {
   Users,
   MessageSquare,
   Settings,
-  DollarSign
+  DollarSign,
+  Plug
 } from 'lucide-react';
 import { DailyAlert, UserProfile } from '../types';
 
@@ -197,7 +198,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           onClick={() => onNavigate('action-queue')}
           className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 rounded-lg text-xs font-bold transition-colors cursor-pointer"
         >
-          <span className="w-2 h-2 rounded-full bg-red-600 animate-pulse" />
+          <span className="w-2 h-2 rounded-full bg-red-600" />
           <span>Action Queue</span>
         </button>
 
@@ -215,7 +216,7 @@ export const Navbar: React.FC<NavbarProps> = ({
         {currentUser && isTrialExpired && (
           <button
             onClick={() => onNavigate('pricing', { expired: 'true' })}
-            className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-amber-50 border border-amber-300 text-xs text-amber-900 font-bold hover:bg-amber-100 transition-colors cursor-pointer animate-pulse"
+            className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-amber-50 border border-amber-300 text-xs text-amber-900 font-bold hover:bg-amber-100 transition-colors cursor-pointer"
             title="Your 14-day free trial has ended. Click to choose a plan."
           >
             <AlertTriangle className="w-3.5 h-3.5 text-amber-700" />
@@ -239,7 +240,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           className="hidden lg:flex items-center gap-2 px-2.5 py-1 rounded-full bg-blue-50/80 border border-blue-200/70 text-xs text-blue-900"
           title={geminiReady ? 'AI churn prediction active' : 'Predictive retention engine'}
         >
-          <Sparkles className="w-3.5 h-3.5 text-blue-700 animate-pulse" />
+          <Sparkles className="w-3.5 h-3.5 text-blue-700" />
           <span className="font-medium text-blue-900">AI Retention Active</span>
           <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
         </div>
@@ -556,9 +557,10 @@ export const Navbar: React.FC<NavbarProps> = ({
                   { id: 'action-queue', label: 'Action Queue', icon: Clock },
                   { id: 'playbooks', label: 'Retention Playbooks', icon: ShieldCheck },
                   { id: 'roi', label: 'ROI Calculator', icon: DollarSign },
+                  { id: 'integrations', label: 'Integrations', icon: Plug },
                   { id: 'billing', label: 'Plans & Billing', icon: CreditCard },
                   { id: 'settings', label: 'Settings', icon: Settings },
-                  ...(currentUser?.role === 'Admin'
+                  ...(currentUser && (currentUser.id === 'usr-admin-001' || String(currentUser.email || '').trim().toLowerCase() === 'nageshsharat@gmail.com' || currentUser.role === 'Admin')
                     ? [{ id: 'admin', label: 'Admin Panel', icon: ShieldCheck }]
                     : [])
                 ].map((item) => {

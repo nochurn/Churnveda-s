@@ -1,5 +1,6 @@
 import { Customer, Top5CustomerPriority, AiRetentionActionType, RetentionMessage } from '../types';
 import { getCanonicalRiskCategory } from '../config/riskThresholds';
+import { assessCustomerTelemetry } from './telemetryCompleteness';
 
 /**
  * Calculates the exact Top 5 Priority Score based on:
@@ -48,8 +49,17 @@ export function calculatePriorityComponents(customer: Customer, maxMrr: number =
   else if (openTickets === 2) supportFrictionScore = 75;
   else if (openTickets === 1) supportFrictionScore = 50;
 
-  // Formula: Risk 50% + Revenue 25% + Engagement 15% + Support 10%
-  const weighted = (riskScore * 0.50) + (revenueScore * 0.25) + (engagementDeclineScore * 0.15) + (supportFrictionScore * 0.10);
+  // 5. Renewal proximity bonus (0-8 points when renewal is within 30 days)
+  const renewalDays = customer.renewalDaysLeft;
+  const renewalUrgencyBoost =
+    typeof renewalDays === 'number' && renewalDays <= 14
+      ? 8
+      : typeof renewalDays === 'number' && renewalDays <= 30
+      ? 4
+      : 0;
+
+  // Formula: Risk 50% + Revenue 25% + Engagement 15% + Support 10% (+ renewal urgency)
+  const weighted = (riskScore * 0.50) + (revenueScore * 0.25) + (engagementDeclineScore * 0.15) + (supportFrictionScore * 0.10) + renewalUrgencyBoost;
   const priorityScore = Math.min(100, Math.max(1, Math.round(weighted)));
 
   return {
@@ -69,20 +79,32 @@ export function calculatePriorityComponents(customer: Customer, maxMrr: number =
  * Clearly separates confirmed behavior signals.
  */
 export function generatePlainEnglishRiskExplanation(customer: Customer): string {
+  const telemetry = assessCustomerTelemetry(customer);
   const lastLogin = Number(customer.lastLoginDays ?? customer.last_login_days_ago ?? 0);
   const openTickets = Number(customer.openTicketsCount ?? customer.open_support_tickets ?? 0);
   const usageDrop = customer.usageTrendPercentage !== undefined && customer.usageTrendPercentage < -10;
   const dropAmount = Math.abs(customer.usageTrendPercentage || 0);
   const hasFailedPayment = ['Failed', 'Retried', 'Disputed'].includes(customer.paymentStatus || '');
+  const renewalSoon = typeof customer.renewalDaysLeft === 'number' && customer.renewalDaysLeft <= 30;
 
   const parts: string[] = [];
+  const decliningFeatures = customer.analyticsSummary?.decliningFeatures || [];
+  const missedWorkflows = customer.analyticsSummary?.missedWorkflows || [];
 
-  if (lastLogin >= 14) {
+  if (telemetry.hasUsageTelemetry && lastLogin >= 14) {
     parts.push(`Login activity dropped significantly in the last ${lastLogin} days`);
-  } else if (lastLogin >= 7) {
+  } else if (telemetry.hasUsageTelemetry && lastLogin >= 7) {
     parts.push(`The customer has not logged in for ${lastLogin} days`);
   } else if (usageDrop) {
     parts.push(`Product usage dropped by ${dropAmount}% over the past 30 days`);
+  }
+
+  if (decliningFeatures.length > 0) {
+    parts.push(`usage dropped in ${decliningFeatures.slice(0, 2).join(' and ')}`);
+  }
+
+  if (missedWorkflows.length > 0) {
+    parts.push(`they stopped using previously active workflows (${missedWorkflows.slice(0, 2).join(', ')})`);
   }
 
   if (openTickets >= 2) {
@@ -92,7 +114,11 @@ export function generatePlainEnglishRiskExplanation(customer: Customer): string 
   }
 
   if (hasFailedPayment) {
-    parts.push(`they experienced a failed payment`);
+    parts.push(`they experienced a failed or retried payment`);
+  }
+
+  if (renewalSoon) {
+    parts.push(`their subscription renews in ${customer.renewalDaysLeft} day${customer.renewalDaysLeft === 1 ? '' : 's'}`);
   }
 
   if (customer.risk_reason && parts.length === 0) {
@@ -100,29 +126,36 @@ export function generatePlainEnglishRiskExplanation(customer: Customer): string 
   }
 
   if (parts.length === 0) {
-    return `Login and engagement activity have decreased below normal baseline levels.`;
+    if (telemetry.isInsufficientData || customer.riskConfidence === 'Insufficient Data') {
+      return `Limited behavioral telemetry recorded so far (${telemetry.availableSignals.join(', ') || 'account profile only'}). Connect billing, product analytics, or support tickets to evaluate churn signals accurately.`;
+    }
+    return `Engagement and usage signals are within normal baseline thresholds based on connected telemetry.`;
   }
 
-  let result = parts.join(' and ') + '.';
+  const result = parts.join(' and ') + '.';
   return result.charAt(0).toUpperCase() + result.slice(1);
 }
 
 /**
  * Generates an objective, non-alarmist "Why this customer?" explanation.
- * Strictly uses actual customer behavior signals and avoids saying "will definitely churn".
+ * Strictly uses actual customer behavior signals and distinguishes missing telemetry from healthy behavior.
  */
 export function generateWhyAtRisk(customer: Customer): string {
+  const telemetry = assessCustomerTelemetry(customer);
   const lastLogin = Number(customer.lastLoginDays ?? customer.last_login_days_ago ?? 0);
   const openTickets = Number(customer.openTicketsCount ?? customer.open_support_tickets ?? 0);
   const mrr = Number(customer.mrr ?? 0);
   const mrrFormatted = `$${mrr.toLocaleString()}`;
   const hasFailedPayment = ['Failed', 'Retried', 'Disputed'].includes(customer.paymentStatus || '');
+  const renewalSoon = typeof customer.renewalDaysLeft === 'number' && customer.renewalDaysLeft <= 30;
 
   const reasons: string[] = [];
+  const decliningFeatures = customer.analyticsSummary?.decliningFeatures || [];
+  const missedWorkflows = customer.analyticsSummary?.missedWorkflows || [];
 
-  if (lastLogin >= 14) {
+  if (telemetry.hasUsageTelemetry && lastLogin >= 14) {
     reasons.push(`has not logged in for ${lastLogin} days`);
-  } else if (lastLogin >= 7) {
+  } else if (telemetry.hasUsageTelemetry && lastLogin >= 7) {
     reasons.push(`last login was ${lastLogin} days ago`);
   }
 
@@ -130,19 +163,38 @@ export function generateWhyAtRisk(customer: Customer): string {
     reasons.push(`active usage dropped by ${Math.abs(customer.usageTrendPercentage)}% over the past 30 days`);
   }
 
+  if (decliningFeatures.length > 0) {
+    reasons.push(`showed declining adoption in ${decliningFeatures.slice(0, 2).join(', ')}`);
+  }
+
+  if (missedWorkflows.length > 0) {
+    reasons.push(`stopped engaging with ${missedWorkflows.slice(0, 2).join(', ')}`);
+  }
+
   if (hasFailedPayment) {
-    reasons.push(`has a pending or retried billing transaction`);
+    reasons.push(`has a failed or retried billing transaction`);
   } else if (openTickets > 0) {
     reasons.push(`has ${openTickets} open support ticket${openTickets > 1 ? 's' : ''}`);
+  }
+
+  if (renewalSoon) {
+    reasons.push(`renews in ${customer.renewalDaysLeft} day${customer.renewalDaysLeft === 1 ? '' : 's'}`);
   }
 
   if (customer.risk_reason && !reasons.some(r => customer.risk_reason?.toLowerCase().includes(r.toLowerCase()))) {
     reasons.push(customer.risk_reason.toLowerCase());
   }
 
-  const signalsText = reasons.length > 0 ? reasons.slice(0, 2).join(', and ') : 'telemetry reflects reduced product interactions';
+  if (reasons.length === 0 && (telemetry.isInsufficientData || customer.riskConfidence === 'Insufficient Data')) {
+    return `Limited telemetry connected (${telemetry.availableSignals.join(', ') || 'basic profile only'}). Missing ${telemetry.missingSignals.join(', ')} — connect integrations or enrich CSV columns before prioritizing outreach.`;
+  }
 
-  return `High churn risk based on current behavior signals. Priority account because the customer ${signalsText}, with ${mrrFormatted}/mo revenue at risk.`;
+  const signalsText = reasons.length > 0 ? reasons.slice(0, 3).join(', and ') : 'connected telemetry reflects steady baseline product usage';
+  const revenueClause = telemetry.hasBillingData && mrr > 0
+    ? `with ${mrrFormatted}/mo revenue at risk`
+    : `billing/MRR tracking not yet connected`;
+
+  return `Priority account because the customer ${signalsText} (${revenueClause}).`;
 }
 
 /**
@@ -182,8 +234,11 @@ export function selectRecommendedAction(customer: Customer): AiRetentionActionTy
     return 'Re-engagement';
   }
 
-  // 5. Product Education (if usage dropped but logged in recently)
-  if (customer.usageTrendPercentage !== undefined && customer.usageTrendPercentage < -30 && lastLogin < 14) {
+  // 5. Product Education (if usage dropped or workflows were missed while logged in recently)
+  const hasWorkflowDrop =
+    (customer.analyticsSummary?.missedWorkflows?.length || 0) > 0 ||
+    (customer.analyticsSummary?.decliningFeatures?.length || 0) > 0;
+  if (((customer.usageTrendPercentage !== undefined && customer.usageTrendPercentage < -25) || hasWorkflowDrop) && lastLogin < 14) {
     return 'Product Education';
   }
 
@@ -204,7 +259,7 @@ export function generatePersonalizedDrafts(
   customer: Customer,
   action: AiRetentionActionType,
   tone: 'Empathetic' | 'Professional' | 'Direct' = 'Empathetic',
-  senderName: string = 'Alex'
+  senderName: string = 'Customer Success Team'
 ): {
   whatsappDraft: string;
   emailSubject: string;
@@ -212,6 +267,11 @@ export function generatePersonalizedDrafts(
 } {
   const firstName = (customer.name || customer.company_name || 'there').split(' ')[0] || 'there';
   const companyName = customer.company_name || customer.name || 'your team';
+  const focusFeature =
+    customer.analyticsSummary?.missedWorkflows?.[0] ||
+    customer.analyticsSummary?.decliningFeatures?.[0] ||
+    null;
+  const featureClause = focusFeature ? ` around ${focusFeature}` : '';
 
   let whatsappDraft = '';
   let emailSubject = '';
@@ -221,31 +281,37 @@ export function generatePersonalizedDrafts(
     case 'Support Recovery':
       whatsappDraft = `Hi ${firstName}, saw you recently had a support inquiry with our team. Wanted to make sure everything was taken care of for ${companyName}. How are things working for you right now?`;
       emailSubject = `Following up on your recent support request`;
-      emailDraft = `Hi ${firstName},\n\nI noticed your team recently opened a support inquiry with us and wanted to personally follow up to make sure everything got resolved smoothly.\n\nWe want to ensure your setup runs without any friction. Are you still experiencing any hurdles, or is everything back on track?\n\nHappy to jump on a quick call if needed.\n\nBest regards,\n${senderName}`;
+      emailDraft = `Hi ${firstName},\n\nI noticed your team recently opened a support inquiry with us and wanted to personally follow up to make sure everything got resolved smoothly.\n\nWe want to ensure your setup${featureClause} runs without any friction. Are you still experiencing any hurdles, or is everything back on track?\n\nHappy to jump on a quick call if needed.\n\nBest regards,\n${senderName}`;
       break;
 
     case 'VIP Outreach':
       whatsappDraft = `Hi ${firstName}, checking in on how ${companyName} is doing with the platform. As one of our key accounts, I'd love to make sure you have everything you need for the upcoming quarter.`;
       emailSubject = `Executive check-in for ${companyName}`;
-      emailDraft = `Hi ${firstName},\n\nI hope you're having a productive week. As a valued customer, I wanted to reach out directly to see how the platform is supporting your goals this quarter.\n\nOur team is working on several upcoming improvements, and I'd welcome your thoughts on how we can better support ${companyName}.\n\nDo you have 10 minutes for a brief executive sync this week?\n\nWarm regards,\n${senderName}`;
+      emailDraft = `Hi ${firstName},\n\nI hope you're having a productive week. As a valued customer, I wanted to reach out directly to see how the platform is supporting your goals this quarter.\n\nOur team is working on several upcoming improvements${featureClause ? `, especially around ${focusFeature}` : ''}, and I'd welcome your thoughts on how we can better support ${companyName}.\n\nDo you have 10 minutes for a brief executive sync this week?\n\nWarm regards,\n${senderName}`;
       break;
 
     case 'Re-engagement':
-      whatsappDraft = `Hi ${firstName}, hope you're doing well! Noticed things have been a bit quiet on your account lately. Did you run into any blockers or is there anything we can help simplify?`;
+      whatsappDraft = `Hi ${firstName}, hope you're doing well! Noticed things have been a bit quiet on your account lately${featureClause}. Did you run into any blockers or is there anything we can help simplify?`;
       emailSubject = `Checking in on your account`;
-      emailDraft = `Hi ${firstName},\n\nI hope you're doing well. It looks like things have been a little quiet on your workspace lately, and I wanted to check in to see how everything is going.\n\nIf your priorities have shifted or if there's any workflow we can help streamline, let me know. We're here to help whenever you're ready.\n\nBest,\n${senderName}`;
+      emailDraft = `Hi ${firstName},\n\nI hope you're doing well. It looks like things have been a little quiet on your workspace lately${focusFeature ? `, especially with ${focusFeature}` : ''}, and I wanted to check in to see how everything is going.\n\nIf your priorities have shifted or if there's any workflow we can help streamline, let me know. We're here to help whenever you're ready.\n\nBest,\n${senderName}`;
       break;
 
     case 'Product Education':
-      whatsappDraft = `Hi ${firstName}, quick question—were you able to explore our latest workflow updates? Wanted to share a 2-minute walkthrough that might save your team time this week.`;
-      emailSubject = `Quick tip to help your team get more from the platform`;
-      emailDraft = `Hi ${firstName},\n\nI was looking over your workspace setup and thought of a few quick workflow tips that could save your team time.\n\nMany teams in your industry found that configuring automated summaries cut their reporting time in half. Would you like a short 3-minute video overview or a quick walkthrough?\n\nLet me know and I'll send it right over.\n\nBest,\n${senderName}`;
+      whatsappDraft = focusFeature
+        ? `Hi ${firstName}, quick question—did your team hit any friction setting up ${focusFeature}? Happy to share a 2-minute walkthrough that might save time this week.`
+        : `Hi ${firstName}, quick question—were you able to explore our latest workflow updates? Wanted to share a 2-minute walkthrough that might save your team time this week.`;
+      emailSubject = focusFeature
+        ? `Quick walkthrough for ${focusFeature} on ${companyName}`
+        : `Quick tip to help your team get more from the platform`;
+      emailDraft = focusFeature
+        ? `Hi ${firstName},\n\nI noticed your team hasn't had as much activity around ${focusFeature} recently and wanted to share a couple of quick workflow tips.\n\nTeams with similar setups often find that streamlining ${focusFeature} cuts weekly setup time in half. Would a quick 3-minute walkthrough or short call be helpful?\n\nLet me know and I'll send it right over.\n\nBest,\n${senderName}`
+        : `Hi ${firstName},\n\nI was looking over your workspace setup and thought of a few quick workflow tips that could save your team time.\n\nMany teams in your industry found that configuring automated summaries cut their reporting time in half. Would you like a short 3-minute video overview or a quick walkthrough?\n\nLet me know and I'll send it right over.\n\nBest,\n${senderName}`;
       break;
 
     case 'Renewal Reminder':
-      whatsappDraft = `Hi ${firstName}, your subscription renewal for ${companyName} is coming up soon. Wanted to touch base early to review your usage and make sure everything is in place for next term.`;
+      whatsappDraft = `Hi ${firstName}, your subscription renewal for ${companyName} is coming up soon. Wanted to touch base early to review your workspace setup and make sure everything is in place for next term.`;
       emailSubject = `Upcoming renewal check-in for ${companyName}`;
-      emailDraft = `Hi ${firstName},\n\nI'm reaching out ahead of your upcoming account renewal to see how the platform has been performing for your team over the past year.\n\nWe want to ensure your plan still aligns with your goals and that your team is getting maximum value. Do you have 10 minutes this week to review your setup?\n\nLooking forward to speaking.\n\nBest regards,\n${senderName}`;
+      emailDraft = `Hi ${firstName},\n\nI'm reaching out ahead of your upcoming account renewal to see how the platform has been performing for your team over the past year.\n\nWe want to ensure your plan still aligns with your goals${featureClause ? ` and help your team get the most from ${focusFeature}` : ''}. Do you have 10 minutes this week to review your setup?\n\nLooking forward to speaking.\n\nBest regards,\n${senderName}`;
       break;
 
     case 'Feedback Request':
@@ -274,7 +340,8 @@ export function generatePersonalizedDrafts(
   }
 
   // Append compliant unsubscribe footer to emails and opt-out instruction to WhatsApp (Requirement 13 & 18)
-  const emailUnsubscribeFooter = `\n\n---\nTo unsubscribe or manage email preferences, visit: /api/communications/unsubscribe?email=${encodeURIComponent(customer.email || '')}`;
+  const origin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '';
+  const emailUnsubscribeFooter = `\n\n---\nTo unsubscribe or manage email preferences, visit: ${origin}/api/communications/unsubscribe?email=${encodeURIComponent(customer.email || '')}`;
   const whatsappOptOutSuffix = `\n\n(Reply STOP to unsubscribe from WhatsApp updates)`;
 
   return {
@@ -330,7 +397,8 @@ export function identifyTop5Priorities(
   customers: Customer[],
   tone: 'Empathetic' | 'Professional' | 'Direct' = 'Empathetic',
   existingMessages: RetentionMessage[] = [],
-  limit: number = 5
+  limit: number = 5,
+  senderName: string = 'Customer Success Team'
 ): Top5CustomerPriority[] {
   if (!Array.isArray(customers) || customers.length === 0) return [];
 
@@ -345,7 +413,7 @@ export function identifyTop5Priorities(
     const components = calculatePriorityComponents(customer, maxMrr);
     const whyAtRisk = generateWhyAtRisk(customer);
     const recommendedAction = selectRecommendedAction(customer);
-    const drafts = generatePersonalizedDrafts(customer, recommendedAction, tone);
+    const drafts = generatePersonalizedDrafts(customer, recommendedAction, tone, senderName);
 
     // Check existing message status for this customer
     const existingWa = existingMessages.find(m => m.customerId === customer.id && m.channel === 'whatsapp');

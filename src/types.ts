@@ -108,7 +108,26 @@ export interface Customer {
   satisfactionScore?: number;
   clickRate30Days?: number;
   npsScore?: number;
-  scoringSource?: 'gemini-3.1-flash-lite' | 'gemini-3.8-flash' | 'rule-based-fallback';
+  scoringSource?: 'gemini-3.1-flash-lite' | 'gemini-3.8-flash' | 'rule-based-fallback' | 'analytics-enhanced' | 'insufficient-data';
+  previousRiskScore?: number;
+  riskScoreDelta?: number;
+  riskConfidence?: 'High' | 'Medium' | 'Low' | 'Insufficient Data';
+  riskDataSource?: string;
+  analyticsSummary?: {
+    providerId: string;
+    totalEventsCurrent: number;
+    totalEventsPrevious: number;
+    usageChangePercent: number | null;
+    wauCurrent: number;
+    wauPrevious: number;
+    activeFeaturesCount: number;
+    previousActiveFeaturesCount: number;
+    lastActiveAt: string | null;
+    decliningFeatures: string[];
+    missedWorkflows: string[];
+    identityMatchMethod?: 'email' | 'customer_id' | 'domain' | 'unmatched';
+    syncedAt: string;
+  };
   
   // Canonical & CSV interoperability fields
   customer_id?: string;
@@ -288,13 +307,41 @@ export interface ManualCustomerInput {
   emailOpenRate?: number;
 }
 
+export type IntegrationCategoryKey = 'billing' | 'communication' | 'analytics' | 'behavior' | 'crm' | 'support' | 'usage' | 'engagement' | 'database';
+
+export type IntegrationConnectionState = 'connected' | 'not_connected' | 'error' | 'coming_soon';
+
 export interface IntegrationStatus {
-  id: 'razorpay' | 'mixpanel' | 'intercom' | 'sendgrid' | 'firebase' | 'supabase' | string;
+  id:
+    | 'stripe'
+    | 'razorpay'
+    | 'gmail'
+    | 'whatsapp'
+    | 'resend'
+    | 'posthog'
+    | 'mixpanel'
+    | 'amplitude'
+    | 'ga4'
+    | 'clarity'
+    | 'intercom'
+    | 'hubspot'
+    | 'zendesk'
+    | 'crisp'
+    | string;
   name: string;
-  category: 'billing' | 'usage' | 'support' | 'engagement' | 'database';
+  category: IntegrationCategoryKey;
+  categoryLabel?: string;
   icon: string;
   description: string;
+  dataImported?: string;
+  benefit?: string;
+  connectionType?: 'oauth' | 'api_key' | 'workspace_google' | 'platform_channel' | 'coming_soon';
+  status?: IntegrationConnectionState;
   isConnected: boolean;
+  recommended?: boolean;
+  accountLabel?: string | null;
+  lastError?: string | null;
+  webhookStatus?: string | null;
   lastSyncAt: string | null;
   syncedRecordsCount: number;
   syncFrequency: 'Every 24 Hours' | 'Real-time' | 'Manual';
@@ -578,6 +625,7 @@ export interface RetentionMessage {
   sentAt?: string;
   failedAt?: string;
   providerMessageId?: string;
+  sentVia?: 'resend' | 'whatsapp' | 'gmail';
   deliveryStatus?: 'queued' | 'delivered' | 'read' | 'failed' | 'not_connected';
   failureReason?: string;
   mrrProtected?: number;
@@ -666,4 +714,143 @@ export interface DailyRetentionBrief {
   ownerNotificationStatus?: string;
   createdAt: string;
 }
+
+// ==========================================
+// PRODUCT & WEB ANALYTICS INTELLIGENCE TYPES
+// ==========================================
+
+export type FeatureAdoptionStatus = 'Expanding' | 'Adopted' | 'Declining' | 'Abandoned' | 'Unused';
+
+export interface FeatureUsageRow {
+  id: string;
+  providerId: string;
+  customerId: string | null;
+  customerName: string;
+  featureName: string;
+  eventKey: string;
+  currentPeriodUsage: number;
+  previousPeriodUsage: number;
+  usageChangePercent: number | null;
+  uniqueUsersCurrent: number;
+  uniqueUsersPrevious: number;
+  weeklyUsage: number;
+  monthlyUsage: number;
+  lastUsedAt: string | null;
+  adoptionStatus: FeatureAdoptionStatus;
+  periodDays: number;
+  syncedAt: string;
+}
+
+export interface FeatureAdoptionSummaryItem {
+  featureName: string;
+  eventKey: string;
+  providerId: string;
+  totalCurrentUsage: number;
+  totalPreviousUsage: number;
+  usageChangePercent: number | null;
+  uniqueUsersCurrent: number;
+  weeklyUsage: number;
+  monthlyUsage: number;
+  customersUsingCount: number;
+  totalCustomersCount: number;
+  adoptionRatePercent: number;
+  lastUsedAt: string | null;
+  adoptionStatus: FeatureAdoptionStatus;
+}
+
+export interface CustomerEngagementMetric {
+  id: string;
+  providerId: string;
+  customerId: string | null;
+  customerName: string;
+  externalIdentity: string;
+  identityMatchMethod: 'email' | 'customer_id' | 'domain' | 'unmatched';
+  periodDays: number;
+  eventsCurrent: number;
+  eventsPrevious: number;
+  usageChangePercent: number | null;
+  wauCurrent: number;
+  wauPrevious: number;
+  activeFeaturesCount: number;
+  previousActiveFeaturesCount: number;
+  lastActiveAt: string | null;
+  decliningFeatures: string[];
+  missedWorkflows: string[];
+  riskScore?: number | null;
+  previousRiskScore?: number | null;
+  riskConfidence?: 'High' | 'Medium' | 'Low' | 'Insufficient Data';
+  syncedAt: string;
+}
+
+export interface AnalyticsSiteInsight {
+  id: string;
+  providerId: 'ga4' | 'clarity';
+  propertyOrProjectId: string;
+  periodDays: number;
+  syncedAt: string;
+  summary: {
+    sessions: number;
+    pageViews?: number;
+    activeUsers?: number;
+    engagedSessions?: number;
+    engagementRatePercent?: number;
+    avgSessionDurationSec?: number;
+    bounceRatePercent?: number;
+    conversions?: number;
+    scrollDepthPercent?: number;
+    rageClicksCount?: number;
+    deadClicksCount?: number;
+    quickbacksCount?: number;
+    excessiveScrollsCount?: number;
+    scriptErrorsCount?: number;
+    topPages?: Array<{ path: string; views: number; sessions?: number; engagementRatePercent?: number }>;
+    topEvents?: Array<{ name: string; count: number }>;
+    devices?: Array<{ device: string; sessions: number; sharePercent?: number }>;
+    caveat: string;
+  };
+}
+
+export interface CustomerUsageIntelligenceResponse {
+  success: boolean;
+  periodDays: number;
+  connectedAnalyticsProviders: Array<{
+    id: string;
+    name: string;
+    status: IntegrationConnectionState;
+    accountLabel?: string | null;
+    lastSyncAt: string | null;
+    lastError?: string | null;
+    syncedRecordsCount: number;
+  }>;
+  summary: {
+    totalEventsCurrent: number;
+    totalEventsPrevious: number;
+    overallUsageChangePercent: number | null;
+    totalWau: number;
+    activeFeaturesCount: number;
+    trackedCustomersCount: number;
+    matchedCustomersCount: number;
+    decliningCustomersCount: number;
+    abandonedFeaturesCount: number;
+  };
+  mostUsedFeatures: FeatureAdoptionSummaryItem[];
+  leastUsedFeatures: FeatureAdoptionSummaryItem[];
+  allFeaturesSummary: FeatureAdoptionSummaryItem[];
+  customerEngagement: CustomerEngagementMetric[];
+  featureUsageRows: FeatureUsageRow[];
+  siteInsights: AnalyticsSiteInsight[];
+}
+
+export interface PostHogProjectOption {
+  id: string;
+  name: string;
+  organizationName?: string;
+}
+
+export interface Ga4PropertyOption {
+  propertyId: string;
+  displayName: string;
+  accountName: string;
+}
+
 

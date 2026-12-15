@@ -28,6 +28,7 @@ import { ImportCustomerDataModal } from './ImportCustomerDataModal';
 import { generatePlainEnglishRiskExplanation } from '../utils/aiEmployeeEngine';
 import { useCustomerStore } from '../context/CustomerContext';
 import { CHURN_RISK_THRESHOLDS, isAtRiskScore, isCriticalRiskScore } from '../config/riskThresholds';
+import { assessCustomerTelemetry, summarizePortfolioTelemetry } from '../utils/telemetryCompleteness';
 
 interface HomeDashboardViewProps {
   customers: Customer[];
@@ -72,8 +73,10 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
     return customersAtRisk.reduce((sum, c) => sum + (c.mrr || 0), 0);
   }, [customersAtRisk]);
 
+  const telemetrySummary = useMemo(() => summarizePortfolioTelemetry(customers), [customers]);
+
   const messagesReady = useMemo(() => {
-    return messages.filter(m => m.status === 'ready' || m.status === 'review');
+    return messages.filter(m => m.status === 'ready');
   }, [messages]);
 
   const actionsPendingCount = useMemo(() => {
@@ -82,10 +85,6 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
 
   const employeeStatus = isScanning ? 'WORKING' : aiEmployeeService.getStatus();
   const lastScan = aiEmployeeService.getLastScanAt();
-
-  const isDemoMode = useMemo(() => {
-    return customers.some(c => c.is_demo_data === true || (c as any).isDemo === true);
-  }, [customers]);
 
   const handleApprove = async (msgId: string, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -157,20 +156,20 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* 0. DEMO MODE BANNER (Requirement 9) */}
-      {isDemoMode && (
-        <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-2.5 flex items-center justify-between text-xs text-amber-900 shadow-2xs">
+      {/* 0. BILLING / TELEMETRY COMPLETENESS NOTICE */}
+      {!telemetrySummary.hasMrrValues && (
+        <div className="bg-blue-50/90 border border-blue-200 rounded-xl px-4 py-2.5 flex items-center justify-between text-xs text-blue-950 shadow-2xs gap-3">
           <div className="flex items-center gap-2 font-medium">
-            <Info className="w-4 h-4 text-amber-700 shrink-0" />
+            <Info className="w-4 h-4 text-blue-800 shrink-0" />
             <span>
-              <strong>Demo Data</strong> — Synthetic customer data used for demonstration.
+              <strong>Billing / MRR data not connected yet.</strong> Revenue-at-risk metrics will populate once you connect Stripe, Razorpay, or import MRR values via CSV.
             </span>
           </div>
           <button
-            onClick={() => setIsImportModalOpen(true)}
-            className="text-amber-950 font-bold hover:underline flex items-center gap-1 cursor-pointer text-[11px]"
+            onClick={() => onNavigate('integrations')}
+            className="text-blue-900 font-bold hover:underline flex items-center gap-1 cursor-pointer text-[11px] shrink-0"
           >
-            <span>Import real customer data</span>
+            <span>Connect Billing</span>
             <ArrowRight className="w-3 h-3" />
           </button>
         </div>
@@ -267,10 +266,10 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
           </div>
           <div className="mt-2">
             <div className="text-2xl font-extrabold text-orange-600 font-mono">
-              {formatCurrency(revenueAtRisk)}
+              {telemetrySummary.hasMrrValues ? formatCurrency(revenueAtRisk) : 'Not connected'}
             </div>
             <p className="text-[11px] text-gray-500 mt-0.5">
-              MRR across at-risk accounts
+              {telemetrySummary.hasMrrValues ? 'MRR across at-risk accounts' : 'Connect Stripe/Razorpay or CSV MRR'}
             </p>
           </div>
         </div>
@@ -315,7 +314,7 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
           </div>
           <div className="mt-2">
             <div className="flex items-center gap-1.5">
-              <span className={`w-2 h-2 rounded-full ${employeeStatus === 'WORKING' ? 'bg-amber-500 animate-ping' : 'bg-emerald-500'}`} />
+              <span className={`w-2 h-2 rounded-full ${employeeStatus === 'WORKING' ? 'bg-amber-500' : 'bg-emerald-500'}`} />
               <span className="text-lg font-bold text-gray-900">
                 {employeeStatus}
               </span>
@@ -421,6 +420,7 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
               const custName = cust.company_name || cust.name || 'Account';
               const isCritical = isCriticalRiskScore(p.riskScore);
               const reasonText = generatePlainEnglishRiskExplanation(cust);
+              const custTelemetry = assessCustomerTelemetry(cust);
               const lastLoginDays = cust.lastLoginDays ?? (cust as any).last_login_days_ago ?? 0;
               const openTickets = cust.openTicketsCount ?? cust.supportTickets?.length ?? 0;
 
@@ -462,11 +462,32 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
                         </span>
                       </span>
                       <span className="text-gray-300">|</span>
-                      <span>Revenue: <strong className="text-gray-900 font-mono font-bold">{formatCurrency(p.revenueAtRisk)}/mo</strong></span>
+                      <span>
+                        Revenue:{' '}
+                        <strong className="text-gray-900 font-mono font-bold">
+                          {custTelemetry.hasBillingData || p.revenueAtRisk > 0
+                            ? `${formatCurrency(p.revenueAtRisk)}/mo`
+                            : 'MRR not connected'}
+                        </strong>
+                      </span>
                       <span className="text-gray-300">|</span>
-                      <span>Last login: <strong className="text-gray-800">{lastLoginDays > 0 ? `${lastLoginDays} days ago` : 'Active recently'}</strong></span>
+                      <span>
+                        Last login:{' '}
+                        <strong className="text-gray-800">
+                          {custTelemetry.hasUsageTelemetry
+                            ? lastLoginDays > 0
+                              ? `${lastLoginDays} days ago`
+                              : 'Today'
+                            : 'Not tracked'}
+                        </strong>
+                      </span>
                       <span className="text-gray-300">|</span>
-                      <span>Tickets: <strong className="text-gray-800">{openTickets} open</strong></span>
+                      <span>
+                        Tickets:{' '}
+                        <strong className="text-gray-800">
+                          {custTelemetry.hasSupportTelemetry ? `${openTickets} open` : 'Not tracked'}
+                        </strong>
+                      </span>
                       <span className="text-gray-300">|</span>
                       <span className="text-blue-900 font-medium">Recommended: <strong>{p.recommendedAction}</strong></span>
                     </div>
@@ -482,7 +503,7 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
                         className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-2xs transition-colors cursor-pointer"
                       >
                         <Check className="w-3.5 h-3.5" />
-                        <span>{approvingMsgId === relatedMsg.id ? 'Approving...' : 'Approve & Send'}</span>
+                        <span>{approvingMsgId === relatedMsg.id ? 'Approving...' : 'Approve Draft'}</span>
                       </button>
                     )}
 

@@ -93,6 +93,45 @@ import {
   checkAdcAdminIamAccess,
   type FirebaseRequestContext
 } from './server/firebaseBackend.ts';
+import {
+  buildWorkspaceIntegrationsList,
+  getEffectiveWhatsAppConfig,
+  getEffectiveResendConfig,
+  exchangeStripeConnectCode,
+  fetchStripeAccountDetails,
+  deauthorizeStripeConnectAccount,
+  syncStripeWorkspaceCustomers,
+  verifyRazorpayClientCredentials,
+  syncRazorpayWorkspaceCustomers,
+  verifyIntercomCredentials,
+  syncIntercomWorkspaceSignals,
+  verifyMixpanelCredentials,
+  syncMixpanelWorkspaceSignals,
+  saveEncryptedWorkspaceConnection,
+  INTEGRATION_CATALOG
+} from './server/integrationsService.ts';
+import {
+  decryptIntegrationCredentials,
+  maskCredentialHint
+} from './server/integrationCrypto.ts';
+import { computeAnalyticsAwareRiskScore } from './server/analyticsScoring.ts';
+import {
+  listPostHogProjects,
+  verifyPostHogCredentials,
+  syncPostHogAnalytics,
+  verifyMixpanelAnalyticsCredentials,
+  syncMixpanelAnalytics,
+  verifyAmplitudeCredentials,
+  syncAmplitudeAnalytics,
+  parseAndValidateGa4ServiceAccount,
+  listGa4Properties,
+  verifyGa4Credentials,
+  syncGa4SiteInsights,
+  verifyClarityCredentials,
+  syncClaritySiteInsights,
+  buildCustomerUsageIntelligence,
+  type Ga4AuthConfig
+} from './server/analyticsService.ts';
 
 // Shared Firebase Admin SDK instance (uses ADC on GCP/AI Studio or GOOGLE_APPLICATION_CREDENTIALS)
 const firebaseAdminApp = getFirebaseAdminApp();
@@ -1457,71 +1496,36 @@ async function requireWorkspaceAdmin(req: express.Request, res: express.Response
   });
 }
 
-const DEFAULT_INTEGRATIONS_TEMPLATE: IntegrationStatus[] = [
-  {
-    id: 'razorpay',
-    name: 'Razorpay Recurring Billing & Subscriptions',
-    category: 'billing',
-    icon: 'CreditCard',
-    description: 'Sync customer subscriptions, invoices, MRR in USD, automated recurring payment webhooks, smart dunning retries, and failed payment telemetry.',
-    isConnected: true,
-    lastSyncAt: new Date(Date.now() - 3600000 * 1).toISOString(),
-    syncedRecordsCount: 50,
-    syncFrequency: 'Every 24 Hours',
-    statusText: 'Connected & Syncing'
-  },
-  {
-    id: 'mixpanel',
-    name: 'Mixpanel Product Analytics',
-    category: 'usage',
-    icon: 'Activity',
-    description: 'Track active user logins, feature utilization rate, session duration, and workspace health.',
-    isConnected: true,
-    lastSyncAt: new Date(Date.now() - 3600000 * 2).toISOString(),
-    syncedRecordsCount: 1420,
-    syncFrequency: 'Every 24 Hours',
-    statusText: 'Connected (Events streaming)'
-  },
-  {
-    id: 'intercom',
-    name: 'Intercom Support',
-    category: 'support',
-    icon: 'MessageSquare',
-    description: 'Ingest open support conversations, ticket response times, bug reports, and CSAT sentiment.',
-    isConnected: true,
-    lastSyncAt: new Date(Date.now() - 3600000 * 6).toISOString(),
-    syncedRecordsCount: 128,
-    syncFrequency: 'Every 24 Hours',
-    statusText: 'Connected (Ticket sync active)'
-  },
-  {
-    id: 'sendgrid',
-    name: 'SendGrid / Mailchimp',
-    category: 'engagement',
-    icon: 'Mail',
-    description: 'Monitor outbound customer email open rates, click rates, and unsubscribes.',
-    isConnected: true,
-    lastSyncAt: new Date(Date.now() - 3600000 * 8).toISOString(),
-    syncedRecordsCount: 3450,
-    syncFrequency: 'Every 24 Hours',
-    statusText: 'Connected (Webhook feed verified)'
-  }
-];
+async function getWorkspaceIntegrations(workspaceId: string): Promise<IntegrationStatus[]> {
+  return buildWorkspaceIntegrationsList(workspaceId);
+}
 
-const workspaceIntegrationsMap = new Map<string, IntegrationStatus[]>();
-
-function getWorkspaceIntegrations(workspaceId: string): IntegrationStatus[] {
-  let list = workspaceIntegrationsMap.get(workspaceId);
-  if (!list) {
-    list = DEFAULT_INTEGRATIONS_TEMPLATE.map(item => ({
-      ...item,
-      isConnected: workspaceId === 'ws-default' ? item.isConnected : false,
-      syncedRecordsCount: workspaceId === 'ws-default' ? item.syncedRecordsCount : 0,
-      statusText: workspaceId === 'ws-default' ? item.statusText : 'Not connected'
-    }));
-    workspaceIntegrationsMap.set(workspaceId, list);
+async function upsertSyncedWorkspaceCustomers(
+  workspaceId: string,
+  syncedCustomers: Customer[],
+  fbCtx: FirebaseRequestContext | null
+): Promise<number> {
+  if (!Array.isArray(syncedCustomers) || syncedCustomers.length === 0) return 0;
+  for (const sc of syncedCustomers) {
+    const cust: Customer = {
+      ...sc,
+      workspaceId,
+      isDemo: false
+    };
+    const existingIdx = customersDatabase.findIndex(
+      (c) => (c.workspaceId || 'ws-default') === workspaceId && (c.id === cust.id || c.customerId === cust.customerId || c.email.toLowerCase() === cust.email.toLowerCase())
+    );
+    if (existingIdx >= 0) {
+      customersDatabase[existingIdx] = { ...customersDatabase[existingIdx], ...cust, id: customersDatabase[existingIdx].id };
+    } else {
+      customersDatabase.unshift(cust);
+    }
+    await db.customers.upsert(workspaceId, cust).catch(() => {});
   }
-  return list;
+  if (fbCtx) {
+    await firebaseBackend.customers.batchUpsert(fbCtx, syncedCustomers).catch(() => {});
+  }
+  return syncedCustomers.length;
 }
 
 let dailyAlerts: Array<DailyAlert & { workspaceId?: string }> = [
@@ -1682,115 +1686,18 @@ function extractTextFromPdf(pdfBuffer: Buffer): string {
 
 // Helper: Fallback algorithmic churn scoring when Gemini API key is unset or rate limited
 function calculateFallbackChurn(customer: Customer) {
-  let score = 20; // baseline
-  const factors: Customer['topFactors'] = [];
-
-  // Inactivity
-  if (customer.lastLoginDays > 25) {
-    score += 40;
-    factors.push({
-      factor: `Zero logins in ${customer.lastLoginDays} days`,
-      points: 40,
-      description: 'Customer champion and all invited team members have stopped using the application.',
-      category: 'usage'
-    });
-  } else if (customer.lastLoginDays > 14) {
-    score += 25;
-    factors.push({
-      factor: `Team inactive for ${customer.lastLoginDays} days`,
-      points: 25,
-      description: 'Login frequency has slowed dramatically below SaaS benchmark norms.',
-      category: 'usage'
-    });
-  } else if (customer.lastLoginDays < 3) {
-    score -= 10;
-  }
-
-  // Usage trend
-  if (customer.usageTrendPercentage < -50) {
-    score += 25;
-    factors.push({
-      factor: `Severe usage contraction (${customer.usageTrendPercentage}%)`,
-      points: 25,
-      description: 'Event ingest and core dashboard interactions dropped over 50% month-over-month.',
-      category: 'usage'
-    });
-  } else if (customer.usageTrendPercentage > 15) {
-    score -= 15;
-  }
-
-  // Payment issues
-  if (customer.paymentStatus === 'Failed') {
-    score += 30;
-    factors.push({
-      factor: 'Razorpay payment failed on current cycle',
-      points: 30,
-      description: 'Recurring auto-debit declined on subscription; risk of involuntary churn within 14 days.',
-      category: 'payment'
-    });
-  } else if (customer.paymentStatus === 'Disputed') {
-    score += 35;
-    factors.push({
-      factor: 'Chargeback dispute filed via card issuer',
-      points: 35,
-      description: 'Billing team flagged formal dispute. Immediate human intervention required.',
-      category: 'payment'
-    });
-  } else if (customer.paymentStatus === 'Retried') {
-    score += 15;
-    factors.push({
-      factor: 'Payment retried by Razorpay smart dunning',
-      points: 15,
-      description: 'Card was retried 2 times due to temporary bank hold or card expiry.',
-      category: 'payment'
-    });
-  }
-
-  // Open support tickets
-  if (customer.openTicketsCount >= 2) {
-    score += 15;
-    factors.push({
-      factor: `${customer.openTicketsCount} open support tickets unresolved`,
-      points: 15,
-      description: 'Customer has encountered repeated technical bugs without definitive resolution.',
-      category: 'support'
-    });
-  }
-
-  // Email engagement
-  if (customer.emailOpenRate < 10) {
-    score += 10;
-    factors.push({
-      factor: 'Email open rate plummeted (<10%)',
-      points: 10,
-      description: 'Customer ignoring product release notes, newsletters, and automated emails.',
-      category: 'engagement'
-    });
-  }
-
-  score = Math.max(5, Math.min(99, score));
-  const riskCategory = getCategory(score);
-
-  if (factors.length === 0) {
-    factors.push({
-      factor: 'Normal user cadence',
-      points: 5,
-      description: 'User sessions and billing status are within healthy operational thresholds.',
-      category: 'usage'
-    });
-  }
-
-  const churnProbability = {
-    day30: Math.min(99, Math.round(score * 0.9)),
-    day60: Math.min(99, Math.round(score * 0.95 + 4)),
-    day90: Math.min(99, Math.round(score + 6))
-  };
-
+  const result = computeAnalyticsAwareRiskScore(customer);
   return {
-    riskScore: score,
-    riskCategory,
-    topFactors: factors.slice(0, 3),
-    churnProbability
+    riskScore: result.riskScore,
+    previousRiskScore: result.previousRiskScore,
+    riskScoreDelta: result.riskScoreDelta,
+    riskCategory: result.riskCategory,
+    riskConfidence: result.riskConfidence,
+    scoringSource: result.scoringSource,
+    riskDataSource: result.riskDataSource,
+    topFactors: result.topFactors.slice(0, 3),
+    churnProbability: result.churnProbability,
+    recommendedAction: result.recommendedAction
   };
 }
 
@@ -2208,10 +2115,16 @@ app.post('/api/churn/predict', requireAuth, aiRateLimiter, async (req, res) => {
   if (!ai) {
     // Graceful fallback to algorithmic scoring
     const fallback = calculateFallbackChurn(customer);
+    customer.previousRiskScore = fallback.previousRiskScore;
     customer.riskScore = fallback.riskScore;
+    customer.riskScoreDelta = fallback.riskScoreDelta;
     customer.riskCategory = fallback.riskCategory;
+    customer.riskConfidence = fallback.riskConfidence;
+    customer.riskDataSource = fallback.riskDataSource;
+    customer.scoringSource = fallback.scoringSource;
     customer.topFactors = fallback.topFactors;
     customer.churnProbability = fallback.churnProbability;
+    if (fallback.recommendedAction) customer.recommendedAction = fallback.recommendedAction;
     customer.lastAnalyzedAt = new Date().toISOString();
     customer.isAiAnalyzed = false;
 
@@ -2229,6 +2142,10 @@ app.post('/api/churn/predict', requireAuth, aiRateLimiter, async (req, res) => {
   }
 
   try {
+    const analyticsContext = customer.analyticsSummary
+      ? `\n- Connected Product Analytics (${customer.analyticsSummary.providerId}): ${customer.analyticsSummary.totalEventsCurrent} events current vs ${customer.analyticsSummary.totalEventsPrevious} previous (${customer.analyticsSummary.usageChangePercent ?? 0}% change), WAU ${customer.analyticsSummary.wauCurrent} (prev ${customer.analyticsSummary.wauPrevious}), Declining features: ${JSON.stringify(customer.analyticsSummary.decliningFeatures)}, Missed workflows: ${JSON.stringify(customer.analyticsSummary.missedWorkflows)}`
+      : '';
+
     const prompt = `You are the lead churn prediction model for Churnveda.
 Analyze this SaaS customer's telemetry data:
 - Customer Name: ${customer.name} (${customer.companyDomain})
@@ -2238,15 +2155,15 @@ Analyze this SaaS customer's telemetry data:
 - Usage Trend (30 days): ${customer.usageTrendPercentage}%
 - Email Open Rate: ${customer.emailOpenRate}%
 - Open Support Tickets: ${customer.openTicketsCount} tickets (Details: ${JSON.stringify(customer.supportTickets.map(t => ({ subject: t.subject, priority: t.priority, status: t.status })))})
-- Payment Status: ${customer.paymentStatus} (History: ${JSON.stringify(customer.paymentHistory.map(p => ({ date: p.date, status: p.status, amount: p.amount })))})
+- Payment Status: ${customer.paymentStatus} (History: ${JSON.stringify(customer.paymentHistory.map(p => ({ date: p.date, status: p.status, amount: p.amount })))}) ${analyticsContext}
 
 User instruction prompt:
-"Analyze this customer's payment history, usage patterns, support tickets, and email engagement. Score churn risk 0-100. Explain top 3 reasons. Predict churn probability in 30/60/90 days."
+"Analyze this customer's payment history, usage patterns, feature adoption, support tickets, and email engagement. Score churn risk 0-100. Explain top 3 reasons. Predict churn probability in 30/60/90 days."
 
 Return a strictly valid JSON object matching this schema:
 {
   "risk_score": number (0-100),
-  "risk_category": string ("Green" | "Yellow" | "Orange" | "Red"),
+  "risk_category": string ("Low" | "Medium" | "High" | "Critical"),
   "top_factors": [
     {
       "factor": string (concise headline),
@@ -2279,6 +2196,7 @@ Return a strictly valid JSON object matching this schema:
     const parsed = JSON.parse(text);
 
     // Map risk category using canonical thresholds
+    const prevScore = typeof customer.riskScore === 'number' ? Math.round(customer.riskScore) : 20;
     const category: RiskCategory = getCategory(parsed.risk_score);
 
     const factors = (parsed.top_factors || []).map((f: any) => ({
@@ -2294,7 +2212,9 @@ Return a strictly valid JSON object matching this schema:
       day90: parsed.churn_probability?.day90 ?? Math.round(parsed.risk_score)
     };
 
+    customer.previousRiskScore = prevScore;
     customer.riskScore = parsed.risk_score;
+    customer.riskScoreDelta = Math.round(parsed.risk_score) - prevScore;
     customer.riskCategory = category;
     customer.topFactors = factors.slice(0, 3);
     customer.churnProbability = churnProb;
@@ -2311,6 +2231,8 @@ Return a strictly valid JSON object matching this schema:
       success: true,
       analysis: {
         riskScore: customer.riskScore,
+        previousRiskScore: customer.previousRiskScore,
+        riskScoreDelta: customer.riskScoreDelta,
         riskCategory: customer.riskCategory,
         topFactors: customer.topFactors,
         churnProbability: customer.churnProbability,
@@ -2321,10 +2243,16 @@ Return a strictly valid JSON object matching this schema:
   } catch (err: any) {
     console.info('[Churn Prediction] Applied high-fidelity algorithmic model:', err?.message || 'fallback');
     const fallback = calculateFallbackChurn(customer);
+    customer.previousRiskScore = fallback.previousRiskScore;
     customer.riskScore = fallback.riskScore;
+    customer.riskScoreDelta = fallback.riskScoreDelta;
     customer.riskCategory = fallback.riskCategory;
+    customer.riskConfidence = fallback.riskConfidence;
+    customer.riskDataSource = fallback.riskDataSource;
+    customer.scoringSource = fallback.scoringSource;
     customer.topFactors = fallback.topFactors;
     customer.churnProbability = fallback.churnProbability;
+    if (fallback.recommendedAction) customer.recommendedAction = fallback.recommendedAction;
     customer.lastAnalyzedAt = new Date().toISOString();
     customer.isAiAnalyzed = false;
 
@@ -2367,10 +2295,22 @@ app.post('/api/churn/recommend', requireAuth, aiRateLimiter, async (req, res) =>
 
   const ai = getGenAI();
   const factorsStr = customer.topFactors.map(f => `${f.factor} (+${f.points} pts): ${f.description}`).join('; ');
+  const decliningList = customer.analyticsSummary?.decliningFeatures || [];
+  const missedList = customer.analyticsSummary?.missedWorkflows || [];
+  const featureDropLine =
+    missedList.length > 0
+      ? ` We also noticed your team paused using ${missedList.slice(0, 2).join(' and ')} recently.`
+      : decliningList.length > 0
+      ? ` We noticed usage of ${decliningList.slice(0, 2).join(' and ')} dipped compared to earlier weeks.`
+      : '';
 
   if (!ai) {
     // Algorithmic high-quality retention playbook
-    let action = 'Send Founder Personal Check-In + Offer 20% Billing Concession';
+    let action = missedList.length > 0
+      ? `Re-engage workflow (${missedList[0]}) + Founder Check-in`
+      : decliningList.length > 0
+      ? `Share feature walkthrough for ${decliningList[0]} + Check-in`
+      : 'Send Founder Personal Check-In + Offer 20% Billing Concession';
     let recoveryRate = 35;
     let effort = 25;
     let discount = '20% off next 6 months';
@@ -2387,7 +2327,7 @@ app.post('/api/churn/recommend', requireAuth, aiRateLimiter, async (req, res) =>
       discount = undefined;
     }
 
-    const script = `Subject: Quick personal check-in regarding ${customer.name}'s account\n\nHi ${customer.name.split(' ')[0] || 'there'},\n\nI was reviewing our account metrics and noticed your team hasn't been as active over the last few weeks (${customer.lastLoginDays} days without login).\n\nYour success is our top priority. I want to make sure any blockers—technical, billing, or feature-related—are resolved immediately.\n\nCould we grab 10 minutes this Thursday or Friday for an executive check-in? I'm also happy to apply a ${discount || 'custom concession'} to support your team's budget.\n\nBest regards,\nCustomer Success Team\nChurnveda`;
+    const script = `Subject: Quick personal check-in regarding ${customer.name}'s account\n\nHi ${customer.name.split(' ')[0] || 'there'},\n\nI was reviewing our account metrics and noticed your team hasn't been as active over the last few weeks (${customer.lastLoginDays} days without login).${featureDropLine}\n\nYour success is our top priority. I want to make sure any blockers—technical, billing, or feature-related—are resolved immediately.\n\nCould we grab 10 minutes this Thursday or Friday for an executive check-in? I'm also happy to apply a ${discount || 'custom concession'} to support your team's budget.\n\nBest regards,\nCustomer Success Team\nChurnveda`;
 
     const rec = {
       action,
@@ -2423,9 +2363,11 @@ Key Risk Factors: ${factorsStr}
 Last Login: ${customer.lastLoginDays} days ago
 Open Support Tickets: ${customer.openTicketsCount}
 Payment Status: ${customer.paymentStatus}
+Declining Features: ${decliningList.join(', ') || 'None'}
+Missed Workflows: ${missedList.join(', ') || 'None'}
 
 User prompt:
-"This customer has ${customer.riskScore} risk score with [${factorsStr}]. Recommend specific retention action and write personalized email script. Estimate recovery probability and effort level."
+"This customer has ${customer.riskScore} risk score with [${factorsStr}]. Recommend specific retention action and write personalized email script referencing any dropped workflows or feature slowdowns if present. Estimate recovery probability and effort level."
 
 Requirements:
 - action: A decisive retention action (e.g., "Send check-in email", "Offer 20% discount", "Schedule executive call", "Emergency Bug Resolution")
@@ -2483,7 +2425,7 @@ Return strictly valid JSON:
     console.info('[Retention Strategy] Applied standard high-impact playbook:', err?.message || 'fallback');
     const fallbackRec = {
       action: 'Personal Founder Check-in & Account Review',
-      emailScript: `Subject: Checking in on ${customer.name}'s workspace\n\nHi there,\n\nNoticed things have been quiet on your account recently and wanted to personally see how we can assist.\n\nBest,\nAlex Vance`,
+      emailScript: `Subject: Checking in on ${customer.name}'s workspace\n\nHi there,\n\nNoticed things have been quiet on your account recently and wanted to personally see how we can assist.\n\nBest regards,\nCustomer Success Team`,
       recoveryProbability: 32,
       effortMinutes: 20,
       offerDiscount: '15% discount on renewal',
@@ -2549,10 +2491,16 @@ app.post('/api/churn/batch-predict', requireAuth, aiRateLimiter, async (req, res
     }
 
     const fallback = calculateFallbackChurn(cust);
+    cust.previousRiskScore = fallback.previousRiskScore;
     cust.riskScore = fallback.riskScore;
+    cust.riskScoreDelta = fallback.riskScoreDelta;
     cust.riskCategory = fallback.riskCategory;
+    cust.riskConfidence = fallback.riskConfidence;
+    cust.riskDataSource = fallback.riskDataSource;
+    cust.scoringSource = fallback.scoringSource;
     cust.topFactors = fallback.topFactors;
     cust.churnProbability = fallback.churnProbability;
+    if (fallback.recommendedAction) cust.recommendedAction = fallback.recommendedAction;
     cust.lastAnalyzedAt = new Date().toISOString();
     cust.isAiAnalyzed = false;
     updatedCount++;
@@ -2571,124 +2519,1319 @@ app.post('/api/churn/batch-predict', requireAuth, aiRateLimiter, async (req, res
   });
 });
 
-// 8. Integrations Endpoints (Authenticated + Tenant Scoped)
+// 8. Integrations Hub Endpoints (Authenticated + Tenant Scoped + Encrypted DB Backed)
+async function syncSingleConnectedIntegration(
+  workspaceId: string,
+  integrationId: string,
+  fbCtx: FirebaseRequestContext | null
+): Promise<{ syncedCount: number; message: string }> {
+  const conn = await db.integrationConnections.get(workspaceId, integrationId);
+  const nowIso = new Date().toISOString();
+
+  if (integrationId === 'stripe') {
+    if (!conn || conn.status !== 'connected' || !conn.encrypted_credentials) {
+      throw new Error('Stripe is not connected yet. Connect your Stripe account first.');
+    }
+    const creds = decryptIntegrationCredentials(conn.encrypted_credentials);
+    if (!creds?.accessToken) {
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'error',
+        last_error: 'Stripe authorization expired. Please reconnect Stripe.'
+      });
+      throw new Error('Stripe authorization missing or invalid. Please reconnect.');
+    }
+    try {
+      const { syncedCount, customers } = await syncStripeWorkspaceCustomers(workspaceId, String(creds.accessToken));
+      await upsertSyncedWorkspaceCustomers(workspaceId, customers, fbCtx);
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'connected',
+        last_sync_at: nowIso,
+        synced_records_count: syncedCount,
+        last_error: null,
+        metadata_json: { ...(conn.metadata_json || {}), statusText: `Synced ${syncedCount} customer(s) via Stripe` }
+      });
+      return { syncedCount, message: `Synced ${syncedCount} Stripe customer account(s).` };
+    } catch (err: any) {
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'error',
+        last_error: sanitizeErrorMessage(err?.message || 'Stripe sync failed')
+      });
+      throw err;
+    }
+  }
+
+  if (integrationId === 'razorpay') {
+    if (!conn || conn.status !== 'connected' || !conn.encrypted_credentials) {
+      throw new Error('Razorpay client account is not connected yet.');
+    }
+    const creds = decryptIntegrationCredentials(conn.encrypted_credentials);
+    if (!creds?.keyId || !creds?.keySecret) {
+      throw new Error('Stored Razorpay credentials are invalid. Please reconnect.');
+    }
+    try {
+      const { syncedCount, customers } = await syncRazorpayWorkspaceCustomers(
+        workspaceId,
+        String(creds.keyId),
+        String(creds.keySecret)
+      );
+      await upsertSyncedWorkspaceCustomers(workspaceId, customers, fbCtx);
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'connected',
+        last_sync_at: nowIso,
+        synced_records_count: syncedCount,
+        last_error: null,
+        metadata_json: { ...(conn.metadata_json || {}), statusText: `Synced ${syncedCount} Razorpay customer(s)` }
+      });
+      return { syncedCount, message: `Synced ${syncedCount} Razorpay customer account(s).` };
+    } catch (err: any) {
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'error',
+        last_error: sanitizeErrorMessage(err?.message || 'Razorpay sync failed')
+      });
+      throw err;
+    }
+  }
+
+  if (integrationId === 'intercom') {
+    if (!conn || conn.status !== 'connected' || !conn.encrypted_credentials) {
+      throw new Error('Intercom is not connected yet.');
+    }
+    const creds = decryptIntegrationCredentials(conn.encrypted_credentials);
+    try {
+      const wsCustomers = customersDatabase.filter((c) => (c.workspaceId || 'ws-default') === workspaceId);
+      const { syncedCount, updatedCustomers } = await syncIntercomWorkspaceSignals(
+        workspaceId,
+        String(creds?.accessToken || ''),
+        wsCustomers
+      );
+      await upsertSyncedWorkspaceCustomers(workspaceId, updatedCustomers, fbCtx);
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'connected',
+        last_sync_at: nowIso,
+        synced_records_count: syncedCount,
+        last_error: null,
+        metadata_json: { ...(conn.metadata_json || {}), statusText: `Synced ${syncedCount} Intercom thread(s)` }
+      });
+      return { syncedCount, message: `Synced ${syncedCount} Intercom conversations.` };
+    } catch (err: any) {
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'error',
+        last_error: sanitizeErrorMessage(err?.message || 'Intercom sync failed')
+      });
+      throw err;
+    }
+  }
+
+  if (integrationId === 'posthog') {
+    if (!conn || conn.status !== 'connected' || !conn.encrypted_credentials) {
+      throw new Error('PostHog is not connected yet.');
+    }
+    const creds = decryptIntegrationCredentials(conn.encrypted_credentials);
+    if (!creds?.apiKey || !creds?.host || !creds?.projectId) {
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'error',
+        last_error: 'PostHog credentials missing or incomplete. Please reconnect.'
+      });
+      throw new Error('Stored PostHog credentials are incomplete. Please reconnect.');
+    }
+    try {
+      const wsCustomers = customersDatabase.filter((c) => (c.workspaceId || 'ws-default') === workspaceId);
+      const { syncedCount, updatedCustomers, nextCursor } = await syncPostHogAnalytics({
+        workspaceId,
+        host: String(creds.host),
+        apiKey: String(creds.apiKey),
+        projectId: String(creds.projectId),
+        periodDays: Number(conn.metadata_json?.periodDays || 30),
+        afterCursor: conn.metadata_json?.lastCursor ? String(conn.metadata_json.lastCursor) : null,
+        existingCustomers: wsCustomers
+      });
+      await upsertSyncedWorkspaceCustomers(workspaceId, updatedCustomers, fbCtx);
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'connected',
+        last_sync_at: nowIso,
+        synced_records_count: syncedCount,
+        last_error: null,
+        metadata_json: {
+          ...(conn.metadata_json || {}),
+          lastCursor: nextCursor || conn.metadata_json?.lastCursor || null,
+          statusText: `Synced ${syncedCount} PostHog event(s)`
+        }
+      });
+      return { syncedCount, message: `Synced ${syncedCount} PostHog events (${updatedCustomers.length} customers updated).` };
+    } catch (err: any) {
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'error',
+        last_error: sanitizeErrorMessage(err?.message || 'PostHog sync failed')
+      });
+      throw err;
+    }
+  }
+
+  if (integrationId === 'mixpanel') {
+    if (!conn || conn.status !== 'connected' || !conn.encrypted_credentials) {
+      throw new Error('Mixpanel is not connected yet.');
+    }
+    const creds = decryptIntegrationCredentials(conn.encrypted_credentials);
+    try {
+      const wsCustomers = customersDatabase.filter((c) => (c.workspaceId || 'ws-default') === workspaceId);
+      const { syncedCount, updatedCustomers } = await syncMixpanelAnalytics({
+        workspaceId,
+        projectId: String(creds?.projectId || ''),
+        region: creds?.region === 'eu' ? 'eu' : 'us',
+        serviceAccountUser: String(creds?.serviceAccountUser || ''),
+        serviceAccountSecret: String(creds?.serviceAccountSecret || ''),
+        periodDays: Number(conn.metadata_json?.periodDays || 30),
+        existingCustomers: wsCustomers
+      });
+      await upsertSyncedWorkspaceCustomers(workspaceId, updatedCustomers, fbCtx);
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'connected',
+        last_sync_at: nowIso,
+        synced_records_count: syncedCount,
+        last_error: null,
+        metadata_json: { ...(conn.metadata_json || {}), statusText: `Synced ${syncedCount} Mixpanel record(s)` }
+      });
+      return { syncedCount, message: `Synced ${syncedCount} Mixpanel product engagement records.` };
+    } catch (err: any) {
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'error',
+        last_error: sanitizeErrorMessage(err?.message || 'Mixpanel sync failed')
+      });
+      throw err;
+    }
+  }
+
+  if (integrationId === 'amplitude') {
+    if (!conn || conn.status !== 'connected' || !conn.encrypted_credentials) {
+      throw new Error('Amplitude is not connected yet.');
+    }
+    const creds = decryptIntegrationCredentials(conn.encrypted_credentials);
+    if (!creds?.apiKey || !creds?.secretKey) {
+      throw new Error('Stored Amplitude credentials are invalid. Please reconnect.');
+    }
+    try {
+      const wsCustomers = customersDatabase.filter((c) => (c.workspaceId || 'ws-default') === workspaceId);
+      const { syncedCount, updatedCustomers } = await syncAmplitudeAnalytics({
+        workspaceId,
+        apiKey: String(creds.apiKey),
+        secretKey: String(creds.secretKey),
+        region: creds?.region === 'eu' ? 'eu' : 'us',
+        periodDays: Number(conn.metadata_json?.periodDays || 30),
+        existingCustomers: wsCustomers
+      });
+      await upsertSyncedWorkspaceCustomers(workspaceId, updatedCustomers, fbCtx);
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'connected',
+        last_sync_at: nowIso,
+        synced_records_count: syncedCount,
+        last_error: null,
+        metadata_json: { ...(conn.metadata_json || {}), statusText: `Synced ${syncedCount} Amplitude event(s)` }
+      });
+      return { syncedCount, message: `Synced ${syncedCount} Amplitude analytics records.` };
+    } catch (err: any) {
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'error',
+        last_error: sanitizeErrorMessage(err?.message || 'Amplitude sync failed')
+      });
+      throw err;
+    }
+  }
+
+  if (integrationId === 'ga4') {
+    if (!conn || conn.status !== 'connected' || !conn.encrypted_credentials) {
+      throw new Error('Google Analytics 4 is not connected yet.');
+    }
+    const creds = decryptIntegrationCredentials(conn.encrypted_credentials);
+    if (!creds?.propertyId || (!creds?.serviceAccount && !creds?.accessToken)) {
+      throw new Error('Stored GA4 credentials are invalid or incomplete. Please reconnect.');
+    }
+    const authConfig: Ga4AuthConfig = creds.serviceAccount
+      ? { mode: 'service_account', serviceAccount: creds.serviceAccount }
+      : { mode: 'oauth_token', accessToken: String(creds.accessToken) };
+    try {
+      const insight = await syncGa4SiteInsights({
+        workspaceId,
+        propertyId: String(creds.propertyId),
+        periodDays: Number(conn.metadata_json?.periodDays || 30),
+        authConfig
+      });
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'connected',
+        last_sync_at: nowIso,
+        synced_records_count: insight.summary.sessions,
+        last_error: null,
+        metadata_json: { ...(conn.metadata_json || {}), statusText: `Synced ${insight.summary.sessions} GA4 session(s)` }
+      });
+      return { syncedCount: insight.summary.sessions, message: `Synced ${insight.summary.sessions} GA4 sessions.` };
+    } catch (err: any) {
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'error',
+        last_error: sanitizeErrorMessage(err?.message || 'GA4 sync failed')
+      });
+      throw err;
+    }
+  }
+
+  if (integrationId === 'clarity') {
+    if (!conn || conn.status !== 'connected' || !conn.encrypted_credentials) {
+      throw new Error('Microsoft Clarity is not connected yet.');
+    }
+    const creds = decryptIntegrationCredentials(conn.encrypted_credentials);
+    if (!creds?.projectApiToken) {
+      throw new Error('Stored Microsoft Clarity token is missing. Please reconnect.');
+    }
+    try {
+      const insight = await syncClaritySiteInsights({
+        workspaceId,
+        projectApiToken: String(creds.projectApiToken),
+        periodDays: 3
+      });
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'connected',
+        last_sync_at: nowIso,
+        synced_records_count: insight.summary.sessions,
+        last_error: null,
+        metadata_json: { ...(conn.metadata_json || {}), statusText: `Synced ${insight.summary.sessions} Clarity session(s)` }
+      });
+      return { syncedCount: insight.summary.sessions, message: `Synced ${insight.summary.sessions} Clarity UX sessions.` };
+    } catch (err: any) {
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'error',
+        last_error: sanitizeErrorMessage(err?.message || 'Clarity sync failed')
+      });
+      throw err;
+    }
+  }
+
+  if (integrationId === 'whatsapp') {
+    const waCfg = await getEffectiveWhatsAppConfig(workspaceId);
+    if (!waCfg.configured) throw new Error('WhatsApp Cloud API is not connected yet.');
+    const metaRes = await fetch(
+      `https://graph.facebook.com/v18.0/${waCfg.phoneNumberId}?fields=verified_name,display_phone_number`,
+      { signal: AbortSignal.timeout(10000), headers: { Authorization: `Bearer ${waCfg.accessToken}` } }
+    );
+    const metaData = await metaRes.json().catch(() => ({} as any));
+    if (!metaRes.ok) {
+      throw new Error(metaData?.error?.message || 'WhatsApp verification failed.');
+    }
+    if (conn) {
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'connected',
+        last_sync_at: nowIso,
+        last_error: null
+      });
+    }
+    return { syncedCount: 1, message: `Verified WhatsApp Cloud API (${metaData.display_phone_number || 'Active'}).` };
+  }
+
+  if (integrationId === 'resend') {
+    const resendCfg = await getEffectiveResendConfig(workspaceId);
+    if (!resendCfg.configured) throw new Error('Resend API key is not connected yet.');
+    const rRes = await fetch('https://api.resend.com/domains', {
+      signal: AbortSignal.timeout(10000),
+      headers: { Authorization: `Bearer ${resendCfg.apiKey}` }
+    });
+    if (!rRes.ok && rRes.status === 401) {
+      throw new Error('Resend API key authentication failed.');
+    }
+    if (conn) {
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'connected',
+        last_sync_at: nowIso,
+        last_error: null
+      });
+    }
+    return { syncedCount: 1, message: 'Verified Resend outbound email connection.' };
+  }
+
+  throw new Error(`Sync is not supported for integration "${integrationId}".`);
+}
+
 app.get('/api/integrations', requireAuth, async (req, res) => {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   const workspaceId = (req as any).workspaceId as string;
-  const wsIntegrations = getWorkspaceIntegrations(workspaceId);
-  try {
-    const fbCtx = getFirebaseCtx(req);
-    if (fbCtx) {
-      const remote = await firebaseBackend.integrations.list(fbCtx).catch(() => []);
-      if (remote.length > 0) {
-        const merged = wsIntegrations.map(local => {
-          const match = remote.find(r => r.id === local.id);
-          return match
-            ? {
-                ...local,
-                isConnected: typeof match.isConnected === 'boolean' ? match.isConnected : local.isConnected,
-                syncedRecordsCount:
-                  typeof match.syncedRecordsCount === 'number' ? match.syncedRecordsCount : local.syncedRecordsCount,
-                statusText: match.statusText || local.statusText,
-                lastSyncAt: match.lastSyncAt || local.lastSyncAt
-              }
-            : local;
-        });
-        return res.json(merged);
-      }
-    }
-  } catch {
-    // fallback to workspace integrations state
-  }
-  res.json(wsIntegrations.map(({ ...item }) => item));
+  const list = await buildWorkspaceIntegrationsList(workspaceId);
+  return res.json(list);
 });
 
 app.post('/api/integrations/sync', requireAuth, async (req, res) => {
-  const { integrationId } = req.body;
+  const { integrationId } = req.body || {};
   const workspaceId = (req as any).workspaceId as string;
-  const wsIntegrations = getWorkspaceIntegrations(workspaceId);
   const fbCtx = getFirebaseCtx(req);
-  const target = wsIntegrations.find(i => i.id === integrationId);
-  if (target) {
-    target.lastSyncAt = new Date().toISOString();
-    target.statusText = 'Synced successfully just now';
-    target.syncedRecordsCount += Math.floor(Math.random() * 10) + 1;
-    if (fbCtx) {
-      await firebaseBackend.integrations.upsert(fbCtx, target).catch(() => {});
-    }
-  } else {
-    wsIntegrations.forEach(i => {
-      i.lastSyncAt = new Date().toISOString();
-      i.statusText = 'Synced successfully just now';
-    });
-    if (fbCtx) {
-      await Promise.all(wsIntegrations.map(i => firebaseBackend.integrations.upsert(fbCtx, i).catch(() => {})));
+
+  if (integrationId) {
+    try {
+      const syncOut = await syncSingleConnectedIntegration(workspaceId, String(integrationId), fbCtx);
+      const updated = await buildWorkspaceIntegrationsList(workspaceId);
+      const match = updated.find((i) => i.id === integrationId);
+      if (fbCtx && match) {
+        await firebaseBackend.integrations.upsert(fbCtx, match).catch(() => {});
+      }
+      return res.json({ success: true, message: syncOut.message, syncedCount: syncOut.syncedCount, integrations: updated });
+    } catch (err: any) {
+      const updated = await buildWorkspaceIntegrationsList(workspaceId);
+      return res.status(400).json({
+        success: false,
+        error: sanitizeErrorMessage(err?.message || 'Integration sync failed.'),
+        integrations: updated
+      });
     }
   }
-  res.json({ success: true, integrations: wsIntegrations });
+
+  // Sync all currently connected integrations
+  const currentList = await buildWorkspaceIntegrationsList(workspaceId);
+  const connectedIds = currentList
+    .filter((i) => i.isConnected && i.connectionType !== 'workspace_google' && i.connectionType !== 'coming_soon')
+    .map((i) => i.id);
+
+  let totalSynced = 0;
+  const errors: string[] = [];
+  for (const id of connectedIds) {
+    try {
+      const out = await syncSingleConnectedIntegration(workspaceId, id, fbCtx);
+      totalSynced += out.syncedCount;
+    } catch (err: any) {
+      errors.push(`${id}: ${sanitizeErrorMessage(err?.message || 'failed')}`);
+    }
+  }
+
+  const updated = await buildWorkspaceIntegrationsList(workspaceId);
+  return res.json({
+    success: errors.length === 0,
+    syncedCount: totalSynced,
+    errors,
+    integrations: updated
+  });
 });
 
 app.post('/api/integrations/toggle', requireAuth, async (req, res) => {
-  const { integrationId, isConnected } = req.body;
+  const { integrationId, isConnected } = req.body || {};
   const authUser = (req as any).user as DbUser;
   const workspaceId = (req as any).workspaceId as string;
-  const wsIntegrations = getWorkspaceIntegrations(workspaceId);
   const fbCtx = getFirebaseCtx(req);
-  const tier = getWorkspacePlanTier(workspaceId);
-  const edition = getWorkspacePlanEdition(workspaceId);
-  const planLimits = getWorkspacePlanLimits(workspaceId);
 
-  // Core WhatsApp & Email are included in all plans
-  const isCore = ['whatsapp', 'email', 'resend'].includes((integrationId || '').toLowerCase());
-  if (!isCore && isConnected) {
-    if (planLimits.customIntegrations === 0) {
-      return res.status(403).json({
-        success: false,
-        error: `Custom integrations are not available on the ${tier.toUpperCase()} (${getEditionLabel(edition)}) plan. Upgrade to Standard or Growth for custom integrations.`
-      });
-    }
-    const currentActive = wsIntegrations.filter(i => i.isConnected && !['whatsapp', 'email', 'resend'].includes(i.id.toLowerCase())).length;
-    if (currentActive >= planLimits.customIntegrations) {
-      return res.status(403).json({
-        success: false,
-        error: `Maximum active custom integrations (${planLimits.customIntegrations}) reached for your ${tier.toUpperCase()} (${getEditionLabel(edition)}) plan. Upgrade your edition or tier for additional integrations.`
-      });
-    }
+  if (Boolean(isConnected)) {
+    return res.status(400).json({
+      success: false,
+      code: 'REAL_AUTHORIZATION_REQUIRED',
+      error: 'Direct toggle connection is disabled. Please authorize this integration using the official OAuth flow or verified API credentials.'
+    });
   }
 
-  const target = wsIntegrations.find(i => i.id === integrationId);
-  if (target) {
-    target.isConnected = Boolean(isConnected);
-    target.statusText = target.isConnected ? 'Connected' : 'Disconnected';
-    if (fbCtx) {
-      await firebaseBackend.integrations.upsert(fbCtx, target).catch(() => {});
+  const id = String(integrationId || '').trim();
+  const existing = await db.integrationConnections.get(workspaceId, id);
+  if (id === 'stripe' && existing?.encrypted_credentials) {
+    const creds = decryptIntegrationCredentials(existing.encrypted_credentials);
+    if (creds?.stripeUserId) {
+      await deauthorizeStripeConnectAccount(String(creds.stripeUserId));
     }
   }
+  await db.integrationConnections.delete(workspaceId, id);
+  await db.analytics.deleteProviderData(workspaceId, id).catch(() => {});
 
+  const integrations = await buildWorkspaceIntegrationsList(workspaceId);
+  const target = integrations.find((i) => i.id === id);
+  if (fbCtx && target) {
+    await firebaseBackend.integrations.upsert(fbCtx, target).catch(() => {});
+  }
+
+  await db.auditLogs.record({
+    workspaceId,
+    actorId: authUser.id,
+    actorEmail: authUser.email,
+    action: 'integration.disconnected',
+    targetType: 'integration',
+    targetId: id,
+    metadata: { isConnected: false }
+  }).catch(() => {});
+
+  return res.json({ success: true, integrations });
+});
+
+// 8B. One-Click Stripe Connect Authorization Initiation (JSON authUrl)
+app.post('/api/integrations/stripe/connect', requireAuth, async (req, res) => {
+  const workspaceId = (req as any).workspaceId as string;
+  const authUser = (req as any).user as DbUser;
+  const clientId = (process.env.STRIPE_CLIENT_ID || '').trim();
+  const stripeSecret = (process.env.STRIPE_SECRET_KEY || '').trim();
+
+  if (!clientId || !stripeSecret) {
+    return res.status(400).json({
+      success: false,
+      code: 'STRIPE_PLATFORM_NOT_CONFIGURED',
+      error:
+        'Stripe Connect requires platform OAuth credentials (STRIPE_CLIENT_ID and STRIPE_SECRET_KEY) configured on the Churnveda server.'
+    });
+  }
+
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000').split(',')[0].trim();
+  const redirectUri = `${forwardedProto}://${host}/api/stripe/oauth/callback`;
+
+  const state = crypto.randomBytes(24).toString('hex');
+  sessionsDatabase.set(`stripe_state_${state}`, {
+    userId: authUser.id,
+    email: authUser.email,
+    workspaceId,
+    expiresAt: Date.now() + 600000
+  });
+
+  const authUrl = `https://connect.stripe.com/oauth/authorize?response_type=code&client_id=${encodeURIComponent(
+    clientId
+  )}&scope=read_write&state=${state}&redirect_uri=${encodeURIComponent(redirectUri)}`;
+
+  return res.json({ success: true, authUrl });
+});
+
+app.post('/api/integrations/stripe/disconnect', requireAuth, async (req, res) => {
+  const workspaceId = (req as any).workspaceId as string;
+  const authUser = (req as any).user as DbUser;
+  const fbCtx = getFirebaseCtx(req);
+
+  const existing = await db.integrationConnections.get(workspaceId, 'stripe');
+  if (existing?.encrypted_credentials) {
+    const creds = decryptIntegrationCredentials(existing.encrypted_credentials);
+    if (creds?.stripeUserId) {
+      await deauthorizeStripeConnectAccount(String(creds.stripeUserId));
+    }
+  }
+  await db.integrationConnections.delete(workspaceId, 'stripe');
+
+  const integrations = await buildWorkspaceIntegrationsList(workspaceId);
+  const stripeItem = integrations.find((i) => i.id === 'stripe');
+  if (fbCtx && stripeItem) {
+    await firebaseBackend.integrations.upsert(fbCtx, stripeItem).catch(() => {});
+  }
+
+  await db.auditLogs.record({
+    workspaceId,
+    actorId: authUser.id,
+    actorEmail: authUser.email,
+    action: 'integration.stripe_disconnected',
+    targetType: 'integration',
+    targetId: 'stripe'
+  }).catch(() => {});
+
+  return res.json({ success: true, integrations });
+});
+
+// 8C. Razorpay Client Account Connection (Strictly separate from Churnveda SaaS platform billing)
+app.post('/api/integrations/razorpay/connect', requireAuth, async (req, res) => {
   try {
-    await Promise.all([
-      db.auditLogs.record({
-        workspaceId,
-        actorId: authUser.id,
-        actorEmail: authUser.email,
-        action: 'integration.toggled',
-        targetType: 'integration',
-        targetId: integrationId,
-        metadata: { isConnected: Boolean(isConnected) }
-      }),
-      fbCtx
-        ? firebaseBackend.auditLogs.record(fbCtx, {
-            action: 'integration.toggled',
-            targetType: 'integration',
-            targetId: integrationId
-          }).catch(() => {})
-        : Promise.resolve()
-    ]);
-  } catch (e) {
-    // ignore
+    const workspaceId = (req as any).workspaceId as string;
+    const authUser = (req as any).user as DbUser;
+    const fbCtx = getFirebaseCtx(req);
+    const { keyId, keySecret, webhookSecret } = req.body || {};
+
+    if (!keyId || !keySecret) {
+      return res.status(400).json({ success: false, error: 'Razorpay Key ID and Key Secret are required.' });
+    }
+
+    const verified = await verifyRazorpayClientCredentials(String(keyId), String(keySecret));
+    const { syncedCount, customers } = await syncRazorpayWorkspaceCustomers(workspaceId, String(keyId), String(keySecret));
+    await upsertSyncedWorkspaceCustomers(workspaceId, customers, fbCtx);
+
+    await saveEncryptedWorkspaceConnection({
+      workspaceId,
+      providerId: 'razorpay',
+      accountLabel: verified.accountLabel,
+      credentials: {
+        keyId: String(keyId).trim(),
+        keySecret: String(keySecret).trim(),
+        webhookSecret: webhookSecret ? String(webhookSecret).trim() : undefined
+      },
+      syncedRecordsCount: syncedCount,
+      metadata: {
+        webhookStatus: webhookSecret ? 'Webhook Active' : 'Polling Active'
+      },
+      statusText: `Connected (${syncedCount} accounts synced)`
+    });
+
+    const integrations = await buildWorkspaceIntegrationsList(workspaceId);
+    const rzpItem = integrations.find((i) => i.id === 'razorpay');
+    if (fbCtx && rzpItem) {
+      await firebaseBackend.integrations.upsert(fbCtx, rzpItem).catch(() => {});
+    }
+
+    await db.auditLogs.record({
+      workspaceId,
+      actorId: authUser.id,
+      actorEmail: authUser.email,
+      action: 'integration.razorpay_connected',
+      targetType: 'integration',
+      targetId: 'razorpay',
+      metadata: { syncedCount }
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      syncedCount,
+      message: `Connected Razorpay merchant account (${verified.accountLabel}) and synced ${syncedCount} customer(s).`,
+      integrations
+    });
+  } catch (err: any) {
+    return res.status(400).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to verify Razorpay merchant credentials.')
+    });
+  }
+});
+
+// 8D. Client-Tenant Razorpay Webhook Receiver (isolated from /api/razorpay/webhook SaaS billing!)
+app.post('/api/integrations/razorpay/webhook/:workspaceId', async (req, res) => {
+  try {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const sig = String(req.headers['x-razorpay-signature'] || '').trim();
+    if (!workspaceId || !sig) {
+      return res.status(401).json({ success: false, error: 'Missing workspace or Razorpay signature header.' });
+    }
+
+    const conn = await db.integrationConnections.get(workspaceId, 'razorpay');
+    const creds = conn?.encrypted_credentials ? decryptIntegrationCredentials(conn.encrypted_credentials) : null;
+    const clientWebhookSecret = creds?.webhookSecret ? String(creds.webhookSecret) : '';
+    if (!clientWebhookSecret) {
+      return res.status(400).json({ success: false, error: 'Client Razorpay webhook secret is not configured for this workspace.' });
+    }
+
+    const rawBody = (req as any).rawBody || JSON.stringify(req.body);
+    const expectedSig = crypto.createHmac('sha256', clientWebhookSecret).update(rawBody).digest('hex');
+    const expectedBuf = Buffer.from(expectedSig, 'utf8');
+    const sigBuf = Buffer.from(sig, 'utf8');
+    if (expectedBuf.length !== sigBuf.length || !crypto.timingSafeEqual(expectedBuf, sigBuf)) {
+      return res.status(403).json({ success: false, error: 'Invalid Razorpay client webhook signature.' });
+    }
+
+    const eventType = String(req.body?.event || '');
+    const bodyHash = crypto.createHash('sha256').update(String(rawBody)).digest('hex').slice(0, 24);
+    const eventId = String(req.headers['x-razorpay-event-id'] || `client_rzp_${workspaceId}_${bodyHash}`);
+    const isNew = await db.webhookEvents.recordIfNew(eventId, `client_razorpay_${eventType}`, eventId, { workspaceId });
+    if (!isNew) {
+      return res.json({ status: 'ok', message: 'Event already processed' });
+    }
+
+    const payEmail = String(
+      req.body?.payload?.payment?.entity?.email ||
+      req.body?.payload?.subscription?.entity?.customer_email ||
+      ''
+    ).trim().toLowerCase();
+
+    if (['payment.failed', 'subscription.halted', 'subscription.cancelled'].includes(eventType) && payEmail) {
+      const cust = customersDatabase.find(
+        (c) => (c.workspaceId || 'ws-default') === workspaceId && c.email.toLowerCase() === payEmail
+      );
+      if (cust) {
+        cust.paymentStatus = 'Failed';
+        cust.riskScore = Math.min(98, Math.max(cust.riskScore || 50, 75) + 15);
+        cust.riskCategory = getCategory(cust.riskScore);
+        cust.recommendedAction =
+          eventType === 'subscription.cancelled'
+            ? 'Subscription cancelled — launch win-back outreach'
+            : 'Razorpay payment failed — prompt customer to update mandate/card';
+        if (eventType === 'subscription.cancelled') cust.status = 'churned';
+        await db.customers.upsert(workspaceId, cust).catch(() => {});
+      }
+    }
+
+    return res.json({ received: true, eventId, eventType });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: sanitizeErrorMessage(err?.message || 'Client webhook error') });
+  }
+});
+
+// 8E. Workspace WhatsApp Cloud API, Resend, Intercom & Mixpanel Connection Endpoints
+app.post('/api/integrations/whatsapp/connect', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const authUser = (req as any).user as DbUser;
+    const { accessToken, phoneNumberId, businessAccountId } = req.body || {};
+
+    if (!accessToken || !phoneNumberId || !businessAccountId) {
+      return res.status(400).json({
+        success: false,
+        error: 'Access Token, Phone Number ID, and WhatsApp Business Account ID are required.'
+      });
+    }
+
+    const metaRes = await fetch(
+      `https://graph.facebook.com/v18.0/${encodeURIComponent(String(phoneNumberId).trim())}?fields=verified_name,display_phone_number,quality_rating`,
+      {
+        signal: AbortSignal.timeout(12000),
+        headers: { Authorization: `Bearer ${String(accessToken).trim()}` }
+      }
+    );
+    const metaData = await metaRes.json().catch(() => ({} as any));
+    if (!metaRes.ok || !metaData?.id) {
+      return res.status(400).json({
+        success: false,
+        error: sanitizeErrorMessage(metaData?.error?.message || `Meta Graph API returned HTTP ${metaRes.status}`)
+      });
+    }
+
+    const label = metaData.display_phone_number
+      ? `${metaData.verified_name || 'WhatsApp'} (${metaData.display_phone_number})`
+      : `Phone ID ${maskCredentialHint(String(phoneNumberId), 4, 4)}`;
+
+    await saveEncryptedWorkspaceConnection({
+      workspaceId,
+      providerId: 'whatsapp',
+      accountLabel: label,
+      credentials: {
+        accessToken: String(accessToken).trim(),
+        phoneNumberId: String(phoneNumberId).trim(),
+        businessAccountId: String(businessAccountId).trim()
+      },
+      syncedRecordsCount: 1,
+      metadata: { webhookStatus: process.env.WHATSAPP_APP_SECRET ? 'Webhook Active' : 'Pending Webhook Secret' },
+      statusText: `Connected (${metaData.quality_rating || 'Verified'})`
+    });
+
+    const integrations = await buildWorkspaceIntegrationsList(workspaceId);
+    await db.auditLogs.record({
+      workspaceId,
+      actorId: authUser.id,
+      actorEmail: authUser.email,
+      action: 'integration.whatsapp_connected',
+      targetType: 'integration',
+      targetId: 'whatsapp'
+    }).catch(() => {});
+
+    return res.json({ success: true, message: `Verified and connected ${label}.`, integrations });
+  } catch (err: any) {
+    return res.status(400).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to verify WhatsApp Cloud API credentials.')
+    });
+  }
+});
+
+app.post('/api/integrations/resend/connect', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const authUser = (req as any).user as DbUser;
+    const { apiKey, fromEmail } = req.body || {};
+
+    if (!apiKey || !String(apiKey).trim().startsWith('re_')) {
+      return res.status(400).json({ success: false, error: 'Please provide a valid Resend API key (starts with re_).' });
+    }
+    const cleanKey = String(apiKey).trim();
+    const cleanFrom = String(fromEmail || 'Churnveda <onboarding@resend.dev>').trim();
+
+    const rRes = await fetch('https://api.resend.com/domains', {
+      signal: AbortSignal.timeout(12000),
+      headers: { Authorization: `Bearer ${cleanKey}` }
+    });
+    const rData = await rRes.json().catch(() => ({} as any));
+    if (!rRes.ok && rRes.status === 401) {
+      return res.status(400).json({
+        success: false,
+        error: sanitizeErrorMessage(rData?.message || 'Resend rejected the API key.')
+      });
+    }
+
+    await saveEncryptedWorkspaceConnection({
+      workspaceId,
+      providerId: 'resend',
+      accountLabel: cleanFrom,
+      credentials: { apiKey: cleanKey, fromEmail: cleanFrom },
+      syncedRecordsCount: Array.isArray(rData?.data) ? rData.data.length : 1,
+      statusText: 'Connected (Email Delivery Active)'
+    });
+
+    const integrations = await buildWorkspaceIntegrationsList(workspaceId);
+    await db.auditLogs.record({
+      workspaceId,
+      actorId: authUser.id,
+      actorEmail: authUser.email,
+      action: 'integration.resend_connected',
+      targetType: 'integration',
+      targetId: 'resend'
+    }).catch(() => {});
+
+    return res.json({ success: true, message: 'Verified and connected Resend email delivery.', integrations });
+  } catch (err: any) {
+    return res.status(400).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to verify Resend API key.')
+    });
+  }
+});
+
+app.post('/api/integrations/intercom/connect', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const authUser = (req as any).user as DbUser;
+    const fbCtx = getFirebaseCtx(req);
+    const { accessToken } = req.body || {};
+
+    if (!accessToken) {
+      return res.status(400).json({ success: false, error: 'Intercom Access Token is required.' });
+    }
+    const verified = await verifyIntercomCredentials(String(accessToken));
+    const wsCustomers = customersDatabase.filter((c) => (c.workspaceId || 'ws-default') === workspaceId);
+    const { syncedCount, updatedCustomers } = await syncIntercomWorkspaceSignals(
+      workspaceId,
+      String(accessToken),
+      wsCustomers
+    );
+    await upsertSyncedWorkspaceCustomers(workspaceId, updatedCustomers, fbCtx);
+
+    await saveEncryptedWorkspaceConnection({
+      workspaceId,
+      providerId: 'intercom',
+      accountLabel: verified.accountLabel,
+      credentials: { accessToken: String(accessToken).trim() },
+      syncedRecordsCount: syncedCount,
+      statusText: `Connected (${syncedCount} threads synced)`
+    });
+
+    const integrations = await buildWorkspaceIntegrationsList(workspaceId);
+    await db.auditLogs.record({
+      workspaceId,
+      actorId: authUser.id,
+      actorEmail: authUser.email,
+      action: 'integration.intercom_connected',
+      targetType: 'integration',
+      targetId: 'intercom'
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      syncedCount,
+      message: `Connected Intercom (${verified.accountLabel}) and synced ${syncedCount} conversations.`,
+      integrations
+    });
+  } catch (err: any) {
+    return res.status(400).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to verify Intercom access token.')
+    });
+  }
+});
+
+app.post('/api/integrations/mixpanel/connect', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const authUser = (req as any).user as DbUser;
+    const fbCtx = getFirebaseCtx(req);
+    const { projectId, region, serviceAccountUser, serviceAccountSecret, periodDays } = req.body || {};
+
+    if (!projectId || !serviceAccountUser || !serviceAccountSecret) {
+      return res.status(400).json({
+        success: false,
+        error: 'Mixpanel Project ID, Service Account Username, and Service Account Secret are required.'
+      });
+    }
+
+    const chosenRegion = region === 'eu' ? 'eu' : 'us';
+    const verified = await verifyMixpanelAnalyticsCredentials({
+      projectId: String(projectId),
+      region: chosenRegion,
+      serviceAccountUser: String(serviceAccountUser),
+      serviceAccountSecret: String(serviceAccountSecret)
+    });
+    const wsCustomers = customersDatabase.filter((c) => (c.workspaceId || 'ws-default') === workspaceId);
+    const { syncedCount, updatedCustomers } = await syncMixpanelAnalytics({
+      workspaceId,
+      projectId: String(projectId),
+      region: chosenRegion,
+      serviceAccountUser: String(serviceAccountUser),
+      serviceAccountSecret: String(serviceAccountSecret),
+      periodDays: Number(periodDays || 30),
+      existingCustomers: wsCustomers
+    });
+    await upsertSyncedWorkspaceCustomers(workspaceId, updatedCustomers, fbCtx);
+
+    await saveEncryptedWorkspaceConnection({
+      workspaceId,
+      providerId: 'mixpanel',
+      accountLabel: verified.accountLabel,
+      credentials: {
+        projectId: String(projectId).trim(),
+        region: chosenRegion,
+        serviceAccountUser: String(serviceAccountUser).trim(),
+        serviceAccountSecret: String(serviceAccountSecret).trim()
+      },
+      syncedRecordsCount: syncedCount,
+      metadata: { region: chosenRegion, periodDays: Number(periodDays || 30) },
+      statusText: `Connected (${syncedCount} events/profiles synced)`
+    });
+
+    const integrations = await buildWorkspaceIntegrationsList(workspaceId);
+    const mpItem = integrations.find((i) => i.id === 'mixpanel');
+    if (fbCtx && mpItem) {
+      await firebaseBackend.integrations.upsert(fbCtx, mpItem).catch(() => {});
+    }
+
+    await db.auditLogs.record({
+      workspaceId,
+      actorId: authUser.id,
+      actorEmail: authUser.email,
+      action: 'integration.mixpanel_connected',
+      targetType: 'integration',
+      targetId: 'mixpanel',
+      metadata: { syncedCount, region: chosenRegion }
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      syncedCount,
+      message: `Connected Mixpanel (${verified.accountLabel}) and synced ${syncedCount} records.`,
+      integrations
+    });
+  } catch (err: any) {
+    return res.status(400).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to verify Mixpanel service account credentials.')
+    });
+  }
+});
+
+// 8F. Analytics Hub Connectors: PostHog, Amplitude, GA4, Microsoft Clarity & Usage Intelligence
+app.post('/api/integrations/posthog/projects', requireAuth, async (req, res) => {
+  try {
+    const { host, apiKey } = req.body || {};
+    if (!apiKey) {
+      return res.status(400).json({ success: false, error: 'PostHog Personal API Key is required.' });
+    }
+    const { host: normalizedHost, projects } = await listPostHogProjects(String(host || 'us'), String(apiKey));
+    return res.json({ success: true, host: normalizedHost, projects });
+  } catch (err: any) {
+    return res.status(err?.status && err.status >= 400 && err.status < 500 ? err.status : 400).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Unable to list PostHog projects.')
+    });
+  }
+});
+
+app.post('/api/integrations/posthog/connect', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const authUser = (req as any).user as DbUser;
+    const fbCtx = getFirebaseCtx(req);
+    const { host, apiKey, projectId, periodDays } = req.body || {};
+
+    if (!apiKey) {
+      return res.status(400).json({ success: false, error: 'PostHog Personal API Key is required.' });
+    }
+
+    const verified = await verifyPostHogCredentials(
+      String(host || 'us'),
+      String(apiKey),
+      projectId ? String(projectId) : undefined
+    );
+    const wsCustomers = customersDatabase.filter((c) => (c.workspaceId || 'ws-default') === workspaceId);
+    const { syncedCount, updatedCustomers, nextCursor } = await syncPostHogAnalytics({
+      workspaceId,
+      host: verified.host,
+      apiKey: String(apiKey),
+      projectId: verified.projectId,
+      periodDays: Number(periodDays || 30),
+      existingCustomers: wsCustomers
+    });
+    await upsertSyncedWorkspaceCustomers(workspaceId, updatedCustomers, fbCtx);
+
+    await saveEncryptedWorkspaceConnection({
+      workspaceId,
+      providerId: 'posthog',
+      accountLabel: verified.accountLabel,
+      credentials: {
+        host: verified.host,
+        apiKey: String(apiKey).trim(),
+        projectId: verified.projectId
+      },
+      syncedRecordsCount: syncedCount,
+      metadata: {
+        host: verified.host,
+        projectId: verified.projectId,
+        periodDays: Number(periodDays || 30),
+        lastCursor: nextCursor
+      },
+      statusText: `Connected (${syncedCount} events synced)`
+    });
+
+    const integrations = await buildWorkspaceIntegrationsList(workspaceId);
+    const phItem = integrations.find((i) => i.id === 'posthog');
+    if (fbCtx && phItem) {
+      await firebaseBackend.integrations.upsert(fbCtx, phItem).catch(() => {});
+    }
+
+    await db.auditLogs.record({
+      workspaceId,
+      actorId: authUser.id,
+      actorEmail: authUser.email,
+      action: 'integration.posthog_connected',
+      targetType: 'integration',
+      targetId: 'posthog',
+      metadata: { projectId: verified.projectId, syncedCount }
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      syncedCount,
+      message: `Connected PostHog (${verified.accountLabel}) and synced ${syncedCount} product events.`,
+      integrations
+    });
+  } catch (err: any) {
+    return res.status(err?.status && err.status >= 400 && err.status < 500 ? err.status : 400).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to connect PostHog.')
+    });
+  }
+});
+
+app.post('/api/integrations/amplitude/connect', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const authUser = (req as any).user as DbUser;
+    const fbCtx = getFirebaseCtx(req);
+    const { apiKey, secretKey, region, periodDays } = req.body || {};
+
+    if (!apiKey || !secretKey) {
+      return res.status(400).json({ success: false, error: 'Amplitude API Key and Secret Key are required.' });
+    }
+
+    const chosenRegion = region === 'eu' ? 'eu' : 'us';
+    const verified = await verifyAmplitudeCredentials({
+      apiKey: String(apiKey),
+      secretKey: String(secretKey),
+      region: chosenRegion
+    });
+    const wsCustomers = customersDatabase.filter((c) => (c.workspaceId || 'ws-default') === workspaceId);
+    const { syncedCount, updatedCustomers } = await syncAmplitudeAnalytics({
+      workspaceId,
+      apiKey: String(apiKey),
+      secretKey: String(secretKey),
+      region: chosenRegion,
+      periodDays: Number(periodDays || 30),
+      existingCustomers: wsCustomers
+    });
+    await upsertSyncedWorkspaceCustomers(workspaceId, updatedCustomers, fbCtx);
+
+    await saveEncryptedWorkspaceConnection({
+      workspaceId,
+      providerId: 'amplitude',
+      accountLabel: verified.accountLabel,
+      credentials: {
+        apiKey: String(apiKey).trim(),
+        secretKey: String(secretKey).trim(),
+        region: chosenRegion
+      },
+      syncedRecordsCount: syncedCount,
+      metadata: { region: chosenRegion, periodDays: Number(periodDays || 30) },
+      statusText: `Connected (${syncedCount} events synced)`
+    });
+
+    const integrations = await buildWorkspaceIntegrationsList(workspaceId);
+    const ampItem = integrations.find((i) => i.id === 'amplitude');
+    if (fbCtx && ampItem) {
+      await firebaseBackend.integrations.upsert(fbCtx, ampItem).catch(() => {});
+    }
+
+    await db.auditLogs.record({
+      workspaceId,
+      actorId: authUser.id,
+      actorEmail: authUser.email,
+      action: 'integration.amplitude_connected',
+      targetType: 'integration',
+      targetId: 'amplitude',
+      metadata: { region: chosenRegion, syncedCount }
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      syncedCount,
+      message: `Connected ${verified.accountLabel} and synced ${syncedCount} events.`,
+      integrations
+    });
+  } catch (err: any) {
+    return res.status(err?.status && err.status >= 400 && err.status < 500 ? err.status : 400).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to connect Amplitude.')
+    });
+  }
+});
+
+app.post('/api/integrations/ga4/properties', requireAuth, async (req, res) => {
+  try {
+    const { serviceAccountJson, accessToken } = req.body || {};
+    let authConfig: Ga4AuthConfig;
+    if (serviceAccountJson) {
+      authConfig = { mode: 'service_account', serviceAccount: parseAndValidateGa4ServiceAccount(String(serviceAccountJson)) };
+    } else if (accessToken) {
+      authConfig = { mode: 'oauth_token', accessToken: String(accessToken) };
+    } else {
+      return res.status(400).json({ success: false, error: 'Provide either Service Account JSON or a Google OAuth token.' });
+    }
+    const properties = await listGa4Properties(authConfig);
+    return res.json({ success: true, properties });
+  } catch (err: any) {
+    return res.status(err?.status && err.status >= 400 && err.status < 500 ? err.status : 400).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to list GA4 properties.')
+    });
+  }
+});
+
+app.post('/api/integrations/ga4/connect', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const authUser = (req as any).user as DbUser;
+    const fbCtx = getFirebaseCtx(req);
+    const { serviceAccountJson, accessToken, propertyId, periodDays } = req.body || {};
+
+    let authConfig: Ga4AuthConfig;
+    let storedCreds: Record<string, unknown>;
+    if (serviceAccountJson) {
+      const sa = parseAndValidateGa4ServiceAccount(String(serviceAccountJson));
+      authConfig = { mode: 'service_account', serviceAccount: sa };
+      storedCreds = { serviceAccount: sa };
+    } else if (accessToken) {
+      authConfig = { mode: 'oauth_token', accessToken: String(accessToken) };
+      storedCreds = { accessToken: String(accessToken).trim() };
+    } else {
+      return res.status(400).json({ success: false, error: 'GA4 Service Account JSON or Google OAuth access token is required.' });
+    }
+
+    const verified = await verifyGa4Credentials(authConfig, propertyId ? String(propertyId) : undefined);
+    const insight = await syncGa4SiteInsights({
+      workspaceId,
+      propertyId: verified.propertyId,
+      periodDays: Number(periodDays || 30),
+      authConfig
+    });
+
+    await saveEncryptedWorkspaceConnection({
+      workspaceId,
+      providerId: 'ga4',
+      accountLabel: verified.accountLabel,
+      credentials: {
+        ...storedCreds,
+        propertyId: verified.propertyId
+      },
+      syncedRecordsCount: insight.summary.sessions,
+      metadata: { propertyId: verified.propertyId, periodDays: Number(periodDays || 30) },
+      statusText: `Connected (${insight.summary.sessions} sessions synced)`
+    });
+
+    const integrations = await buildWorkspaceIntegrationsList(workspaceId);
+    const gaItem = integrations.find((i) => i.id === 'ga4');
+    if (fbCtx && gaItem) {
+      await firebaseBackend.integrations.upsert(fbCtx, gaItem).catch(() => {});
+    }
+
+    await db.auditLogs.record({
+      workspaceId,
+      actorId: authUser.id,
+      actorEmail: authUser.email,
+      action: 'integration.ga4_connected',
+      targetType: 'integration',
+      targetId: 'ga4',
+      metadata: { propertyId: verified.propertyId, sessions: insight.summary.sessions }
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      syncedCount: insight.summary.sessions,
+      message: `Connected ${verified.accountLabel} and synced ${insight.summary.sessions} web sessions.`,
+      integrations
+    });
+  } catch (err: any) {
+    return res.status(err?.status && err.status >= 400 && err.status < 500 ? err.status : 400).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to connect Google Analytics 4.')
+    });
+  }
+});
+
+app.post('/api/integrations/clarity/connect', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const authUser = (req as any).user as DbUser;
+    const fbCtx = getFirebaseCtx(req);
+    const { projectApiToken, numOfDays } = req.body || {};
+
+    if (!projectApiToken) {
+      return res.status(400).json({ success: false, error: 'Microsoft Clarity Project API Token is required.' });
+    }
+
+    const verified = await verifyClarityCredentials(String(projectApiToken));
+    const insight = await syncClaritySiteInsights({
+      workspaceId,
+      projectApiToken: String(projectApiToken),
+      periodDays: Number(numOfDays || 3)
+    });
+
+    await saveEncryptedWorkspaceConnection({
+      workspaceId,
+      providerId: 'clarity',
+      accountLabel: verified.accountLabel,
+      credentials: { projectApiToken: String(projectApiToken).trim() },
+      syncedRecordsCount: insight.summary.sessions,
+      metadata: { numOfDays: insight.periodDays },
+      statusText: `Connected (${insight.summary.sessions} UX sessions synced)`
+    });
+
+    const integrations = await buildWorkspaceIntegrationsList(workspaceId);
+    const clarityItem = integrations.find((i) => i.id === 'clarity');
+    if (fbCtx && clarityItem) {
+      await firebaseBackend.integrations.upsert(fbCtx, clarityItem).catch(() => {});
+    }
+
+    await db.auditLogs.record({
+      workspaceId,
+      actorId: authUser.id,
+      actorEmail: authUser.email,
+      action: 'integration.clarity_connected',
+      targetType: 'integration',
+      targetId: 'clarity',
+      metadata: { sessions: insight.summary.sessions }
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      syncedCount: insight.summary.sessions,
+      message: `Connected Microsoft Clarity and synced ${insight.summary.sessions} UX sessions (${insight.periodDays}d window).`,
+      integrations
+    });
+  } catch (err: any) {
+    return res.status(err?.status && err.status >= 400 && err.status < 500 ? err.status : 400).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to connect Microsoft Clarity.')
+    });
+  }
+});
+
+app.get('/api/analytics/usage-intelligence', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const periodDays = Number(req.query.periodDays || 30);
+    const providerFilter = req.query.provider ? String(req.query.provider) : undefined;
+    const integrations = await buildWorkspaceIntegrationsList(workspaceId);
+    const payload = await buildCustomerUsageIntelligence({
+      workspaceId,
+      customers: customersDatabase,
+      integrations,
+      periodDays,
+      providerFilter
+    });
+    return res.json(payload);
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to load customer usage intelligence.')
+    });
+  }
+});
+
+app.post('/api/analytics/usage-intelligence/sync', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const fbCtx = getFirebaseCtx(req);
+    const periodDays = Number(req.body?.periodDays || 30);
+    const requestedProvider = req.body?.providerId ? String(req.body.providerId) : null;
+
+    const integrations = await buildWorkspaceIntegrationsList(workspaceId);
+    const analyticsIds = new Set(['posthog', 'mixpanel', 'amplitude', 'ga4', 'clarity']);
+    const targets = integrations
+      .filter((i) => analyticsIds.has(i.id) && i.isConnected && (!requestedProvider || i.id === requestedProvider))
+      .map((i) => i.id);
+
+    const errors: string[] = [];
+    let totalSynced = 0;
+    for (const id of targets) {
+      try {
+        const conn = await db.integrationConnections.get(workspaceId, id);
+        if (conn) {
+          await db.integrationConnections.upsert({
+            ...conn,
+            metadata_json: { ...(conn.metadata_json || {}), periodDays }
+          });
+        }
+        const out = await syncSingleConnectedIntegration(workspaceId, id, fbCtx);
+        totalSynced += out.syncedCount;
+      } catch (err: any) {
+        errors.push(`${id}: ${sanitizeErrorMessage(err?.message || 'sync failed')}`);
+      }
+    }
+
+    const updatedIntegrations = await buildWorkspaceIntegrationsList(workspaceId);
+    const payload = await buildCustomerUsageIntelligence({
+      workspaceId,
+      customers: customersDatabase,
+      integrations: updatedIntegrations,
+      periodDays
+    });
+
+    return res.json({
+      ...payload,
+      syncedCount: totalSynced,
+      syncErrors: errors
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to refresh usage intelligence.')
+    });
+  }
+});
+
+app.post('/api/integrations/:providerId/disconnect', requireAuth, async (req, res) => {
+  const providerId = String(req.params.providerId || '').trim();
+  const workspaceId = (req as any).workspaceId as string;
+  const authUser = (req as any).user as DbUser;
+  const fbCtx = getFirebaseCtx(req);
+
+  const validProvider = INTEGRATION_CATALOG.find((c) => c.id === providerId);
+  if (!validProvider) {
+    return res.status(404).json({ success: false, error: 'Unknown integration provider.' });
   }
 
-  res.json({ success: true, integrations: wsIntegrations });
+  const existing = await db.integrationConnections.get(workspaceId, providerId);
+  if (providerId === 'stripe' && existing?.encrypted_credentials) {
+    const creds = decryptIntegrationCredentials(existing.encrypted_credentials);
+    if (creds?.stripeUserId) {
+      await deauthorizeStripeConnectAccount(String(creds.stripeUserId));
+    }
+  }
+  await db.integrationConnections.delete(workspaceId, providerId);
+  await db.analytics.deleteProviderData(workspaceId, providerId).catch(() => {});
+
+  const integrations = await buildWorkspaceIntegrationsList(workspaceId);
+  const item = integrations.find((i) => i.id === providerId);
+  if (fbCtx && item) {
+    await firebaseBackend.integrations.upsert(fbCtx, item).catch(() => {});
+  }
+
+  await db.auditLogs.record({
+    workspaceId,
+    actorId: authUser.id,
+    actorEmail: authUser.email,
+    action: 'integration.disconnected',
+    targetType: 'integration',
+    targetId: providerId
+  }).catch(() => {});
+
+  return res.json({ success: true, integrations });
 });
 
 // ----------------------------------------------------
@@ -2731,9 +3874,9 @@ const CSV_TEMPLATE_HEADERS = [
 
 const handleDownloadCsvTemplate = (_req: express.Request, res: express.Response) => {
   const sampleRows = [
-    'contact@acmeworks.io,2400,2025-01-15,Acme Works Inc,Enterprise,88,High,2026-03-20,45,2,Current,2026-05-15,Severe login drop and unresolved ticket,Schedule VIP executive sync,Alex Vance',
-    'ops@quickstart.co,850,2025-04-10,QuickStart Systems,Growth,55,Medium,2026-03-24,70,1,Current,2026-06-01,Feature adoption slowdown,Offer annual contract concession,Sarah Jenkins',
-    'founder@streamline.dev,299,2025-08-01,StreamLine App,Starter,22,Low,2026-03-26,90,0,Current,2026-08-01,Healthy baseline engagement,Proactive tips sequence,Alex Vance'
+    'contact@acmeworks.io,2400,2025-01-15,Acme Works Inc,Enterprise,88,High,2026-03-20,45,2,Current,2026-05-15,Severe login drop and unresolved ticket,Schedule VIP executive sync,Customer Success',
+    'ops@quickstart.co,850,2025-04-10,QuickStart Systems,Growth,55,Medium,2026-03-24,70,1,Current,2026-06-01,Feature adoption slowdown,Offer annual contract concession,Account Team',
+    'founder@streamline.dev,299,2025-08-01,StreamLine App,Starter,22,Low,2026-03-26,90,0,Current,2026-08-01,Healthy baseline engagement,Proactive tips sequence,Customer Success'
   ];
   const csvContent = [CSV_TEMPLATE_HEADERS.join(','), ...sampleRows].join('\n');
   res.setHeader('Content-Type', 'text/csv');
@@ -2962,7 +4105,8 @@ app.post('/api/customers/import', requireAuth, csvImportLimiter, async (req, res
     fileName = 'import.csv',
     deduplicationMode = 'overwrite', // 'overwrite' | 'skip'
     validateOnly = false,
-    importValidOnly = true
+    importValidOnly = true,
+    columnMapping
   } = req.body;
 
   // File payload security check: Reject payloads exceeding 10MB
@@ -3202,8 +4346,9 @@ Return a strictly valid JSON object matching this schema:
       return vals;
     };
 
-    // Header extraction
-    const rawHeaders = parseLine(lines[0], delimiter).map(h => h.trim().toLowerCase().replace(/^["']|["']$/g, ''));
+    // Header extraction (preserve exact index + normalized lowercase name)
+    const rawHeadersOriginal = parseLine(lines[0], delimiter).map(h => h.trim().replace(/^["']|["']$/g, ''));
+    const rawHeaders = rawHeadersOriginal.map(h => h.toLowerCase());
     
     // Comprehensive header alias mapping
     const headerMap: Record<string, string> = {};
@@ -3214,13 +4359,13 @@ Return a strictly valid JSON object matching this schema:
       } else if (['customername', 'name', 'company', 'companyname', 'account', 'accountname', 'organization', 'org', 'orgname', 'client', 'clientname', 'customer', 'business', 'businessname', 'accounttitle', 'entity', 'title'].includes(cleanH)) {
         headerMap['company_name'] = h;
         headerMap['customer_name'] = h;
-      } else if (['email', 'workemail', 'contactemail', 'primaryemail', 'useremail', 'billingemail', 'mail', 'emailaddress', 'contact', 'loginemail', 'address'].includes(cleanH)) {
+      } else if (['email', 'workemail', 'contactemail', 'primaryemail', 'useremail', 'billingemail', 'mail', 'emailaddress', 'contact', 'loginemail', 'address', 'customeremail'].includes(cleanH)) {
         headerMap['email'] = h;
       } else if (['plan', 'subscription', 'tier', 'pricingtier', 'package', 'planlevel', 'product', 'serviceplan', 'level', 'type', 'subscriptiontier', 'planname'].includes(cleanH)) {
         headerMap['plan'] = h;
-      } else if (['mrr', 'monthlyrevenue', 'monthlyrecurringrevenue', 'revenue', 'arr', 'amount', 'monthlyamount', 'billingamount', 'spend', 'price', 'subscriptionfee', 'recurring', 'value', 'total', 'cost', 'rate', 'fee', 'mrrusd', 'mrrinr'].includes(cleanH)) {
+      } else if (['mrr', 'monthlyrevenue', 'monthlyrecurringrevenue', 'revenue', 'arr', 'amount', 'monthlyamount', 'billingamount', 'spend', 'price', 'subscriptionfee', 'recurring', 'value', 'total', 'cost', 'rate', 'fee', 'mrrusd', 'mrrinr', 'planamount'].includes(cleanH)) {
         headerMap['mrr'] = h;
-      } else if (['signupdate', 'startdate', 'customersince', 'createdat', 'creationdate', 'joined', 'joinedat', 'date', 'registrationdate', 'added', 'created', 'start', 'since', 'onboardingdate', 'timestamp'].includes(cleanH)) {
+      } else if (['signupdate', 'startdate', 'customersince', 'createdat', 'creationdate', 'joined', 'joinedat', 'date', 'registrationdate', 'added', 'created', 'start', 'since', 'onboardingdate', 'timestamp', 'createdutc'].includes(cleanH)) {
         headerMap['signup_date'] = h;
       } else if (['lastlogin', 'lastlogindate', 'lastactive', 'lastactivedate', 'lastactivity', 'lastactivitydate', 'lastseen', 'lastsession', 'recentlogin'].includes(cleanH)) {
         headerMap['last_activity_date'] = h;
@@ -3228,7 +4373,9 @@ Return a strictly valid JSON object matching this schema:
       } else if (['lastlogindays', 'lastlogindaysago', 'dayssincelastlogin', 'inactivedays', 'daysinactive', 'logindays'].includes(cleanH)) {
         headerMap['last_login_days_ago'] = h;
         headerMap['last_login_days'] = h;
-      } else if (['healthscore', 'health', 'score', 'riskscore', 'risk_score', 'churnscore'].includes(cleanH)) {
+      } else if (['healthscore', 'health'].includes(cleanH)) {
+        headerMap['health_score'] = h;
+      } else if (['riskscore', 'churnscore', 'score'].includes(cleanH)) {
         headerMap['risk_score'] = h;
       } else if (['risklevel', 'risk_level', 'riskcategory', 'risk'].includes(cleanH)) {
         headerMap['risk_level'] = h;
@@ -3236,17 +4383,19 @@ Return a strictly valid JSON object matching this schema:
         headerMap['active_users_7d'] = h;
       } else if (['usagescorepercent', 'usagescore', 'usage', 'usagetrend'].includes(cleanH)) {
         headerMap['usage_score_percent'] = h;
-      } else if (['supporttickets30d', 'ticketslast30days', 'tickets', 'openticketscount', 'opensupporttickets', 'open_support_tickets', 'supporttickets', 'issues'].includes(cleanH)) {
+      } else if (['supporttickets30d', 'ticketslast30days', 'tickets', 'openticketscount', 'opensupporttickets', 'supporttickets', 'issues'].includes(cleanH)) {
         headerMap['open_support_tickets'] = h;
-      } else if (['paymentstatus', 'payment_status', 'billingstatus', 'payment'].includes(cleanH)) {
+      } else if (['npsscore', 'nps'].includes(cleanH)) {
+        headerMap['nps_score'] = h;
+      } else if (['paymentstatus', 'billingstatus', 'payment', 'invoicestatus'].includes(cleanH)) {
         headerMap['payment_status'] = h;
-      } else if (['renewaldate', 'renewal_date', 'renewal', 'renewsat', 'nextrenewal'].includes(cleanH)) {
+      } else if (['renewaldate', 'renewal', 'renewsat', 'nextrenewal', 'currentperiodend'].includes(cleanH)) {
         headerMap['renewal_date'] = h;
-      } else if (['riskreason', 'risk_reason', 'reason', 'churnreason'].includes(cleanH)) {
+      } else if (['riskreason', 'reason', 'churnreason'].includes(cleanH)) {
         headerMap['risk_reason'] = h;
-      } else if (['recommendedaction', 'recommended_action', 'action', 'playbook'].includes(cleanH)) {
+      } else if (['recommendedaction', 'action', 'playbook'].includes(cleanH)) {
         headerMap['recommended_action'] = h;
-      } else if (['accountowner', 'account_owner', 'owner', 'csm', 'assignedto'].includes(cleanH)) {
+      } else if (['accountowner', 'owner', 'csm', 'assignedto'].includes(cleanH)) {
         headerMap['account_owner'] = h;
       } else if (['phone', 'phonenumber', 'mobile', 'cell', 'telephone', 'contactnumber', 'tel', 'whatsapp'].includes(cleanH)) {
         headerMap['phone'] = h;
@@ -3263,6 +4412,29 @@ Return a strictly valid JSON object matching this schema:
       }
     });
 
+    // Apply explicit user columnMapping overrides (e.g., { email: "Work Email", mrr: "Monthly Amount" })
+    if (columnMapping && typeof columnMapping === 'object') {
+      Object.entries(columnMapping).forEach(([canonicalField, csvHeaderName]) => {
+        if (!csvHeaderName || typeof csvHeaderName !== 'string') return;
+        const normalizedCsvHeader = csvHeaderName.trim().toLowerCase();
+        if (rawHeaders.includes(normalizedCsvHeader)) {
+          headerMap[canonicalField] = normalizedCsvHeader;
+          if (canonicalField === 'company_name' || canonicalField === 'customer_name') {
+            headerMap['company_name'] = normalizedCsvHeader;
+            headerMap['customer_name'] = normalizedCsvHeader;
+          }
+          if (canonicalField === 'last_login' || canonicalField === 'last_activity_date') {
+            headerMap['last_login'] = normalizedCsvHeader;
+            headerMap['last_activity_date'] = normalizedCsvHeader;
+          }
+          if (canonicalField === 'last_login_days' || canonicalField === 'last_login_days_ago') {
+            headerMap['last_login_days'] = normalizedCsvHeader;
+            headerMap['last_login_days_ago'] = normalizedCsvHeader;
+          }
+        }
+      });
+    }
+
     // STRICT HEADER VALIDATION
     const missingHeaders: string[] = [];
     if (!headerMap['email']) missingHeaders.push('email');
@@ -3272,8 +4444,9 @@ Return a strictly valid JSON object matching this schema:
     if (missingHeaders.length > 0) {
       return res.status(400).json({
         success: false,
-        error: `Your CSV file is missing the following required column(s): ${missingHeaders.join(', ')}. Please update your file or download our template before importing.`,
-        missingHeaders
+        error: `Your CSV file is missing the following required column(s): ${missingHeaders.join(', ')}. Please map the columns or download our template before importing.`,
+        missingHeaders,
+        detectedHeaders: rawHeadersOriginal
       });
     }
 
@@ -3350,22 +4523,30 @@ Return a strictly valid JSON object matching this schema:
   records.forEach((row, idx) => {
     const rowNum = idx + 1;
     const rawCustId = (row['customer_id'] || '').trim();
-    const rawCustName = (row['customer_name'] || '').trim();
+    const rawCustName = (row['customer_name'] || row['company_name'] || '').trim();
     const rawEmail = (row['email'] || '').trim();
     const planRaw = (row['plan'] || '').trim().toLowerCase();
     const mrrRaw = row['mrr'];
     const signupDateRaw = (row['signup_date'] || '').trim();
-    const lastLoginRaw = (row['last_login'] || '').trim();
-    const lastLoginDaysRaw = (row['last_login_days'] || '').trim();
+    const lastLoginRaw = (row['last_login'] || row['last_activity_date'] || row['last_login_date'] || '').trim();
+    const lastLoginDaysRaw = (row['last_login_days_ago'] || row['last_login_days'] || '').trim();
     const healthScoreRaw = (row['health_score'] || '').trim();
-    const supportTicketsRaw = (row['support_tickets_30d'] || row['open_tickets_count'] || '').trim();
+    const explicitRiskScoreRaw = (row['risk_score'] || '').trim();
+    const supportTicketsRaw = (row['open_support_tickets'] || row['support_tickets_30d'] || row['open_tickets_count'] || row['support_tickets'] || '').trim();
     const npsScoreRaw = (row['nps_score'] || '').trim();
+    const paymentStatusRaw = (row['payment_status'] || '').trim();
+    const renewalDateRaw = (row['renewal_date'] || '').trim();
+    const usageScoreRaw = (row['usage_score_percent'] || '').trim();
+    const activeUsersRaw = (row['active_users_7d'] || '').trim();
+    const riskReasonRaw = (row['risk_reason'] || '').trim();
+    const recActionRaw = (row['recommended_action'] || '').trim();
+    const ownerRaw = (row['account_owner'] || '').trim();
 
     // 1. Resolve customer_name with fallback
     const custName = rawCustName || (rawEmail ? rawEmail.split('@')[0].replace(/[._-]/g, ' ').replace(/\b\w/g, l => l.toUpperCase()) : '') || `Account #${rowNum}`;
 
-    // 2. Resolve customer_id with fallback
-    const custId = rawCustId || (rawCustName ? `cust_${rawCustName.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 12)}_${rowNum}` : '') || (rawEmail ? `cust_${rawEmail.split('@')[0].toLowerCase().replace(/[^a-z0-9]/g, '')}` : '') || `cust_imp_${Date.now().toString(36)}_${rowNum}`;
+    // 2. Resolve customer_id with deterministic fallback
+    const custId = rawCustId || (rawEmail ? `cust_${rawEmail.toLowerCase().replace(/[^a-z0-9]/g, '_').slice(0, 28)}` : '') || `cust_imp_${rowNum}`;
 
     // 3. Strictly validate email (reject missing/malformed addresses instead of fabricating example.com)
     if (!rawEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
@@ -3392,11 +4573,13 @@ Return a strictly valid JSON object matching this schema:
       return;
     }
 
-    // 5. Validate and map plan (Starter, Growth, Pro)
-    let mappedPlan: 'Starter' | 'Growth' | 'Pro' = 'Growth';
+    // 5. Validate and map plan (Starter, Growth, Pro, Enterprise)
+    let mappedPlan: 'Starter' | 'Growth' | 'Pro' | 'Enterprise' = 'Growth';
     if (['starter', 'basic', 'tier1'].some(s => planRaw.includes(s))) {
       mappedPlan = 'Starter';
-    } else if (['pro', 'enterprise', 'premium', 'tier3'].some(s => planRaw.includes(s))) {
+    } else if (['enterprise'].some(s => planRaw.includes(s))) {
+      mappedPlan = 'Enterprise';
+    } else if (['pro', 'premium', 'tier3'].some(s => planRaw.includes(s))) {
       mappedPlan = 'Pro';
     } else if (['growth', 'standard', 'tier2'].some(s => planRaw.includes(s))) {
       mappedPlan = 'Growth';
@@ -3418,18 +4601,21 @@ Return a strictly valid JSON object matching this schema:
       return;
     }
 
-    // 7. Validate optional last_login / last_login_days
-    let daysSinceLogin = 4;
+    // 7. Parse optional last_login / last_login_days ONLY if provided
+    let daysSinceLogin: number | undefined = undefined;
+    let resolvedLastLoginDate: string | undefined = undefined;
     if (lastLoginDaysRaw && !isNaN(Number(lastLoginDaysRaw))) {
-      daysSinceLogin = Math.max(0, Number(lastLoginDaysRaw));
+      daysSinceLogin = Math.max(0, Math.round(Number(lastLoginDaysRaw)));
+      resolvedLastLoginDate = new Date(Date.now() - daysSinceLogin * 86400000).toISOString().split('T')[0];
     } else if (lastLoginRaw) {
       const parsedLastLogin = Date.parse(lastLoginRaw);
       if (!isNaN(parsedLastLogin)) {
         daysSinceLogin = Math.max(0, Math.floor((Date.now() - parsedLastLogin) / 86400000));
+        resolvedLastLoginDate = new Date(parsedLastLogin).toISOString().split('T')[0];
       }
     }
 
-    // 8. Validate optional health_score (0-100)
+    // 8. Parse optional health_score (0-100) OR explicit risk_score (0-100)
     let parsedHealthScore: number | null = null;
     if (healthScoreRaw !== '' && healthScoreRaw !== 'null' && healthScoreRaw !== 'undefined') {
       const hVal = Number(healthScoreRaw);
@@ -3437,9 +4623,16 @@ Return a strictly valid JSON object matching this schema:
         parsedHealthScore = Math.round(hVal);
       }
     }
+    let parsedExplicitRisk: number | null = null;
+    if (explicitRiskScoreRaw !== '' && explicitRiskScoreRaw !== 'null' && explicitRiskScoreRaw !== 'undefined') {
+      const rVal = Number(explicitRiskScoreRaw);
+      if (!isNaN(rVal) && rVal >= 0 && rVal <= 100) {
+        parsedExplicitRisk = Math.round(rVal);
+      }
+    }
 
-    // 9. Validate optional support_tickets_30d (>= 0)
-    let parsedTickets = 0;
+    // 9. Parse optional support_tickets (>= 0)
+    let parsedTickets: number | undefined = undefined;
     if (supportTicketsRaw !== '' && supportTicketsRaw !== 'null' && supportTicketsRaw !== 'undefined') {
       const tVal = Number(supportTicketsRaw);
       if (!isNaN(tVal) && tVal >= 0) {
@@ -3447,7 +4640,7 @@ Return a strictly valid JSON object matching this schema:
       }
     }
 
-    // 10. Validate optional nps_score (0-10)
+    // 10. Parse optional nps_score (0-10)
     let parsedNps: number | null = null;
     if (npsScoreRaw !== '' && npsScoreRaw !== 'null' && npsScoreRaw !== 'undefined') {
       const nVal = Number(npsScoreRaw);
@@ -3456,9 +4649,34 @@ Return a strictly valid JSON object matching this schema:
       }
     }
 
+    // 11. Parse optional payment_status, renewal_date, and usage_score_percent
+    let mappedPaymentStatus: 'Current' | 'Retried' | 'Failed' | 'Disputed' = 'Current';
+    const pLow = paymentStatusRaw.toLowerCase();
+    if (pLow.includes('fail') || pLow.includes('past_due') || pLow.includes('overdue') || pLow.includes('unpaid')) {
+      mappedPaymentStatus = 'Failed';
+    } else if (pLow.includes('retr')) {
+      mappedPaymentStatus = 'Retried';
+    } else if (pLow.includes('disput') || pLow.includes('chargeback')) {
+      mappedPaymentStatus = 'Disputed';
+    }
+
+    let renewalDaysLeft: number | undefined = undefined;
+    if (renewalDateRaw && !isNaN(Date.parse(renewalDateRaw))) {
+      renewalDaysLeft = Math.max(0, Math.round((Date.parse(renewalDateRaw) - Date.now()) / 86400000));
+    }
+
+    let usageTrend = 0;
+    if (usageScoreRaw !== '' && !isNaN(Number(usageScoreRaw))) {
+      const uVal = Number(usageScoreRaw);
+      usageTrend = uVal < 50 ? -(50 - uVal) : Math.min(40, uVal - 50);
+    } else if (daysSinceLogin !== undefined) {
+      usageTrend = daysSinceLogin > 14 ? -35 : 0;
+    }
+
     // Check Deduplication
     const existingIndex = customersDatabase.findIndex(
-      c => (c.workspaceId || 'ws-default') === targetWorkspace && (c.customerId === custId || c.id === custId)
+      c => (c.workspaceId || 'ws-default') === targetWorkspace &&
+        (c.customerId === custId || c.id === custId || c.email.toLowerCase() === email.toLowerCase())
     );
 
     if (existingIndex >= 0 && deduplicationMode === 'skip') {
@@ -3466,24 +4684,47 @@ Return a strictly valid JSON object matching this schema:
       return; // Skip duplicate customer
     }
 
-    // Automatic Gemini / Algorithmic Churn Risk Scoring
-    let riskScore = parsedHealthScore !== null ? Math.max(5, Math.min(95, 100 - parsedHealthScore)) : 35;
+    // Transparent Rule-Based Churn Risk Scoring (never fabricate missing behavioral signals)
+    let riskScore =
+      parsedExplicitRisk !== null
+        ? parsedExplicitRisk
+        : parsedHealthScore !== null
+        ? Math.max(5, Math.min(95, 100 - parsedHealthScore))
+        : 30;
     const factors: Array<{ factor: string; points: number; description: string; category: any }> = [];
 
-    if (parsedTickets >= 3) {
+    if (mappedPaymentStatus === 'Failed' || mappedPaymentStatus === 'Disputed') {
+      riskScore += 30;
+      factors.push({
+        factor: `Billing status: ${mappedPaymentStatus}`,
+        points: 30,
+        description: `Imported billing status is ${mappedPaymentStatus.toLowerCase()}.`,
+        category: 'payment'
+      });
+    } else if (mappedPaymentStatus === 'Retried') {
+      riskScore += 15;
+      factors.push({
+        factor: 'Payment retry flagged',
+        points: 15,
+        description: 'Recurring invoice retry noted in billing data.',
+        category: 'payment'
+      });
+    }
+
+    if (parsedTickets !== undefined && parsedTickets >= 3) {
       riskScore += 25;
       factors.push({
-        factor: `${parsedTickets} open support tickets in last 30d`,
+        factor: `${parsedTickets} open support tickets`,
         points: 25,
-        description: 'Customer encountering frequent technical friction or unresolved issues.',
+        description: 'Customer has multiple unresolved support issues.',
         category: 'support'
       });
-    } else if (parsedTickets >= 1) {
+    } else if (parsedTickets !== undefined && parsedTickets >= 1) {
       riskScore += 10;
       factors.push({
-        factor: 'Active support inquiry',
+        factor: `${parsedTickets} open support inquiry`,
         points: 10,
-        description: `${parsedTickets} support ticket(s) submitted recently.`,
+        description: `${parsedTickets} support ticket(s) recorded.`,
         category: 'support'
       });
     }
@@ -3493,7 +4734,7 @@ Return a strictly valid JSON object matching this schema:
       factors.push({
         factor: `Detractor NPS rating (${parsedNps}/10)`,
         points: 25,
-        description: 'Customer expressed dissatisfaction in their most recent NPS survey.',
+        description: 'Customer expressed low satisfaction in recent NPS feedback.',
         category: 'engagement'
       });
     } else if (parsedNps !== null && parsedNps >= 8) {
@@ -3501,71 +4742,129 @@ Return a strictly valid JSON object matching this schema:
       factors.push({
         factor: `Promoter NPS rating (${parsedNps}/10)`,
         points: -15,
-        description: 'High product affinity and promoter sentiment recorded.',
+        description: 'Strong promoter sentiment recorded.',
         category: 'engagement'
       });
     }
 
-    if (daysSinceLogin > 21) {
-      riskScore += 25;
+    if (daysSinceLogin !== undefined) {
+      if (daysSinceLogin > 21) {
+        riskScore += 25;
+        factors.push({
+          factor: 'Severe login inactivity (>21 days)',
+          points: 25,
+          description: `Last recorded activity was ${daysSinceLogin} days ago.`,
+          category: 'usage'
+        });
+      } else if (daysSinceLogin > 14) {
+        riskScore += 15;
+        factors.push({
+          factor: 'Low login cadence (>14 days inactive)',
+          points: 15,
+          description: `Last recorded activity was ${daysSinceLogin} days ago.`,
+          category: 'usage'
+        });
+      }
+    }
+
+    if (renewalDaysLeft !== undefined && renewalDaysLeft <= 30) {
+      riskScore += 10;
       factors.push({
-        factor: 'Severe login inactivity (>21 days)',
-        points: 25,
-        description: `Last active login was ${daysSinceLogin} days ago.`,
-        category: 'usage'
+        factor: `Renewal in ${renewalDaysLeft} day(s)`,
+        points: 10,
+        description: 'Upcoming contract renewal increases urgency.',
+        category: 'payment'
       });
-    } else if (daysSinceLogin > 14) {
-      riskScore += 15;
-      factors.push({
-        factor: 'Low usage cadence (>14 days inactive)',
-        points: 15,
-        description: `Last active login was ${daysSinceLogin} days ago.`,
-        category: 'usage'
-      });
+    }
+
+    if (factors.length === 0) {
+      if (daysSinceLogin === undefined && parsedTickets === undefined && parsedHealthScore === null && parsedExplicitRisk === null) {
+        factors.push({
+          factor: 'Partial CSV data (usage/support columns omitted)',
+          points: 0,
+          description: 'Core billing fields imported. Add login dates, support tickets, or connect Stripe/Mixpanel for multi-signal risk scoring.',
+          category: 'usage'
+        });
+      } else if (riskReasonRaw) {
+        factors.push({
+          factor: riskReasonRaw,
+          points: Math.max(5, Math.round(riskScore * 0.4)),
+          description: riskReasonRaw,
+          category: 'usage'
+        });
+      } else {
+        factors.push({
+          factor: 'Healthy baseline telemetry',
+          points: 5,
+          description: 'Observed customer parameters are within healthy thresholds.',
+          category: 'usage'
+        });
+      }
     }
 
     riskScore = Math.max(5, Math.min(99, riskScore));
     const riskCategory = getCategory(riskScore);
-    const domain = email.split('@')[1] || `${custName.toLowerCase().replace(/[^a-z0-9]/g, '')}.com`;
+    const domain = email.split('@')[1] || '';
 
     // Recommended Retention Action
-    let recommendedAction = 'Automate proactive onboarding value tips';
-    if (riskScore >= CHURN_RISK_THRESHOLDS.CRITICAL_MIN) {
-      recommendedAction = 'Execute VIP executive phone outreach & offer custom renewal incentive';
-    } else if (riskScore >= CHURN_RISK_THRESHOLDS.HIGH_MIN) {
-      recommendedAction = 'Schedule priority customer success review & resolve support backlog';
-    } else if (riskScore >= CHURN_RISK_THRESHOLDS.MEDIUM_MIN) {
-      recommendedAction = 'Deliver tailored feature adoption guide & monitor weekly logins';
+    let recommendedAction = recActionRaw || 'Monitor health signals and maintain proactive touchpoint';
+    if (!recActionRaw) {
+      if (riskScore >= CHURN_RISK_THRESHOLDS.CRITICAL_MIN) {
+        recommendedAction = 'Execute urgent founder/CS outreach & resolve blockers';
+      } else if (riskScore >= CHURN_RISK_THRESHOLDS.HIGH_MIN) {
+        recommendedAction = 'Schedule priority customer success review & check open issues';
+      } else if (riskScore >= CHURN_RISK_THRESHOLDS.MEDIUM_MIN) {
+        recommendedAction = 'Share tailored feature adoption guide & monitor activity';
+      }
     }
+
+    const effectiveTickets = parsedTickets ?? 0;
+    const effectiveLoginDays = daysSinceLogin ?? 0;
 
     const newCustomer: Customer = {
       id: custId,
       customerId: custId,
       workspaceId: targetWorkspace,
       name: custName,
+      company_name: rawCustName || custName,
       email,
-      phone: (row['phone'] || '').trim() || `+1415555${String(1000 + rowNum).slice(-4)}`,
-      last_purchase_date: (row['last_purchase_date'] || '').trim() || signupDate,
-      total_spent: !isNaN(Number(row['total_spent'])) && Number(row['total_spent']) > 0 ? Number(row['total_spent']) : numMrr * 12,
-      total_orders: !isNaN(Number(row['total_orders'])) && Number(row['total_orders']) > 0 ? Number(row['total_orders']) : Math.max(1, Math.round(numMrr / 100)),
-      last_login_date: (row['last_login_date'] || row['last_login'] || '').trim() || new Date(Date.now() - daysSinceLogin * 86400000).toISOString().split('T')[0],
-      support_tickets: !isNaN(Number(row['support_tickets'])) ? Number(row['support_tickets']) : parsedTickets,
-      city: (row['city'] || '').trim() || 'San Francisco',
-      country: (row['country'] || '').trim() || 'United States',
-      companyCity: (row['city'] || '').trim() || 'San Francisco',
+      phone: (row['phone'] || '').trim() || undefined,
+      last_purchase_date: (row['last_purchase_date'] || '').trim() || undefined,
+      total_spent: !isNaN(Number(row['total_spent'])) && Number(row['total_spent']) > 0 ? Number(row['total_spent']) : undefined,
+      total_orders: !isNaN(Number(row['total_orders'])) && Number(row['total_orders']) > 0 ? Number(row['total_orders']) : undefined,
+      last_login_date: resolvedLastLoginDate,
+      last_login_days_ago: daysSinceLogin,
+      last_activity_date: resolvedLastLoginDate,
+      active_users_7d: activeUsersRaw && !isNaN(Number(activeUsersRaw)) ? Number(activeUsersRaw) : undefined,
+      usage_score_percent: usageScoreRaw && !isNaN(Number(usageScoreRaw)) ? Number(usageScoreRaw) : undefined,
+      open_support_tickets: parsedTickets,
+      support_tickets: parsedTickets,
+      payment_status: paymentStatusRaw || undefined,
+      renewal_date: renewalDateRaw || undefined,
+      renewalDaysLeft,
+      risk_score: riskScore,
+      risk_level: riskCategory,
+      risk_reason: riskReasonRaw || factors[0]?.factor,
+      recommended_action: recommendedAction,
+      account_owner: ownerRaw || undefined,
+      owner: ownerRaw || undefined,
+      city: (row['city'] || '').trim() || undefined,
+      country: (row['country'] || '').trim() || undefined,
+      companyCity: (row['city'] || '').trim() || undefined,
       companyDomain: domain,
       plan: mappedPlan,
       mrr: numMrr,
       ltv: numMrr * 12,
       customerSince: signupDate,
-      lastLoginDays: daysSinceLogin,
-      openTicketsCount: parsedTickets,
-      paymentStatus: 'Current',
-      usageTrendPercentage: daysSinceLogin > 14 ? -35 : 10,
-      emailOpenRate: parsedNps !== null && parsedNps >= 8 ? 65 : 28,
+      lastLoginDays: effectiveLoginDays,
+      openTicketsCount: effectiveTickets,
+      paymentStatus: mappedPaymentStatus,
+      usageTrendPercentage: usageTrend,
+      emailOpenRate: parsedNps !== null && parsedNps >= 8 ? 65 : (parsedNps !== null ? 30 : 40),
+      npsScore: parsedNps ?? undefined,
       riskScore,
       riskCategory,
-      topFactors: factors.length > 0 ? factors : [{ factor: 'Telemetry baseline', points: 10, description: 'Customer parameters monitored within standard thresholds.', category: 'usage' }],
+      topFactors: factors,
       churnProbability: {
         day30: Math.round(riskScore * 0.8),
         day60: Math.round(riskScore * 0.9),
@@ -3573,13 +4872,15 @@ Return a strictly valid JSON object matching this schema:
       },
       recommendedAction,
       lastAnalyzedAt: new Date().toISOString(),
-      isAiAnalyzed: true,
-      scoringSource: process.env.GEMINI_API_KEY ? 'gemini-3.1-flash-lite' : 'rule-based-fallback',
+      isAiAnalyzed: false,
+      scoringSource: 'rule-based-fallback',
       supportTickets: [],
-      paymentHistory: [{ id: `INV-${Date.now()}`, date: new Date().toISOString().split('T')[0], amount: numMrr, status: 'Succeeded', invoiceId: 'in_csv' }],
-      loginHistory: [{ week: 'W1', activeUsers: 2, sessionsCount: 6, durationMinutes: 40 }],
+      paymentHistory: [],
+      loginHistory: [],
       riskTrend: [{ month: 'Current', score: riskScore }],
-      status: 'active'
+      status: 'active',
+      isDemo: false,
+      is_demo_data: false
     };
 
     validCustomers.push(newCustomer);
@@ -3812,15 +5113,59 @@ app.post('/api/alerts/trigger-daily', requireAuth, async (req, res) => {
   res.json({ success: true, alert: newAlert });
 });
 
-app.post('/api/alerts/test-slack', requireAuth, (req, res) => {
-  const { channel = '#growth-retention' } = req.body;
-  res.json({
-    success: true,
-    message: `Test alert dispatched to Slack channel ${channel}`,
-    payload: {
-      text: '🚨 *Churnveda Alert*: High churn risk surge detected for customer account. Recommended Action: Executive Check-in.',
-      channel
+app.post('/api/alerts/test-slack', requireAuth, async (req, res) => {
+  const { channel = '#growth-retention', slackWebhook, email } = req.body || {};
+  const targetWorkspace = (req as any).workspaceId as string;
+  const workspaceCustomers = customersDatabase.filter(c => (c.workspaceId || 'ws-default') === targetWorkspace);
+  const atRisk = workspaceCustomers
+    .filter(c => c.status !== 'saved' && c.status !== 'churned' && isAtRiskScore(c.riskScore))
+    .sort((a, b) => (b.riskScore - a.riskScore) || ((b.mrr || 0) - (a.mrr || 0)));
+
+  const topAccount = atRisk[0];
+  const summaryLine = topAccount
+    ? `${atRisk.length} at-risk account(s) flagged. Top priority: ${topAccount.name} (Risk ${topAccount.riskScore}/100${topAccount.mrr ? `, $${topAccount.mrr}/mo MRR` : ''}).`
+    : `No high-risk accounts flagged across ${workspaceCustomers.length} monitored account(s).`;
+
+  const payload = {
+    text: `Churnveda Daily Digest Preview: ${summaryLine}`,
+    channel
+  };
+
+  if (typeof slackWebhook === 'string' && /^https:\/\/hooks\.slack\.com\/services\//i.test(slackWebhook.trim())) {
+    try {
+      const slackRes = await fetch(slackWebhook.trim(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: payload.text })
+      });
+      if (!slackRes.ok) {
+        return res.status(400).json({
+          success: false,
+          delivered: false,
+          error: `Slack webhook returned HTTP ${slackRes.status}. Please verify the Incoming Webhook URL.`
+        });
+      }
+      return res.json({
+        success: true,
+        delivered: true,
+        message: `Test alert sent to Slack webhook${email ? ` (email digest previewed for ${email})` : ''}.`,
+        payload
+      });
+    } catch (err: any) {
+      return res.status(502).json({
+        success: false,
+        delivered: false,
+        error: `Could not reach Slack webhook: ${err?.message || 'Network error'}`
+      });
     }
+  }
+
+  return res.json({
+    success: true,
+    delivered: false,
+    simulated: true,
+    message: `Alert preview generated for ${workspaceCustomers.length} workspace account(s). Add a valid https://hooks.slack.com/services/... Incoming Webhook URL to send live Slack notifications.`,
+    payload
   });
 });
 
@@ -4160,7 +5505,6 @@ app.post('/api/auth/delete-account', requireAuth, async (req, res) => {
   if (removedQueue >= 0) servicesCleaned.push('Outbound Messaging Queue');
   if (targetWorkspace !== 'ws-default') {
     removeWorkspaceSchedulerData(targetWorkspace);
-    workspaceIntegrationsMap.delete(targetWorkspace);
     servicesCleaned.push('Scheduler & Integrations Cache');
   }
 
@@ -4347,9 +5691,10 @@ app.post('/api/auth/setup-workspace', async (req, res) => {
     'My Company'
   ).trim();
 
+  const existingUserRec = usersDatabase.find(u => u.id === userId || (userEmail && u.email.toLowerCase() === userEmail));
   const normPlan = ['starter', 'growth', 'pro'].includes((selectedPlan || '').toLowerCase())
     ? selectedPlan.toLowerCase()
-    : 'growth';
+    : (existingUserRec?.selected_plan || 'growth');
   const normCycle = (billingCycle || '').toLowerCase() === 'annual' ? 'annual' : 'monthly';
 
   // 1. Idempotently resolve or create Workspace & persist to DB
@@ -4361,7 +5706,8 @@ app.post('/api/auth/setup-workspace', async (req, res) => {
   }
 
   const nowIso = new Date().toISOString();
-  if (!workspacesDatabase.some(w => w.id === workspaceId)) {
+  const existingWs = workspacesDatabase.find(w => w.id === workspaceId);
+  if (!existingWs) {
     const wsRecord = {
       id: workspaceId,
       name: cleanCompany,
@@ -4374,6 +5720,14 @@ app.post('/api/auth/setup-workspace', async (req, res) => {
       await db.workspaces.upsert(wsRecord);
     } catch (e: any) {
       console.warn('[Churnveda DB Warning] Failed persisting workspace:', e.message);
+    }
+  } else if (companyName && companyName.trim() && existingWs.name !== cleanCompany) {
+    existingWs.name = cleanCompany;
+    existingWs.updated_at = nowIso;
+    try {
+      await db.workspaces.upsert(existingWs);
+    } catch (e: any) {
+      console.warn('[Churnveda DB Warning] Failed updating workspace:', e.message);
     }
   }
 
@@ -5593,6 +6947,7 @@ const rawKeyId = process.env.RAZORPAY_KEY_ID?.trim();
 export const RAZORPAY_KEY_ID = rawKeyId || '';
 export const RAZORPAY_KEY_SECRET = process.env.RAZORPAY_KEY_SECRET?.trim() || '';
 export const RAZORPAY_WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET?.trim() || '';
+export const STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET?.trim() || '';
 
 /**
  * Synchronize subscription status to Firestore (/users/{userId} and /workspaces/{workspaceId})
@@ -7790,7 +9145,7 @@ app.get('/api/billing/subscription-details', requireAuth, (req, res) => {
 });
 
 // 15B4b. Get Authoritative Workspace Plan Limits & Current Real-time Usage (Area 2, 3)
-app.get('/api/billing/limits', requireAuth, (req, res) => {
+app.get('/api/billing/limits', requireAuth, async (req, res) => {
   const workspaceId = (req as any).workspaceId as string;
   const tier = getWorkspacePlanTier(workspaceId);
   const edition = getWorkspacePlanEdition(workspaceId);
@@ -7813,8 +9168,8 @@ app.get('/api/billing/limits', requireAuth, (req, res) => {
   const csvImportsThisMonth = (importData && importData.month === monthKey) ? importData.csv : 0;
   const pdfImportsThisMonth = (importData && importData.month === monthKey) ? importData.pdf : 0;
 
-  const wsIntegrations = getWorkspaceIntegrations(workspaceId);
-  const customIntegrationsActive = wsIntegrations.filter(i => i.isConnected && !['whatsapp', 'email', 'resend'].includes(i.id.toLowerCase())).length;
+  const wsIntegrations = await getWorkspaceIntegrations(workspaceId);
+  const customIntegrationsActive = wsIntegrations.filter(i => i.isConnected && !['whatsapp', 'email', 'resend', 'stripe', 'razorpay', 'gmail'].includes(i.id.toLowerCase())).length;
   const wsMembersCount = Math.max(1, workspaceMembersDatabase.filter(m => m.workspace_id === workspaceId).length);
 
   res.json({
@@ -9299,6 +10654,205 @@ app.post('/api/razorpay/verify-subscription', requireAuth, async (req, res) => {
     });
   } catch (error: any) {
     res.status(500).json({ success: false, error: error?.message || 'Subscription verification failed' });
+  }
+});
+
+// 16E. Secure Stripe Webhook Ingestion & Lifecycle Automation
+app.post('/api/stripe/webhook', async (req, res) => {
+  try {
+    const sigHeader = req.headers['stripe-signature'] as string;
+    const webhookSecret = STRIPE_WEBHOOK_SECRET;
+
+    if (!webhookSecret) {
+      console.error('[Stripe Webhook Error]: STRIPE_WEBHOOK_SECRET is not configured on the server.');
+      return res.status(500).json({ success: false, error: 'Stripe webhook secret is not configured on the server.' });
+    }
+
+    if (!sigHeader) {
+      console.warn('[Stripe Webhook]: Missing required stripe-signature header.');
+      return res.status(401).json({ success: false, error: 'Missing required stripe-signature header' });
+    }
+
+    const rawBody = (req as any).rawBody || JSON.stringify(req.body);
+    const parts = sigHeader.split(',');
+    let timestamp = '';
+    let signature = '';
+    for (const part of parts) {
+      const [key, val] = part.split('=');
+      if (key === 't') timestamp = val;
+      if (key === 'v1') signature = val;
+    }
+
+    if (!timestamp || !signature) {
+      return res.status(400).json({ success: false, error: 'Malformed stripe-signature header' });
+    }
+
+    const signedPayload = `${timestamp}.${rawBody}`;
+    const expectedSignature = crypto
+      .createHmac('sha256', webhookSecret)
+      .update(signedPayload)
+      .digest('hex');
+
+    let isSignatureValid = false;
+    try {
+      const expectedBuf = Buffer.from(expectedSignature, 'utf8');
+      const sigBuf = Buffer.from(signature, 'utf8');
+      if (expectedBuf.length === sigBuf.length && crypto.timingSafeEqual(expectedBuf, sigBuf)) {
+        isSignatureValid = true;
+      }
+    } catch (e) {
+      isSignatureValid = false;
+    }
+
+    if (!isSignatureValid) {
+      console.warn('[Stripe Webhook]: Rejected invalid or forged Stripe signature.');
+      return res.status(400).json({ success: false, error: 'Invalid Stripe webhook signature' });
+    }
+
+    const event = req.body;
+    const eventId = event?.id || `stripe_${Date.now()}`;
+    const eventType = event?.type || 'unknown';
+
+    const isNew = await db.webhookEvents.recordIfNew(eventId, eventType, eventId, event);
+    if (!isNew) {
+      console.log(`[Stripe Webhook Idempotency]: Event ${eventId} already recorded in DB. Skipping.`);
+      return res.json({ status: 'ok', message: 'Event already processed' });
+    }
+
+    console.log(`[Stripe Webhook Ingested]: Event ${eventType} (${eventId})`);
+
+    const dataObj = event?.data?.object || {};
+    const customerEmail = dataObj.customer_email || dataObj.receipt_email || '';
+    const stripeAccountId = event?.account ? String(event.account) : null;
+
+    if (eventType === 'invoice.payment_failed' || eventType === 'customer.subscription.deleted') {
+      let targetWorkspaceId: string | null = null;
+      if (stripeAccountId) {
+        const mappedConn = await db.integrationConnections.findByStripeAccountId(stripeAccountId).catch(() => null);
+        if (mappedConn) {
+          targetWorkspaceId = mappedConn.workspace_id;
+        }
+      }
+
+      if (customerEmail && targetWorkspaceId) {
+        const foundCust = customersDatabase.find(
+          (c) =>
+            (c.workspaceId || 'ws-default') === targetWorkspaceId &&
+            c.email.toLowerCase() === String(customerEmail).toLowerCase()
+        );
+        if (foundCust) {
+          foundCust.paymentStatus = 'Failed';
+          foundCust.riskScore = Math.min(98, (foundCust.riskScore || 50) + 25);
+          foundCust.riskCategory = getCategory(foundCust.riskScore);
+          foundCust.risk_score = foundCust.riskScore;
+          foundCust.risk_level = 'High';
+          foundCust.risk_reason =
+            eventType === 'invoice.payment_failed' ? 'Stripe invoice payment failed' : 'Stripe subscription cancelled';
+          foundCust.recommendedAction =
+            eventType === 'invoice.payment_failed'
+              ? 'Send payment update link & schedule founder check-in'
+              : 'Subscription cancelled — trigger save outreach';
+          if (eventType === 'customer.subscription.deleted') {
+            foundCust.status = 'churned';
+          }
+          await db.customers.upsert(targetWorkspaceId, foundCust).catch(() => {});
+        }
+      }
+    }
+
+    res.json({ received: true, eventId, eventType });
+  } catch (err: any) {
+    console.error('[Stripe Webhook Error]:', err?.message);
+    res.status(500).json({ success: false, error: sanitizeErrorMessage(err?.message || 'Stripe webhook processing error') });
+  }
+});
+
+// Stripe Connect OAuth Routes (One-Click Real Authorization Flow)
+app.get('/api/stripe/oauth/connect', requireAuth, (req, res) => {
+  const workspaceId = (req as any).workspaceId as string;
+  const clientId = (process.env.STRIPE_CLIENT_ID || '').trim();
+  const stripeSecret = (process.env.STRIPE_SECRET_KEY || '').trim();
+
+  if (!clientId || !stripeSecret) {
+    return res.status(400).json({
+      success: false,
+      code: 'STRIPE_PLATFORM_NOT_CONFIGURED',
+      error: 'Stripe Connect platform OAuth credentials (STRIPE_CLIENT_ID and STRIPE_SECRET_KEY) are not configured.'
+    });
+  }
+
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000').split(',')[0].trim();
+  const redirectUri = `${forwardedProto}://${host}/api/stripe/oauth/callback`;
+  const state = crypto.randomBytes(24).toString('hex');
+
+  sessionsDatabase.set(`stripe_state_${state}`, {
+    userId: (req as any).user.id,
+    email: (req as any).user.email,
+    workspaceId,
+    expiresAt: Date.now() + 600000
+  });
+
+  const stripeConnectUrl = `https://connect.stripe.com/oauth/authorize?response_type=code&client_id=${encodeURIComponent(
+    clientId
+  )}&scope=read_write&state=${state}&redirect_uri=${encodeURIComponent(redirectUri)}`;
+
+  res.redirect(stripeConnectUrl);
+});
+
+app.get('/api/stripe/oauth/callback', async (req, res) => {
+  const { code, state, error, error_description } = req.query;
+  if (error) {
+    const errText = String(error_description || error);
+    return res.redirect('/?view=integrations&stripe_error=' + encodeURIComponent(errText));
+  }
+
+  const stateKey = `stripe_state_${String(state || '')}`;
+  const stateSession = sessionsDatabase.get(stateKey);
+  if (!stateSession || stateSession.expiresAt < Date.now()) {
+    return res.redirect('/?view=integrations&stripe_error=' + encodeURIComponent('Authorization session expired. Please try connecting Stripe again.'));
+  }
+  sessionsDatabase.delete(stateKey);
+
+  if (!code) {
+    return res.redirect('/?view=integrations&stripe_error=' + encodeURIComponent('Missing Stripe authorization code.'));
+  }
+
+  const workspaceId = stateSession.workspaceId;
+
+  try {
+    const tokenInfo = await exchangeStripeConnectCode(String(code));
+    const acctDetails = await fetchStripeAccountDetails(tokenInfo.accessToken, tokenInfo.stripeUserId);
+
+    const { syncedCount, customers } = await syncStripeWorkspaceCustomers(workspaceId, tokenInfo.accessToken);
+    await upsertSyncedWorkspaceCustomers(workspaceId, customers, null);
+
+    await saveEncryptedWorkspaceConnection({
+      workspaceId,
+      providerId: 'stripe',
+      accountLabel: acctDetails.accountName,
+      credentials: {
+        accessToken: tokenInfo.accessToken,
+        refreshToken: tokenInfo.refreshToken,
+        stripeUserId: tokenInfo.stripeUserId,
+        livemode: tokenInfo.livemode,
+        scope: tokenInfo.scope
+      },
+      syncedRecordsCount: syncedCount,
+      metadata: {
+        stripe_user_id: tokenInfo.stripeUserId,
+        webhookStatus: STRIPE_WEBHOOK_SECRET ? 'Webhook Active' : 'Connect Webhook Pending',
+        livemode: tokenInfo.livemode
+      },
+      statusText: `Connected (${syncedCount} accounts synced)`
+    });
+
+    return res.redirect(
+      `/?view=integrations&stripe_connected=true&stripe_account=${encodeURIComponent(acctDetails.accountName)}`
+    );
+  } catch (err: any) {
+    const safeMsg = sanitizeErrorMessage(err?.message || 'Failed to complete Stripe authorization.');
+    return res.redirect('/?view=integrations&stripe_error=' + encodeURIComponent(safeMsg));
   }
 });
 
@@ -10817,25 +12371,26 @@ app.patch('/api/admin/platform/users/:userId/role', requirePlatformAdmin, async 
   }
 });
 
-// 18A. Get Outbound Integrations Status (Sanitized — no env var names or masked identifiers)
-app.get('/api/integrations/outbound-status', requireAuth, async (_req, res) => {
-  const isWhatsAppConfigured = Boolean(
-    WHATSAPP_ACCESS_TOKEN && WHATSAPP_PHONE_NUMBER_ID && WHATSAPP_BUSINESS_ACCOUNT_ID
-  );
-  const isEmailConfigured = Boolean(RESEND_API_KEY);
+// 18A. Get Outbound Integrations Status (Workspace-Aware, Sanitized)
+app.get('/api/integrations/outbound-status', requireAuth, async (req, res) => {
+  const workspaceId = (req as any).workspaceId as string;
+  const [waCfg, resendCfg] = await Promise.all([
+    getEffectiveWhatsAppConfig(workspaceId),
+    getEffectiveResendConfig(workspaceId)
+  ]);
 
   res.json({
     whatsapp: {
-      configured: isWhatsAppConfigured,
-      status: isWhatsAppConfigured ? 'connected' : 'not_configured',
+      configured: waCfg.configured,
+      status: waCfg.configured ? 'connected' : 'not_configured',
       provider: 'WhatsApp Business',
       lastCheckedAt: new Date().toISOString()
     },
     email: {
-      configured: isEmailConfigured,
-      status: isEmailConfigured ? 'connected' : 'not_configured',
+      configured: resendCfg.configured,
+      status: resendCfg.configured ? 'connected' : 'not_configured',
       provider: 'Email Outreach',
-      fromEmail: isEmailConfigured ? RESEND_FROM_EMAIL : null,
+      fromEmail: resendCfg.configured ? resendCfg.fromEmail : null,
       lastCheckedAt: new Date().toISOString()
     }
   });
@@ -10844,6 +12399,7 @@ app.get('/api/integrations/outbound-status', requireAuth, async (_req, res) => {
 // 18B. Safe Outbound Configuration Verification Test (NO customer messages sent)
 app.post('/api/integrations/test-config', requireAuth, async (req, res) => {
   try {
+    const workspaceId = (req as any).workspaceId as string;
     const { channel } = req.body;
     if (channel !== 'whatsapp' && channel !== 'email') {
       return res.status(400).json({
@@ -10853,22 +12409,26 @@ app.post('/api/integrations/test-config', requireAuth, async (req, res) => {
     }
 
     if (channel === 'whatsapp') {
-      if (!WHATSAPP_ACCESS_TOKEN || !WHATSAPP_PHONE_NUMBER_ID || !WHATSAPP_BUSINESS_ACCOUNT_ID) {
+      const waCfg = await getEffectiveWhatsAppConfig(workspaceId);
+      if (!waCfg.configured) {
         return res.json({
           channel: 'whatsapp',
           verified: false,
           status: 'not_configured',
-          message: 'WhatsApp Business messaging is not enabled yet for this environment.'
+          message: 'WhatsApp Business messaging is not connected yet for this workspace.'
         });
       }
 
       // Safe test against Meta Graph API endpoint for phone number metadata (NO message sent)
       try {
-        const metaRes = await fetch(`https://graph.facebook.com/v18.0/${WHATSAPP_PHONE_NUMBER_ID}?fields=verified_name,code_verification_status,display_phone_number,quality_rating`, {
-          headers: {
-            'Authorization': `Bearer ${WHATSAPP_ACCESS_TOKEN}`
+        const metaRes = await fetch(
+          `https://graph.facebook.com/v18.0/${waCfg.phoneNumberId}?fields=verified_name,code_verification_status,display_phone_number,quality_rating`,
+          {
+            headers: {
+              'Authorization': `Bearer ${waCfg.accessToken}`
+            }
           }
-        });
+        );
         const metaData = await metaRes.json().catch(() => ({}));
 
         if (metaRes.ok && metaData.id) {
@@ -10899,20 +12459,20 @@ app.post('/api/integrations/test-config', requireAuth, async (req, res) => {
     }
 
     if (channel === 'email') {
-      if (!RESEND_API_KEY) {
+      const resendCfg = await getEffectiveResendConfig(workspaceId);
+      if (!resendCfg.configured) {
         return res.json({
           channel: 'email',
           verified: false,
           status: 'not_configured',
-          message: 'Email outreach is not enabled yet for this environment.'
+          message: 'Resend email outreach is not connected yet for this workspace.'
         });
       }
 
-      // Safe test against Resend API keys endpoint (NO message sent)
       try {
         const resendRes = await fetch('https://api.resend.com/api-keys', {
           headers: {
-            'Authorization': `Bearer ${RESEND_API_KEY}`
+            'Authorization': `Bearer ${resendCfg.apiKey}`
           }
         });
         const resendData = await resendRes.json().catch(() => ({}));
@@ -10923,7 +12483,7 @@ app.post('/api/integrations/test-config', requireAuth, async (req, res) => {
             verified: true,
             status: 'connected',
             message: 'Email outreach channel verified successfully.',
-            safeDetails: `Sender Address: ${RESEND_FROM_EMAIL}`
+            safeDetails: `Sender Address: ${resendCfg.fromEmail}`
           });
         } else {
           const errDetail = resendData?.message || 'Email verification failed.';
@@ -11107,11 +12667,12 @@ app.post('/api/messages/send', requireAuth, messagingLimiter, async (req, res) =
 
     // 1B. Check customer consent / opt-out BEFORE deducting monthly quota or dispatching
     if (channel === 'whatsapp') {
-      if (!WHATSAPP_ACCESS_TOKEN || !WHATSAPP_PHONE_NUMBER_ID || !WHATSAPP_BUSINESS_ACCOUNT_ID) {
+      const waCfg = await getEffectiveWhatsAppConfig(targetWorkspace);
+      if (!waCfg.configured) {
         return res.status(400).json({
           success: false,
           status: 'FAILED',
-          error: 'WhatsApp Business messaging is not enabled yet.'
+          error: 'WhatsApp Business messaging is not connected yet for this workspace.'
         });
       }
 
@@ -11148,7 +12709,7 @@ app.post('/api/messages/send', requireAuth, messagingLimiter, async (req, res) =
         });
       }
 
-      const waEndpoint = `https://graph.facebook.com/v18.0/${WHATSAPP_PHONE_NUMBER_ID}/messages`;
+      const waEndpoint = `https://graph.facebook.com/v18.0/${waCfg.phoneNumberId}/messages`;
       let lastWaErr = 'WhatsApp connection failed';
       for (let attempt = 1; attempt <= 3; attempt++) {
         try {
@@ -11156,7 +12717,7 @@ app.post('/api/messages/send', requireAuth, messagingLimiter, async (req, res) =
             method: 'POST',
             signal: AbortSignal.timeout(10000),
             headers: {
-              'Authorization': `Bearer ${WHATSAPP_ACCESS_TOKEN}`,
+              'Authorization': `Bearer ${waCfg.accessToken}`,
               'Content-Type': 'application/json'
             },
             body: JSON.stringify({
@@ -11233,11 +12794,12 @@ app.post('/api/messages/send', requireAuth, messagingLimiter, async (req, res) =
 
     // 3. DISPATCH THROUGH REAL RESEND EMAIL API
     if (channel === 'email') {
-      if (!RESEND_API_KEY) {
+      const resendCfg = await getEffectiveResendConfig(targetWorkspace);
+      if (!resendCfg.configured) {
         return res.status(400).json({
           success: false,
           status: 'FAILED',
-          error: 'Email delivery is not enabled yet.'
+          error: 'Email delivery is not connected yet for this workspace.'
         });
       }
 
@@ -11290,11 +12852,11 @@ app.post('/api/messages/send', requireAuth, messagingLimiter, async (req, res) =
             method: 'POST',
             signal: AbortSignal.timeout(10000),
             headers: {
-              'Authorization': `Bearer ${RESEND_API_KEY}`,
+              'Authorization': `Bearer ${resendCfg.apiKey}`,
               'Content-Type': 'application/json'
             },
             body: JSON.stringify({
-              from: RESEND_FROM_EMAIL,
+              from: resendCfg.fromEmail,
               to: [recipientEmailClean],
               subject: emailSubject,
               headers: {

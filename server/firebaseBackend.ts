@@ -17,7 +17,7 @@ export interface FirebaseRequestContext {
 }
 
 const PROJECT_ID = process.env.FIREBASE_PROJECT_ID || process.env.GOOGLE_CLOUD_PROJECT || firebaseConfig.projectId;
-const DATABASE_ID = firebaseConfig.firestoreDatabaseId || '(default)';
+const DATABASE_ID = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || '(default)';
 export const STORAGE_BUCKET = (process.env.FIREBASE_STORAGE_BUCKET || firebaseConfig.storageBucket || `${PROJECT_ID}.firebasestorage.app`).trim();
 const DOC_RESOURCE_PREFIX = `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents`;
 const REST_BASE_URL = `https://firestore.googleapis.com/v1/${DOC_RESOURCE_PREFIX}`;
@@ -151,6 +151,9 @@ function normImportStatus(raw: unknown): 'completed' | 'failed' | 'processing' |
 
 function normIntegrationCategory(raw: unknown): 'billing' | 'usage' | 'support' | 'engagement' | 'database' {
   const lower = String(raw || 'database').trim().toLowerCase();
+  if (lower === 'communication') return 'engagement';
+  if (lower === 'behavior' || lower === 'analytics') return 'usage';
+  if (lower === 'crm') return 'database';
   const allowed = ['billing', 'usage', 'support', 'engagement', 'database'] as const;
   return allowed.find((a) => a === lower) || 'database';
 }

@@ -109,7 +109,7 @@ export const RetentionPlaybooksView: React.FC<RetentionPlaybooksViewProps> = ({
           atRisk.map((cust) => {
             const riskClasses = getRiskColorClass(cust.riskCategory);
             const script = cust.retentionRecommendation?.emailScript ||
-              `Subject: Urgent check-in regarding ${cust.name}'s account\n\nHi ${cust.name.split(' ')[0]},\n\nI noticed your account has faced some friction recently and wanted to personally step in. Can we connect today for 10 minutes?\n\nBest,\nAlex Vance\nFounder & CEO, Churnveda`;
+              `Subject: Urgent check-in regarding ${cust.name}'s account\n\nHi ${cust.name.split(' ')[0]},\n\nI noticed your account has faced some friction recently and wanted to personally step in. Can we connect today for 10 minutes?\n\nBest regards,\nCustomer Success Team`;
 
             return (
               <div
@@ -166,13 +166,17 @@ export const RetentionPlaybooksView: React.FC<RetentionPlaybooksViewProps> = ({
                   <div>
                     <span className="text-[10px] text-gray-700 font-medium">Recovery Rate</span>
                     <div className="text-sm font-bold text-emerald-600">
-                      {cust.retentionRecommendation?.recoveryProbability ?? 35}%
+                      {cust.retentionRecommendation?.recoveryProbability !== undefined
+                        ? `${cust.retentionRecommendation.recoveryProbability}%`
+                        : '—'}
                     </div>
                   </div>
                   <div>
                     <span className="text-[10px] text-gray-700 font-medium">Effort Time</span>
                     <div className="text-sm font-bold text-blue-900">
-                      {cust.retentionRecommendation?.effortMinutes ?? 30} min
+                      {cust.retentionRecommendation?.effortMinutes !== undefined
+                        ? `${cust.retentionRecommendation.effortMinutes} min`
+                        : '—'}
                     </div>
                   </div>
                   <div>

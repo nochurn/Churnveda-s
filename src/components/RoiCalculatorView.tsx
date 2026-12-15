@@ -30,6 +30,7 @@ import {
 import { generateRoiPdfReport } from '../utils/generatePdfReport';
 import { getPlanPricing } from '../config/pricing';
 import { CHURN_RISK_THRESHOLDS } from '../config/riskThresholds';
+import { summarizePortfolioTelemetry } from '../utils/telemetryCompleteness';
 
 interface RoiCalculatorViewProps {
   customers: Customer[];
@@ -75,6 +76,10 @@ export const RoiCalculatorView: React.FC<RoiCalculatorViewProps> = ({
   const insights = useMemo(() => {
     return getROIInsights(customers, roiConfig);
   }, [customers, roiConfig]);
+
+  const telemetrySummary = useMemo(() => {
+    return summarizePortfolioTelemetry(customers);
+  }, [customers]);
 
   // PDF Generation State
   const reportRef = useRef<HTMLDivElement>(null);
@@ -171,6 +176,36 @@ export const RoiCalculatorView: React.FC<RoiCalculatorViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Missing customer or MRR context notice */}
+      {(customers.length === 0 || !telemetrySummary.hasMrrValues) && (
+        <div className="bg-amber-50/90 border border-amber-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-950">
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-bold block">
+                {customers.length === 0
+                  ? 'No customer records imported yet'
+                  : 'Billing & MRR values not connected yet'}
+              </span>
+              <span className="text-amber-900">
+                {customers.length === 0
+                  ? 'Connect Stripe/Razorpay or import a CSV with customer MRR to model live retention ROI.'
+                  : 'Your current customer records have no MRR values. Connect Stripe/Razorpay or map the MRR column in CSV to project recovered revenue.'}
+              </span>
+            </div>
+          </div>
+          {onNavigate && (
+            <button
+              type="button"
+              onClick={() => onNavigate('integrations')}
+              className="px-3 py-1.5 bg-amber-900 hover:bg-amber-800 text-white rounded-lg font-bold text-xs shrink-0 cursor-pointer"
+            >
+              Connect Billing / Import CSV
+            </button>
+          )}
+        </div>
+      )}
 
       {/* KPI Cards: Live Derived ROI */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">

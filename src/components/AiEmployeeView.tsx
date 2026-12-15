@@ -21,6 +21,7 @@ import {
 import { aiEmployeeService } from '../services/aiEmployeeService';
 import { ImportCustomerDataModal } from './ImportCustomerDataModal';
 import { useCustomerStore } from '../context/CustomerContext';
+import { assessCustomerTelemetry } from '../utils/telemetryCompleteness';
 
 interface AiEmployeeViewProps {
   customers: Customer[];
@@ -140,7 +141,7 @@ export const AiEmployeeView: React.FC<AiEmployeeViewProps> = ({
             <div className="flex items-center gap-2 bg-slate-900/90 border border-slate-800 px-4 py-2 rounded-xl text-xs font-semibold">
               <span className={`w-2.5 h-2.5 rounded-full ${
                 status === 'WORKING'
-                  ? 'bg-amber-400 animate-ping'
+                  ? 'bg-amber-400'
                   : status === 'ERROR'
                   ? 'bg-red-400'
                   : status === 'COMPLETED'
@@ -261,7 +262,9 @@ export const AiEmployeeView: React.FC<AiEmployeeViewProps> = ({
                       </div>
 
                       <span className="text-xs font-mono font-bold text-gray-900 bg-gray-50 px-2 py-0.5 rounded border border-gray-200">
-                        {formatCurrency(item.revenueAtRisk)} MRR
+                        {assessCustomerTelemetry(cust).hasBillingData || item.revenueAtRisk > 0
+                          ? `${formatCurrency(item.revenueAtRisk)} MRR`
+                          : 'MRR not connected'}
                       </span>
                     </div>
 

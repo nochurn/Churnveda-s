@@ -23,6 +23,7 @@ import {
 import { Customer } from '../types';
 import { formatCurrency, getRiskColorClass } from '../utils/formatters';
 import { isCriticalRiskScore, isAtRiskScore, CHURN_RISK_THRESHOLDS } from '../config/riskThresholds';
+import { assessCustomerTelemetry } from '../utils/telemetryCompleteness';
 
 interface CustomerTableViewProps {
   customers: Customer[];
@@ -433,6 +434,7 @@ export const CustomerTableView: React.FC<CustomerTableViewProps> = ({
                 const isDemo = cust.is_demo_data === true || cust.isDemo === true;
                 const custName = cust.company_name || cust.name || 'Unnamed Account';
                 const email = cust.email || 'No email';
+                const telemetry = assessCustomerTelemetry(cust);
 
                 return (
                   <tr
@@ -490,7 +492,11 @@ export const CustomerTableView: React.FC<CustomerTableViewProps> = ({
 
                     {/* MRR */}
                     <td className="py-3 px-3 font-semibold text-gray-900 font-mono tabular-nums whitespace-nowrap">
-                      {formatCurrency(cust.mrr)}
+                      {telemetry.hasBillingData || (cust.mrr ?? 0) > 0 ? (
+                        formatCurrency(cust.mrr)
+                      ) : (
+                        <span className="text-gray-400 font-sans font-normal text-[11px]">Not connected</span>
+                      )}
                     </td>
 
                     {/* Plan */}
@@ -502,14 +508,20 @@ export const CustomerTableView: React.FC<CustomerTableViewProps> = ({
 
                     {/* Days Since Login */}
                     <td className="py-3 px-3 whitespace-nowrap">
-                      <span className={`font-mono tabular-nums font-medium ${cust.lastLoginDays > 14 ? 'text-red-600 font-semibold' : 'text-gray-600'}`}>
-                        {cust.lastLoginDays}d ago
-                      </span>
+                      {telemetry.hasUsageTelemetry ? (
+                        <span className={`font-mono tabular-nums font-medium ${cust.lastLoginDays > 14 ? 'text-red-600 font-semibold' : 'text-gray-600'}`}>
+                          {cust.lastLoginDays}d ago
+                        </span>
+                      ) : (
+                        <span className="text-gray-400 text-[11px]">Not tracked</span>
+                      )}
                     </td>
 
                     {/* Open Tickets */}
                     <td className="py-3 px-3 whitespace-nowrap">
-                      {cust.openTicketsCount > 0 ? (
+                      {!telemetry.hasSupportTelemetry ? (
+                        <span className="text-gray-400 text-[11px]">Not tracked</span>
+                      ) : cust.openTicketsCount > 0 ? (
                         <span className="text-amber-700 font-semibold bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200 font-mono tabular-nums">
                           {cust.openTicketsCount} open
                         </span>
@@ -520,23 +532,31 @@ export const CustomerTableView: React.FC<CustomerTableViewProps> = ({
 
                     {/* Payment Status */}
                     <td className="py-3 px-3 whitespace-nowrap">
-                      <span
-                        className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
-                          cust.paymentStatus === 'Current' || cust.paymentStatus === 'paid'
-                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                            : cust.paymentStatus === 'Retried'
-                            ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                            : 'bg-red-50 text-red-700 border border-red-200'
-                        }`}
-                      >
-                        {cust.paymentStatus || 'Current'}
-                      </span>
+                      {!telemetry.hasBillingData ? (
+                        <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-gray-100 text-gray-500 border border-gray-200">
+                          Not connected
+                        </span>
+                      ) : (
+                        <span
+                          className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                            cust.paymentStatus === 'Current' || cust.paymentStatus === 'paid'
+                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                              : cust.paymentStatus === 'Retried'
+                              ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                              : 'bg-red-50 text-red-700 border border-red-200'
+                          }`}
+                        >
+                          {cust.paymentStatus || 'Current'}
+                        </span>
+                      )}
                     </td>
 
                     {/* Top Risk Factor */}
                     <td className="py-3 px-3 max-w-[180px] truncate" title={cust.topFactors?.[0]?.factor || cust.risk_reason}>
                       <span className="text-[11px] text-gray-700 truncate block">
-                        {cust.topFactors?.[0]?.factor || cust.risk_reason || 'Normal engagement cadence'}
+                        {cust.topFactors?.[0]?.factor ||
+                          cust.risk_reason ||
+                          (telemetry.isInsufficientData ? 'Limited telemetry connected' : 'No critical risk signals')}
                       </span>
                     </td>
 

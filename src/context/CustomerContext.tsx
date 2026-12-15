@@ -53,6 +53,7 @@ export interface CustomerContextValue {
     deduplicationMode?: 'overwrite' | 'skip';
     validateOnly?: boolean;
     importValidOnly?: boolean;
+    columnMapping?: Record<string, string>;
   }) => Promise<any>;
   deleteCustomer: (customerId: string) => Promise<boolean>;
   deleteCustomers: (customerIds: string[]) => Promise<boolean>;
@@ -96,19 +97,46 @@ export interface CustomerContextValue {
   roiInsights: ROIInsights;
 }
 
-const LOCAL_STORAGE_KEY = 'churnveda_canonical_customers';
-const LEGACY_STORAGE_KEY = 'nochurn_canonical_customers';
-const LOCAL_STORAGE_HISTORY_KEY = 'churnveda_import_history';
-const LEGACY_STORAGE_HISTORY_KEY = 'nochurn_import_history';
+const LOCAL_STORAGE_KEY_PREFIX = 'churnveda_canonical_customers_';
+const LEGACY_STORAGE_KEY = 'churnveda_canonical_customers';
+const LEGACY_ALT_STORAGE_KEY = 'nochurn_canonical_customers';
+const LOCAL_STORAGE_HISTORY_KEY_PREFIX = 'churnveda_import_history_';
+const LEGACY_STORAGE_HISTORY_KEY = 'churnveda_import_history';
+const LEGACY_ALT_STORAGE_HISTORY_KEY = 'nochurn_import_history';
+
+function getWorkspaceCacheSuffix(wsId?: string | null): string | null {
+  if (!wsId) return null;
+  return wsId.replace(/[^a-zA-Z0-9_-]/g, '_');
+}
 
 const CustomerContext = createContext<CustomerContextValue | undefined>(undefined);
 
 export const CustomerProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  // 1. Initial State from localStorage if present
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(() => {
+    return authService.getCurrentUser()?.workspaceId || null;
+  });
+
+  // Clean up any legacy unscoped keys so switching accounts can never leak cached customer records
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.removeItem(LEGACY_STORAGE_KEY);
+        localStorage.removeItem(LEGACY_ALT_STORAGE_KEY);
+        localStorage.removeItem(LEGACY_STORAGE_HISTORY_KEY);
+        localStorage.removeItem(LEGACY_ALT_STORAGE_HISTORY_KEY);
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }, []);
+
+  // 1. Initial State strictly scoped to active workspaceId
   const [customers, setCustomers] = useState<Customer[]>(() => {
     if (typeof window !== 'undefined') {
       try {
-        const cached = localStorage.getItem(LOCAL_STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY);
+        const wsSuffix = getWorkspaceCacheSuffix(authService.getCurrentUser()?.workspaceId);
+        if (!wsSuffix) return [];
+        const cached = localStorage.getItem(`${LOCAL_STORAGE_KEY_PREFIX}${wsSuffix}`);
         if (cached) {
           const parsed = JSON.parse(cached);
           if (Array.isArray(parsed) && parsed.length > 0) {
@@ -125,12 +153,14 @@ export const CustomerProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [importHistory, setImportHistory] = useState<ImportHistoryRecord[]>(() => {
     if (typeof window !== 'undefined') {
       try {
-        const cached = localStorage.getItem(LOCAL_STORAGE_HISTORY_KEY) || localStorage.getItem(LEGACY_STORAGE_HISTORY_KEY);
+        const wsSuffix = getWorkspaceCacheSuffix(authService.getCurrentUser()?.workspaceId);
+        if (!wsSuffix) return [];
+        const cached = localStorage.getItem(`${LOCAL_STORAGE_HISTORY_KEY_PREFIX}${wsSuffix}`);
         if (cached) {
           const parsed = JSON.parse(cached);
           if (Array.isArray(parsed)) return parsed;
         }
-      } catch (e) {
+      } catch {
         // ignore
       }
     }
@@ -141,33 +171,36 @@ export const CustomerProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [error, setError] = useState<string | null>(null);
   const [lastDeletedBatch, setLastDeletedBatch] = useState<{ id: string; customers: Customer[]; timestamp: string } | null>(null);
 
-  // Synchronize canonical dataset to localStorage whenever it changes
+  // Synchronize canonical dataset to workspace-scoped localStorage whenever it changes
   useEffect(() => {
-    if (typeof window !== 'undefined' && customers.length > 0) {
+    const wsSuffix = getWorkspaceCacheSuffix(activeWorkspaceId);
+    if (typeof window === 'undefined' || !wsSuffix) return;
+    const key = `${LOCAL_STORAGE_KEY_PREFIX}${wsSuffix}`;
+    if (customers.length > 0) {
       try {
-        localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(customers));
+        localStorage.setItem(key, JSON.stringify(customers));
       } catch (e) {
         console.warn('Failed to write customers to localStorage:', e);
       }
-    } else if (typeof window !== 'undefined' && customers.length === 0) {
+    } else {
       try {
-        localStorage.removeItem(LOCAL_STORAGE_KEY);
-      } catch (e) {
+        localStorage.removeItem(key);
+      } catch {
         // ignore
       }
     }
-  }, [customers]);
+  }, [customers, activeWorkspaceId]);
 
-  // Synchronize import history to localStorage
+  // Synchronize import history to workspace-scoped localStorage
   useEffect(() => {
-    if (typeof window !== 'undefined') {
-      try {
-        localStorage.setItem(LOCAL_STORAGE_HISTORY_KEY, JSON.stringify(importHistory));
-      } catch (e) {
-        // ignore
-      }
+    const wsSuffix = getWorkspaceCacheSuffix(activeWorkspaceId);
+    if (typeof window === 'undefined' || !wsSuffix) return;
+    try {
+      localStorage.setItem(`${LOCAL_STORAGE_HISTORY_KEY_PREFIX}${wsSuffix}`, JSON.stringify(importHistory));
+    } catch {
+      // ignore
     }
-  }, [importHistory]);
+  }, [importHistory, activeWorkspaceId]);
 
   // Load customer data & import history from authoritative backend API
   const refreshCustomerData = useCallback(async () => {
@@ -244,22 +277,23 @@ export const CustomerProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       detachFirestore();
 
       if (!user) {
+        setActiveWorkspaceId(null);
         setCustomers([]);
         setImportHistory([]);
         setLastDeletedBatch(null);
         setLoading(false);
-        if (typeof window !== 'undefined') {
-          try {
-            localStorage.removeItem(LOCAL_STORAGE_KEY);
-            localStorage.removeItem(LEGACY_STORAGE_KEY);
-            localStorage.removeItem(LOCAL_STORAGE_HISTORY_KEY);
-            localStorage.removeItem(LEGACY_STORAGE_HISTORY_KEY);
-          } catch {
-            // ignore storage errors
-          }
-        }
         return;
       }
+
+      const nextWsId = user.workspaceId || null;
+      setActiveWorkspaceId((prevWsId) => {
+        if (prevWsId !== nextWsId) {
+          setCustomers([]);
+          setImportHistory([]);
+          setLastDeletedBatch(null);
+        }
+        return nextWsId;
+      });
 
       refreshCustomerData();
 
@@ -318,6 +352,7 @@ export const CustomerProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     deduplicationMode?: 'overwrite' | 'skip';
     validateOnly?: boolean;
     importValidOnly?: boolean;
+    columnMapping?: Record<string, string>;
   }) => {
     try {
       setLoading(true);
@@ -551,7 +586,7 @@ export const CustomerProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     notes?: string;
   }): Promise<void> => {
     const target = customers.find(c => c.id === data.customerId || c.customerId === data.customerId);
-    const mrrVal = data.mrrProtected ?? target?.mrr ?? 1200;
+    const mrrVal = data.mrrProtected ?? target?.mrr ?? 0;
 
     const updatedFields: Partial<Customer> = {
       status: data.status === 'recovered' ? 'saved' : 'churned',

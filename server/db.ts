@@ -11,11 +11,16 @@
  * 4. 100% Multi-Tenant Workspace Isolation across every query.
  */
 
-import { Pool, PoolClient } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Customer, ImportHistoryRecord } from '../src/types.ts';
+import type {
+  Customer,
+  ImportHistoryRecord,
+  FeatureAdoptionStatus,
+  AnalyticsSiteInsight
+} from '../src/types.ts';
 
 export interface DbWorkspace {
   id: string;
@@ -231,6 +236,74 @@ export interface DbOutboundLog {
   status: string;
   sent_at: string;
   created_at: string;
+}
+
+export interface DbWorkspaceIntegrationConnection {
+  id: string;
+  workspace_id: string;
+  provider_id: string;
+  status: 'connected' | 'disconnected' | 'error';
+  account_label?: string | null;
+  encrypted_credentials?: string | null;
+  metadata_json?: any;
+  last_sync_at?: string | null;
+  synced_records_count: number;
+  last_error?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DbAnalyticsCustomerMetric {
+  id: string;
+  workspace_id: string;
+  provider_id: string;
+  customer_id: string | null;
+  customer_name: string;
+  external_identity: string;
+  identity_match_method: 'email' | 'customer_id' | 'domain' | 'unmatched';
+  period_days: number;
+  events_current: number;
+  events_previous: number;
+  usage_change_percent: number | null;
+  wau_current: number;
+  wau_previous: number;
+  active_features_count: number;
+  previous_active_features_count: number;
+  last_active_at: string | null;
+  declining_features_json: string[];
+  missed_workflows_json: string[];
+  synced_at: string;
+}
+
+export interface DbAnalyticsFeatureUsage {
+  id: string;
+  workspace_id: string;
+  provider_id: string;
+  customer_id: string | null;
+  customer_name: string;
+  feature_name: string;
+  event_key: string;
+  current_period_usage: number;
+  previous_period_usage: number;
+  usage_change_percent: number | null;
+  unique_users_current: number;
+  unique_users_previous: number;
+  weekly_usage: number;
+  monthly_usage: number;
+  last_used_at: string | null;
+  adoption_status: FeatureAdoptionStatus;
+  period_days: number;
+  synced_at: string;
+}
+
+export interface DbAnalyticsSiteInsight {
+  id: string;
+  workspace_id: string;
+  provider_id: 'ga4' | 'clarity';
+  property_or_project_id: string;
+  period_days: number;
+  summary_json: AnalyticsSiteInsight['summary'];
+  synced_at: string;
 }
 
 // ----------------------------------------------------------------------------
@@ -1142,6 +1215,82 @@ export async function runPostgresMigrations(pool: Pool) {
       );
       CREATE INDEX IF NOT EXISTS idx_outbound_log_ws_cust ON outbound_messages_log(workspace_id, customer_id, channel, sent_at);
 
+      CREATE TABLE IF NOT EXISTS workspace_integration_connections (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        provider_id TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'disconnected',
+        account_label TEXT,
+        encrypted_credentials TEXT,
+        metadata_json JSONB,
+        last_sync_at TIMESTAMPTZ,
+        synced_records_count INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+        updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+        CONSTRAINT unique_pg_ws_integration UNIQUE (workspace_id, provider_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_ws_integrations_workspace ON workspace_integration_connections(workspace_id);
+
+      CREATE TABLE IF NOT EXISTS analytics_customer_metrics (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        provider_id TEXT NOT NULL,
+        customer_id TEXT,
+        customer_name TEXT NOT NULL,
+        external_identity TEXT NOT NULL,
+        identity_match_method TEXT NOT NULL DEFAULT 'unmatched',
+        period_days INTEGER NOT NULL DEFAULT 30,
+        events_current INTEGER NOT NULL DEFAULT 0,
+        events_previous INTEGER NOT NULL DEFAULT 0,
+        usage_change_percent REAL,
+        wau_current INTEGER NOT NULL DEFAULT 0,
+        wau_previous INTEGER NOT NULL DEFAULT 0,
+        active_features_count INTEGER NOT NULL DEFAULT 0,
+        previous_active_features_count INTEGER NOT NULL DEFAULT 0,
+        last_active_at TEXT,
+        declining_features_json JSONB DEFAULT '[]'::jsonb,
+        missed_workflows_json JSONB DEFAULT '[]'::jsonb,
+        synced_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+        CONSTRAINT unique_pg_analytics_cust UNIQUE (workspace_id, provider_id, external_identity)
+      );
+      CREATE INDEX IF NOT EXISTS idx_analytics_cust_ws ON analytics_customer_metrics(workspace_id, provider_id);
+
+      CREATE TABLE IF NOT EXISTS analytics_feature_usage (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        provider_id TEXT NOT NULL,
+        customer_id TEXT,
+        customer_name TEXT NOT NULL,
+        feature_name TEXT NOT NULL,
+        event_key TEXT NOT NULL,
+        current_period_usage INTEGER NOT NULL DEFAULT 0,
+        previous_period_usage INTEGER NOT NULL DEFAULT 0,
+        usage_change_percent REAL,
+        unique_users_current INTEGER NOT NULL DEFAULT 0,
+        unique_users_previous INTEGER NOT NULL DEFAULT 0,
+        weekly_usage INTEGER NOT NULL DEFAULT 0,
+        monthly_usage INTEGER NOT NULL DEFAULT 0,
+        last_used_at TEXT,
+        adoption_status TEXT NOT NULL DEFAULT 'Adopted',
+        period_days INTEGER NOT NULL DEFAULT 30,
+        synced_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+        CONSTRAINT unique_pg_analytics_feat UNIQUE (workspace_id, provider_id, customer_name, feature_name)
+      );
+      CREATE INDEX IF NOT EXISTS idx_analytics_feat_ws ON analytics_feature_usage(workspace_id, provider_id);
+
+      CREATE TABLE IF NOT EXISTS analytics_site_insights (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        provider_id TEXT NOT NULL,
+        property_or_project_id TEXT NOT NULL,
+        period_days INTEGER NOT NULL DEFAULT 30,
+        summary_json JSONB NOT NULL,
+        synced_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+        CONSTRAINT unique_pg_analytics_site UNIQUE (workspace_id, provider_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_analytics_site_ws ON analytics_site_insights(workspace_id);
+
       ALTER TABLE users ADD COLUMN IF NOT EXISTS plan_edition TEXT DEFAULT 'founding';
       ALTER TABLE trial_verifications ADD COLUMN IF NOT EXISTS plan_edition TEXT DEFAULT 'founding';
       ALTER TABLE trial_verifications ADD COLUMN IF NOT EXISTS razorpay_subscription_id TEXT;
@@ -1178,7 +1327,9 @@ export async function runPostgresMigrations(pool: Pool) {
               'workspace_members', 'pending_signups', 'billing_plans', 'customers',
               'csv_imports', 'retention_actions', 'trial_verifications', 'subscriptions',
               'razorpay_orders', 'webhook_events', 'subscription_payments', 'audit_logs',
-              'unsubscribed_contacts', 'scheduler_settings', 'owner_briefs', 'outbound_messages_log'
+              'unsubscribed_contacts', 'scheduler_settings', 'owner_briefs', 'outbound_messages_log',
+              'workspace_integration_connections', 'analytics_customer_metrics',
+              'analytics_feature_usage', 'analytics_site_insights'
             ])
         LOOP
           EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', tbl);
@@ -1469,6 +1620,78 @@ function runSqliteMigrations(db: DatabaseSync) {
       status TEXT NOT NULL DEFAULT 'SENT',
       sent_at TEXT NOT NULL,
       created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS workspace_integration_connections (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      provider_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'disconnected',
+      account_label TEXT,
+      encrypted_credentials TEXT,
+      metadata_json TEXT,
+      last_sync_at TEXT,
+      synced_records_count INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(workspace_id, provider_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS analytics_customer_metrics (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      provider_id TEXT NOT NULL,
+      customer_id TEXT,
+      customer_name TEXT NOT NULL,
+      external_identity TEXT NOT NULL,
+      identity_match_method TEXT NOT NULL DEFAULT 'unmatched',
+      period_days INTEGER NOT NULL DEFAULT 30,
+      events_current INTEGER NOT NULL DEFAULT 0,
+      events_previous INTEGER NOT NULL DEFAULT 0,
+      usage_change_percent REAL,
+      wau_current INTEGER NOT NULL DEFAULT 0,
+      wau_previous INTEGER NOT NULL DEFAULT 0,
+      active_features_count INTEGER NOT NULL DEFAULT 0,
+      previous_active_features_count INTEGER NOT NULL DEFAULT 0,
+      last_active_at TEXT,
+      declining_features_json TEXT DEFAULT '[]',
+      missed_workflows_json TEXT DEFAULT '[]',
+      synced_at TEXT NOT NULL,
+      UNIQUE(workspace_id, provider_id, external_identity)
+    );
+
+    CREATE TABLE IF NOT EXISTS analytics_feature_usage (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      provider_id TEXT NOT NULL,
+      customer_id TEXT,
+      customer_name TEXT NOT NULL,
+      feature_name TEXT NOT NULL,
+      event_key TEXT NOT NULL,
+      current_period_usage INTEGER NOT NULL DEFAULT 0,
+      previous_period_usage INTEGER NOT NULL DEFAULT 0,
+      usage_change_percent REAL,
+      unique_users_current INTEGER NOT NULL DEFAULT 0,
+      unique_users_previous INTEGER NOT NULL DEFAULT 0,
+      weekly_usage INTEGER NOT NULL DEFAULT 0,
+      monthly_usage INTEGER NOT NULL DEFAULT 0,
+      last_used_at TEXT,
+      adoption_status TEXT NOT NULL DEFAULT 'Adopted',
+      period_days INTEGER NOT NULL DEFAULT 30,
+      synced_at TEXT NOT NULL,
+      UNIQUE(workspace_id, provider_id, customer_name, feature_name)
+    );
+
+    CREATE TABLE IF NOT EXISTS analytics_site_insights (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      provider_id TEXT NOT NULL,
+      property_or_project_id TEXT NOT NULL,
+      period_days INTEGER NOT NULL DEFAULT 30,
+      summary_json TEXT NOT NULL,
+      synced_at TEXT NOT NULL,
+      UNIQUE(workspace_id, provider_id)
     );
   `);
 
@@ -3462,6 +3685,542 @@ export const db = {
     }
   },
 
+  integrationConnections: {
+    async listByWorkspace(workspaceId: string): Promise<DbWorkspaceIntegrationConnection[]> {
+      if (!databaseInitialized) await initDatabase();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          'SELECT * FROM workspace_integration_connections WHERE workspace_id = $1 ORDER BY updated_at DESC',
+          [workspaceId]
+        );
+        return res.rows.map((r: any) => ({
+          ...r,
+          metadata_json: safeParseJsonValue(r.metadata_json),
+          synced_records_count: Number(r.synced_records_count || 0),
+          last_sync_at: r.last_sync_at ? new Date(r.last_sync_at).toISOString() : null
+        }));
+      }
+      const rows = sqliteDb!.prepare(
+        'SELECT * FROM workspace_integration_connections WHERE workspace_id = ? ORDER BY updated_at DESC'
+      ).all(workspaceId) as any[];
+      return rows.map((r) => ({
+        ...r,
+        metadata_json: safeParseJsonValue(r.metadata_json),
+        synced_records_count: Number(r.synced_records_count || 0)
+      }));
+    },
+
+    async get(workspaceId: string, providerId: string): Promise<DbWorkspaceIntegrationConnection | null> {
+      if (!databaseInitialized) await initDatabase();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          'SELECT * FROM workspace_integration_connections WHERE workspace_id = $1 AND provider_id = $2 LIMIT 1',
+          [workspaceId, providerId]
+        );
+        const r = res.rows[0];
+        if (!r) return null;
+        return {
+          ...r,
+          metadata_json: safeParseJsonValue(r.metadata_json),
+          synced_records_count: Number(r.synced_records_count || 0),
+          last_sync_at: r.last_sync_at ? new Date(r.last_sync_at).toISOString() : null
+        };
+      }
+      const r = sqliteDb!.prepare(
+        'SELECT * FROM workspace_integration_connections WHERE workspace_id = ? AND provider_id = ? LIMIT 1'
+      ).get(workspaceId, providerId) as any;
+      if (!r) return null;
+      return {
+        ...r,
+        metadata_json: safeParseJsonValue(r.metadata_json),
+        synced_records_count: Number(r.synced_records_count || 0)
+      };
+    },
+
+    async findByStripeAccountId(stripeUserId: string): Promise<DbWorkspaceIntegrationConnection | null> {
+      if (!databaseInitialized) await initDatabase();
+      if (!stripeUserId) return null;
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          `SELECT * FROM workspace_integration_connections
+           WHERE provider_id = 'stripe' AND status = 'connected'
+           AND (metadata_json->>'stripeUserId' = $1) LIMIT 1`,
+          [stripeUserId]
+        );
+        const r = res.rows[0];
+        if (!r) return null;
+        return {
+          ...r,
+          metadata_json: safeParseJsonValue(r.metadata_json),
+          synced_records_count: Number(r.synced_records_count || 0),
+          last_sync_at: r.last_sync_at ? new Date(r.last_sync_at).toISOString() : null
+        };
+      }
+      const rows = sqliteDb!.prepare(
+        `SELECT * FROM workspace_integration_connections WHERE provider_id = 'stripe' AND status = 'connected'`
+      ).all() as any[];
+      for (const r of rows) {
+        const meta = safeParseJsonValue(r.metadata_json);
+        if (meta?.stripeUserId === stripeUserId) {
+          return {
+            ...r,
+            metadata_json: meta,
+            synced_records_count: Number(r.synced_records_count || 0)
+          };
+        }
+      }
+      return null;
+    },
+
+    async upsert(entry: {
+      workspace_id: string;
+      provider_id: string;
+      status: 'connected' | 'disconnected' | 'error';
+      account_label?: string | null;
+      encrypted_credentials?: string | null;
+      metadata_json?: any;
+      last_sync_at?: string | null;
+      synced_records_count?: number;
+      last_error?: string | null;
+    }): Promise<void> {
+      if (!databaseInitialized) await initDatabase();
+      const now = new Date().toISOString();
+      const id = `wic_${entry.workspace_id}_${entry.provider_id}`.slice(0, 128);
+      const metaStr = entry.metadata_json ? JSON.stringify(entry.metadata_json) : null;
+      const syncedCount = Number(entry.synced_records_count || 0);
+
+      if (isPostgresActive && pgPool) {
+        await pgPool.query(
+          `INSERT INTO workspace_integration_connections (
+            id, workspace_id, provider_id, status, account_label, encrypted_credentials,
+            metadata_json, last_sync_at, synced_records_count, last_error, created_at, updated_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12)
+          ON CONFLICT (workspace_id, provider_id) DO UPDATE SET
+            status = EXCLUDED.status,
+            account_label = EXCLUDED.account_label,
+            encrypted_credentials = EXCLUDED.encrypted_credentials,
+            metadata_json = EXCLUDED.metadata_json,
+            last_sync_at = EXCLUDED.last_sync_at,
+            synced_records_count = EXCLUDED.synced_records_count,
+            last_error = EXCLUDED.last_error,
+            updated_at = EXCLUDED.updated_at`,
+          [
+            id,
+            entry.workspace_id,
+            entry.provider_id,
+            entry.status,
+            entry.account_label ?? null,
+            entry.encrypted_credentials ?? null,
+            metaStr,
+            entry.last_sync_at ?? null,
+            syncedCount,
+            entry.last_error ?? null,
+            now,
+            now
+          ]
+        );
+        return;
+      }
+
+      sqliteDb!.prepare(
+        `INSERT INTO workspace_integration_connections (
+          id, workspace_id, provider_id, status, account_label, encrypted_credentials,
+          metadata_json, last_sync_at, synced_records_count, last_error, created_at, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT (workspace_id, provider_id) DO UPDATE SET
+          status = excluded.status,
+          account_label = excluded.account_label,
+          encrypted_credentials = excluded.encrypted_credentials,
+          metadata_json = excluded.metadata_json,
+          last_sync_at = excluded.last_sync_at,
+          synced_records_count = excluded.synced_records_count,
+          last_error = excluded.last_error,
+          updated_at = excluded.updated_at`
+      ).run(
+        id,
+        entry.workspace_id,
+        entry.provider_id,
+        entry.status,
+        entry.account_label ?? null,
+        entry.encrypted_credentials ?? null,
+        metaStr,
+        entry.last_sync_at ?? null,
+        syncedCount,
+        entry.last_error ?? null,
+        now,
+        now
+      );
+    },
+
+    async delete(workspaceId: string, providerId: string): Promise<void> {
+      if (!databaseInitialized) await initDatabase();
+      if (isPostgresActive && pgPool) {
+        await pgPool.query(
+          'DELETE FROM workspace_integration_connections WHERE workspace_id = $1 AND provider_id = $2',
+          [workspaceId, providerId]
+        );
+        return;
+      }
+      sqliteDb!.prepare(
+        'DELETE FROM workspace_integration_connections WHERE workspace_id = ? AND provider_id = ?'
+      ).run(workspaceId, providerId);
+    }
+  },
+
+  analytics: {
+    async replaceProviderUsageData(
+      workspaceId: string,
+      providerId: string,
+      customerMetrics: DbAnalyticsCustomerMetric[],
+      featureRows: DbAnalyticsFeatureUsage[]
+    ): Promise<void> {
+      if (!databaseInitialized) await initDatabase();
+
+      if (isPostgresActive && pgPool) {
+        const client = await pgPool.connect();
+        try {
+          await client.query('BEGIN');
+          await client.query('DELETE FROM analytics_customer_metrics WHERE workspace_id = $1 AND provider_id = $2', [
+            workspaceId,
+            providerId
+          ]);
+          await client.query('DELETE FROM analytics_feature_usage WHERE workspace_id = $1 AND provider_id = $2', [
+            workspaceId,
+            providerId
+          ]);
+
+          for (const m of customerMetrics) {
+            await client.query(
+              `INSERT INTO analytics_customer_metrics (
+                id, workspace_id, provider_id, customer_id, customer_name, external_identity,
+                identity_match_method, period_days, events_current, events_previous, usage_change_percent,
+                wau_current, wau_previous, active_features_count, previous_active_features_count,
+                last_active_at, declining_features_json, missed_workflows_json, synced_at
+              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18::jsonb,$19)`,
+              [
+                m.id,
+                workspaceId,
+                providerId,
+                m.customer_id,
+                m.customer_name,
+                m.external_identity,
+                m.identity_match_method,
+                m.period_days,
+                m.events_current,
+                m.events_previous,
+                m.usage_change_percent,
+                m.wau_current,
+                m.wau_previous,
+                m.active_features_count,
+                m.previous_active_features_count,
+                m.last_active_at,
+                JSON.stringify(m.declining_features_json || []),
+                JSON.stringify(m.missed_workflows_json || []),
+                m.synced_at
+              ]
+            );
+          }
+
+          for (const f of featureRows) {
+            await client.query(
+              `INSERT INTO analytics_feature_usage (
+                id, workspace_id, provider_id, customer_id, customer_name, feature_name, event_key,
+                current_period_usage, previous_period_usage, usage_change_percent,
+                unique_users_current, unique_users_previous, weekly_usage, monthly_usage,
+                last_used_at, adoption_status, period_days, synced_at
+              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
+              [
+                f.id,
+                workspaceId,
+                providerId,
+                f.customer_id,
+                f.customer_name,
+                f.feature_name,
+                f.event_key,
+                f.current_period_usage,
+                f.previous_period_usage,
+                f.usage_change_percent,
+                f.unique_users_current,
+                f.unique_users_previous,
+                f.weekly_usage,
+                f.monthly_usage,
+                f.last_used_at,
+                f.adoption_status,
+                f.period_days,
+                f.synced_at
+              ]
+            );
+          }
+          await client.query('COMMIT');
+        } catch (err) {
+          await client.query('ROLLBACK');
+          throw err;
+        } finally {
+          client.release();
+        }
+        return;
+      }
+
+      sqliteDb!.exec('BEGIN');
+      try {
+        sqliteDb!
+          .prepare('DELETE FROM analytics_customer_metrics WHERE workspace_id = ? AND provider_id = ?')
+          .run(workspaceId, providerId);
+        sqliteDb!
+          .prepare('DELETE FROM analytics_feature_usage WHERE workspace_id = ? AND provider_id = ?')
+          .run(workspaceId, providerId);
+
+        const insCust = sqliteDb!.prepare(`
+          INSERT INTO analytics_customer_metrics (
+            id, workspace_id, provider_id, customer_id, customer_name, external_identity,
+            identity_match_method, period_days, events_current, events_previous, usage_change_percent,
+            wau_current, wau_previous, active_features_count, previous_active_features_count,
+            last_active_at, declining_features_json, missed_workflows_json, synced_at
+          ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        `);
+        for (const m of customerMetrics) {
+          insCust.run(
+            m.id,
+            workspaceId,
+            providerId,
+            m.customer_id,
+            m.customer_name,
+            m.external_identity,
+            m.identity_match_method,
+            m.period_days,
+            m.events_current,
+            m.events_previous,
+            m.usage_change_percent,
+            m.wau_current,
+            m.wau_previous,
+            m.active_features_count,
+            m.previous_active_features_count,
+            m.last_active_at,
+            JSON.stringify(m.declining_features_json || []),
+            JSON.stringify(m.missed_workflows_json || []),
+            m.synced_at
+          );
+        }
+
+        const insFeat = sqliteDb!.prepare(`
+          INSERT INTO analytics_feature_usage (
+            id, workspace_id, provider_id, customer_id, customer_name, feature_name, event_key,
+            current_period_usage, previous_period_usage, usage_change_percent,
+            unique_users_current, unique_users_previous, weekly_usage, monthly_usage,
+            last_used_at, adoption_status, period_days, synced_at
+          ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        `);
+        for (const f of featureRows) {
+          insFeat.run(
+            f.id,
+            workspaceId,
+            providerId,
+            f.customer_id,
+            f.customer_name,
+            f.feature_name,
+            f.event_key,
+            f.current_period_usage,
+            f.previous_period_usage,
+            f.usage_change_percent,
+            f.unique_users_current,
+            f.unique_users_previous,
+            f.weekly_usage,
+            f.monthly_usage,
+            f.last_used_at,
+            f.adoption_status,
+            f.period_days,
+            f.synced_at
+          );
+        }
+        sqliteDb!.exec('COMMIT');
+      } catch (err) {
+        sqliteDb!.exec('ROLLBACK');
+        throw err;
+      }
+    },
+
+    async listCustomerMetrics(workspaceId: string, providerId?: string): Promise<DbAnalyticsCustomerMetric[]> {
+      if (!databaseInitialized) await initDatabase();
+      const mapRow = (r: any): DbAnalyticsCustomerMetric => ({
+        ...r,
+        period_days: Number(r.period_days || 30),
+        events_current: Number(r.events_current || 0),
+        events_previous: Number(r.events_previous || 0),
+        usage_change_percent: r.usage_change_percent !== null && r.usage_change_percent !== undefined ? Number(r.usage_change_percent) : null,
+        wau_current: Number(r.wau_current || 0),
+        wau_previous: Number(r.wau_previous || 0),
+        active_features_count: Number(r.active_features_count || 0),
+        previous_active_features_count: Number(r.previous_active_features_count || 0),
+        declining_features_json: Array.isArray(r.declining_features_json)
+          ? r.declining_features_json
+          : safeParseJsonValue(r.declining_features_json) || [],
+        missed_workflows_json: Array.isArray(r.missed_workflows_json)
+          ? r.missed_workflows_json
+          : safeParseJsonValue(r.missed_workflows_json) || [],
+        synced_at: r.synced_at ? new Date(r.synced_at).toISOString() : new Date().toISOString()
+      });
+
+      if (isPostgresActive && pgPool) {
+        const res = providerId
+          ? await pgPool.query(
+              'SELECT * FROM analytics_customer_metrics WHERE workspace_id = $1 AND provider_id = $2 ORDER BY events_current DESC',
+              [workspaceId, providerId]
+            )
+          : await pgPool.query(
+              'SELECT * FROM analytics_customer_metrics WHERE workspace_id = $1 ORDER BY events_current DESC',
+              [workspaceId]
+            );
+        return res.rows.map(mapRow);
+      }
+
+      const rows = (providerId
+        ? sqliteDb!
+            .prepare('SELECT * FROM analytics_customer_metrics WHERE workspace_id = ? AND provider_id = ? ORDER BY events_current DESC')
+            .all(workspaceId, providerId)
+        : sqliteDb!
+            .prepare('SELECT * FROM analytics_customer_metrics WHERE workspace_id = ? ORDER BY events_current DESC')
+            .all(workspaceId)) as any[];
+      return rows.map(mapRow);
+    },
+
+    async listFeatureUsage(workspaceId: string, providerId?: string): Promise<DbAnalyticsFeatureUsage[]> {
+      if (!databaseInitialized) await initDatabase();
+      const mapRow = (r: any): DbAnalyticsFeatureUsage => ({
+        ...r,
+        current_period_usage: Number(r.current_period_usage || 0),
+        previous_period_usage: Number(r.previous_period_usage || 0),
+        usage_change_percent: r.usage_change_percent !== null && r.usage_change_percent !== undefined ? Number(r.usage_change_percent) : null,
+        unique_users_current: Number(r.unique_users_current || 0),
+        unique_users_previous: Number(r.unique_users_previous || 0),
+        weekly_usage: Number(r.weekly_usage || 0),
+        monthly_usage: Number(r.monthly_usage || 0),
+        period_days: Number(r.period_days || 30),
+        synced_at: r.synced_at ? new Date(r.synced_at).toISOString() : new Date().toISOString()
+      });
+
+      if (isPostgresActive && pgPool) {
+        const res = providerId
+          ? await pgPool.query(
+              'SELECT * FROM analytics_feature_usage WHERE workspace_id = $1 AND provider_id = $2 ORDER BY current_period_usage DESC',
+              [workspaceId, providerId]
+            )
+          : await pgPool.query(
+              'SELECT * FROM analytics_feature_usage WHERE workspace_id = $1 ORDER BY current_period_usage DESC',
+              [workspaceId]
+            );
+        return res.rows.map(mapRow);
+      }
+
+      const rows = (providerId
+        ? sqliteDb!
+            .prepare('SELECT * FROM analytics_feature_usage WHERE workspace_id = ? AND provider_id = ? ORDER BY current_period_usage DESC')
+            .all(workspaceId, providerId)
+        : sqliteDb!
+            .prepare('SELECT * FROM analytics_feature_usage WHERE workspace_id = ? ORDER BY current_period_usage DESC')
+            .all(workspaceId)) as any[];
+      return rows.map(mapRow);
+    },
+
+    async upsertSiteInsight(insight: DbAnalyticsSiteInsight): Promise<void> {
+      if (!databaseInitialized) await initDatabase();
+      const summaryStr = JSON.stringify(insight.summary_json || {});
+      if (isPostgresActive && pgPool) {
+        await pgPool.query(
+          `INSERT INTO analytics_site_insights (
+            id, workspace_id, provider_id, property_or_project_id, period_days, summary_json, synced_at
+          ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)
+          ON CONFLICT (workspace_id, provider_id) DO UPDATE SET
+            property_or_project_id = EXCLUDED.property_or_project_id,
+            period_days = EXCLUDED.period_days,
+            summary_json = EXCLUDED.summary_json,
+            synced_at = EXCLUDED.synced_at`,
+          [
+            insight.id,
+            insight.workspace_id,
+            insight.provider_id,
+            insight.property_or_project_id,
+            insight.period_days,
+            summaryStr,
+            insight.synced_at
+          ]
+        );
+        return;
+      }
+
+      sqliteDb!
+        .prepare(
+          `INSERT INTO analytics_site_insights (
+            id, workspace_id, provider_id, property_or_project_id, period_days, summary_json, synced_at
+          ) VALUES (?,?,?,?,?,?,?)
+          ON CONFLICT (workspace_id, provider_id) DO UPDATE SET
+            property_or_project_id = excluded.property_or_project_id,
+            period_days = excluded.period_days,
+            summary_json = excluded.summary_json,
+            synced_at = excluded.synced_at`
+        )
+        .run(
+          insight.id,
+          insight.workspace_id,
+          insight.provider_id,
+          insight.property_or_project_id,
+          insight.period_days,
+          summaryStr,
+          insight.synced_at
+        );
+    },
+
+    async listSiteInsights(workspaceId: string): Promise<DbAnalyticsSiteInsight[]> {
+      if (!databaseInitialized) await initDatabase();
+      const mapRow = (r: any): DbAnalyticsSiteInsight => ({
+        ...r,
+        period_days: Number(r.period_days || 30),
+        summary_json: typeof r.summary_json === 'string' ? safeParseJsonValue(r.summary_json) : r.summary_json,
+        synced_at: r.synced_at ? new Date(r.synced_at).toISOString() : new Date().toISOString()
+      });
+
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          'SELECT * FROM analytics_site_insights WHERE workspace_id = $1 ORDER BY synced_at DESC',
+          [workspaceId]
+        );
+        return res.rows.map(mapRow);
+      }
+
+      const rows = sqliteDb!
+        .prepare('SELECT * FROM analytics_site_insights WHERE workspace_id = ? ORDER BY synced_at DESC')
+        .all(workspaceId) as any[];
+      return rows.map(mapRow);
+    },
+
+    async deleteProviderData(workspaceId: string, providerId: string): Promise<void> {
+      if (!databaseInitialized) await initDatabase();
+      if (isPostgresActive && pgPool) {
+        await pgPool.query('DELETE FROM analytics_customer_metrics WHERE workspace_id = $1 AND provider_id = $2', [
+          workspaceId,
+          providerId
+        ]);
+        await pgPool.query('DELETE FROM analytics_feature_usage WHERE workspace_id = $1 AND provider_id = $2', [
+          workspaceId,
+          providerId
+        ]);
+        await pgPool.query('DELETE FROM analytics_site_insights WHERE workspace_id = $1 AND provider_id = $2', [
+          workspaceId,
+          providerId
+        ]);
+        return;
+      }
+      sqliteDb!
+        .prepare('DELETE FROM analytics_customer_metrics WHERE workspace_id = ? AND provider_id = ?')
+        .run(workspaceId, providerId);
+      sqliteDb!
+        .prepare('DELETE FROM analytics_feature_usage WHERE workspace_id = ? AND provider_id = ?')
+        .run(workspaceId, providerId);
+      sqliteDb!
+        .prepare('DELETE FROM analytics_site_insights WHERE workspace_id = ? AND provider_id = ?')
+        .run(workspaceId, providerId);
+    }
+  },
+
   /**
    * GDPR/DPDP Account Data Export & Full Multi-Table Account Deletion
    */
@@ -3557,6 +4316,10 @@ export const db = {
           await del('scheduler_settings', 'DELETE FROM scheduler_settings WHERE workspace_id = $1', [workspaceId]);
           await del('owner_briefs', 'DELETE FROM owner_briefs WHERE workspace_id = $1', [workspaceId]);
           await del('outbound_messages_log', 'DELETE FROM outbound_messages_log WHERE workspace_id = $1', [workspaceId]);
+          await del('workspace_integration_connections', 'DELETE FROM workspace_integration_connections WHERE workspace_id = $1', [workspaceId]);
+          await del('analytics_customer_metrics', 'DELETE FROM analytics_customer_metrics WHERE workspace_id = $1', [workspaceId]);
+          await del('analytics_feature_usage', 'DELETE FROM analytics_feature_usage WHERE workspace_id = $1', [workspaceId]);
+          await del('analytics_site_insights', 'DELETE FROM analytics_site_insights WHERE workspace_id = $1', [workspaceId]);
           await del('audit_logs', 'DELETE FROM audit_logs WHERE workspace_id = $1 OR actor_id = $2', [workspaceId, userId]);
           await del('users', 'DELETE FROM users WHERE id = $1 OR email = $2', [userId, cleanEmail]);
           await del('workspaces', 'DELETE FROM workspaces WHERE id = $1', [workspaceId]);
@@ -3585,6 +4348,10 @@ export const db = {
         delSqlite('scheduler_settings', 'DELETE FROM scheduler_settings WHERE workspace_id = ?', workspaceId);
         delSqlite('owner_briefs', 'DELETE FROM owner_briefs WHERE workspace_id = ?', workspaceId);
         delSqlite('outbound_messages_log', 'DELETE FROM outbound_messages_log WHERE workspace_id = ?', workspaceId);
+        delSqlite('workspace_integration_connections', 'DELETE FROM workspace_integration_connections WHERE workspace_id = ?', workspaceId);
+        delSqlite('analytics_customer_metrics', 'DELETE FROM analytics_customer_metrics WHERE workspace_id = ?', workspaceId);
+        delSqlite('analytics_feature_usage', 'DELETE FROM analytics_feature_usage WHERE workspace_id = ?', workspaceId);
+        delSqlite('analytics_site_insights', 'DELETE FROM analytics_site_insights WHERE workspace_id = ?', workspaceId);
         delSqlite('audit_logs', 'DELETE FROM audit_logs WHERE workspace_id = ? OR actor_id = ?', workspaceId, userId);
         delSqlite('users', 'DELETE FROM users WHERE id = ? OR email = ?', userId, cleanEmail);
         delSqlite('workspaces', 'DELETE FROM workspaces WHERE id = ?', workspaceId);

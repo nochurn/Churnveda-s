@@ -1,5 +1,6 @@
 import { Customer, CustomerRetentionAction, HealthPillars, CohortMonthRecord, ChurnReasonStats, ChurnReasonType } from '../types';
 import { isAtRiskScore } from '../config/riskThresholds';
+import { assessCustomerTelemetry } from './telemetryCompleteness';
 
 /**
  * Calculates MRR Weight for Action Priority
@@ -84,15 +85,18 @@ export function calculateHealthPillars(customer: Customer): HealthPillars {
   const engagementScore = Math.min(100, Math.max(10, Math.round(100 - openRate * 2.5)));
 
   // Root Cause Diagnosis
-  let rootCauseDiagnosis = 'Account activity and metrics are steady.';
-  if (billingScore >= 80) {
+  const telemetry = assessCustomerTelemetry(customer);
+  let rootCauseDiagnosis = 'Connected signals are within normal baseline thresholds.';
+  if (telemetry.isInsufficientData && billingScore < 80 && supportScore < 70) {
+    rootCauseDiagnosis = `Limited telemetry available (${telemetry.availableSignals.join(', ') || 'basic profile only'}). Connect billing, product login tracking, or support tickets for complete 5-pillar diagnosis.`;
+  } else if (billingScore >= 80) {
     rootCauseDiagnosis = 'Recent payment charge failed or requires dunning intervention before automatic suspension.';
   } else if (productScore >= 75) {
     rootCauseDiagnosis = 'Severe drop in active user sessions; team stopped utilizing core reporting and workflows.';
   } else if (supportScore >= 70) {
     rootCauseDiagnosis = 'Multiple unresolved integration or critical defect tickets blocking customer value realization.';
   } else if (relationshipScore >= 70) {
-    rootCauseDiagnosis = 'Primary executive champion has disengaged with no meeting attendance recorded in 30+ days.';
+    rootCauseDiagnosis = 'Primary executive champion has disengaged with no recent login activity recorded.';
   } else if (isAtRiskScore(customer.riskScore)) {
     rootCauseDiagnosis = 'Combined telemetry signals indicate early silent disengagement ahead of upcoming contract renewal.';
   }
@@ -138,9 +142,9 @@ export function generateActionQueue(customers: Customer[]): CustomerRetentionAct
       id: `act-${c.id}`,
       customerId: c.id,
       customerName: c.name,
-      companyCity: c.companyCity || 'Bengaluru',
+      companyCity: c.companyCity || '',
       adminName: c.adminName || c.email.split('@')[0],
-      ownerEmail: c.owner || 'alex@churnveda.com',
+      ownerEmail: c.owner || '',
       priorityRank: 0, // Assigned after sort
       priorityScore,
       mrr: c.mrr,
@@ -149,7 +153,7 @@ export function generateActionQueue(customers: Customer[]): CustomerRetentionAct
       recommendedAction: recAction,
       actionEmailDraft: draft,
       status: (c.status === 'churned' ? 'churned' : 'pending') as any,
-      assignedTo: c.owner || 'Alex Vance (Founder)',
+      assignedTo: c.owner || 'Unassigned',
       dueDate: new Date(Date.now() + 86400000 * 2).toISOString().split('T')[0]
     };
   });
@@ -164,80 +168,7 @@ export function generateActionQueue(customers: Customer[]): CustomerRetentionAct
 }
 
 /**
- * Historical Closed-Loop Cohort Data
+ * Closed-loop cohort and churn attribution records are derived from real workspace customer data.
  */
-export const INITIAL_COHORTS: CohortMonthRecord[] = [
-  {
-    month: 'July 2026',
-    highRiskCount: 16,
-    actionedCount: 14,
-    rescuedCount: 10,
-    churnedCount: 4,
-    savedMrr: 7200,
-    winRate: 71.4
-  },
-  {
-    month: 'August 2026',
-    highRiskCount: 18,
-    actionedCount: 15,
-    rescuedCount: 11,
-    churnedCount: 4,
-    savedMrr: 8450,
-    winRate: 73.3
-  },
-  {
-    month: 'September 2026',
-    highRiskCount: 22,
-    actionedCount: 19,
-    rescuedCount: 14,
-    churnedCount: 5,
-    savedMrr: 11200,
-    winRate: 73.6
-  }
-];
-
-/**
- * Historical Churn Reason Attribution Data
- */
-export const INITIAL_CHURN_REASONS: ChurnReasonStats[] = [
-  {
-    reason: 'missing_feature',
-    label: 'Missing Feature / Product Gap',
-    percentage: 34,
-    count: 17,
-    mrrLost: 12400,
-    preventiveFix: 'Ship requested export & webhook retry capabilities.'
-  },
-  {
-    reason: 'poor_onboarding',
-    label: 'Poor Onboarding / Seat Adoption',
-    percentage: 28,
-    count: 14,
-    mrrLost: 9800,
-    preventiveFix: 'Trigger 1-on-1 team onboarding if < 40% seats activated in week 1.'
-  },
-  {
-    reason: 'payment_failure',
-    label: 'Payment Failure / Involuntary Churn',
-    percentage: 18,
-    count: 9,
-    mrrLost: 6500,
-    preventiveFix: 'Enable automated Razorpay Smart Retries & card update SMS.'
-  },
-  {
-    reason: 'pricing',
-    label: 'Pricing / Budgetary Reductions',
-    percentage: 12,
-    count: 6,
-    mrrLost: 4100,
-    preventiveFix: 'Offer annual downgrade with 20% concession rather than cancel.'
-  },
-  {
-    reason: 'competitor',
-    label: 'Switched to Competitor',
-    percentage: 8,
-    count: 4,
-    mrrLost: 3200,
-    preventiveFix: 'Maintain competitive battlecards highlighting Gemini real-time actions.'
-  }
-];
+export const INITIAL_COHORTS: CohortMonthRecord[] = [];
+export const INITIAL_CHURN_REASONS: ChurnReasonStats[] = [];

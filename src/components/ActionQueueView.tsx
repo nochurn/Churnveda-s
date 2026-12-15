@@ -7,6 +7,7 @@ import {
 } from '../utils/retentionEngine';
 import { formatCurrency, formatNumber } from '../utils/formatters';
 import { HealthPillarsCard } from './HealthPillarsCard';
+import { summarizePortfolioTelemetry } from '../utils/telemetryCompleteness';
 import { QuickEmailModal } from './QuickEmailModal';
 import { RecordOutcomeModal } from './RecordOutcomeModal';
 import {
@@ -158,6 +159,47 @@ export const ActionQueueView: React.FC<ActionQueueViewProps> = ({
     }
   };
 
+  const telemetrySummary = useMemo(() => summarizePortfolioTelemetry(customers), [customers]);
+  const ownerOptions = useMemo(() => {
+    const set = new Set<string>();
+    customers.forEach((c) => {
+      if (c.owner && c.owner.trim()) set.add(c.owner.trim());
+    });
+    return Array.from(set).sort();
+  }, [customers]);
+
+  const latestAnalyzedLabel = useMemo(() => {
+    const timestamps = customers
+      .map((c) => (c.lastAnalyzedAt ? new Date(c.lastAnalyzedAt).getTime() : 0))
+      .filter((t) => Number.isFinite(t) && t > 0);
+    if (timestamps.length === 0) return 'Live prioritization';
+    return `Updated ${new Date(Math.max(...timestamps)).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+  }, [customers]);
+
+  if (customers.length === 0) {
+    return (
+      <div className="bg-white rounded-2xl border border-gray-200 p-12 text-center max-w-xl mx-auto shadow-xs space-y-4 my-8">
+        <div className="w-14 h-14 rounded-2xl bg-blue-50 text-blue-900 flex items-center justify-center mx-auto">
+          <Clock className="w-7 h-7 text-blue-900" />
+        </div>
+        <div className="space-y-1">
+          <h2 className="text-xl font-bold text-gray-900">Action Queue is empty</h2>
+          <p className="text-xs text-gray-600 max-w-sm mx-auto">
+            Connect Stripe, Razorpay, or import customer CSV data to rank your highest-priority retention actions.
+          </p>
+        </div>
+        {onNavigate && (
+          <button
+            onClick={() => onNavigate('integrations')}
+            className="inline-flex items-center gap-2 px-4 py-2 bg-blue-900 hover:bg-blue-800 text-white font-bold text-xs rounded-xl shadow-xs transition-colors cursor-pointer"
+          >
+            <span>Connect Data or Import CSV</span>
+          </button>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6 animate-in fade-in duration-300">
       {/* Top Banner: Formula & Metrics */}
@@ -166,10 +208,10 @@ export const ActionQueueView: React.FC<ActionQueueViewProps> = ({
           <div className="space-y-2">
             <div className="flex items-center gap-2">
               <div className="px-2.5 py-1 rounded-full bg-blue-700/60 text-blue-200 border border-blue-400/30 text-xs font-black uppercase tracking-wider flex items-center gap-1.5">
-                <Flame className="w-3.5 h-3.5 text-orange-400 animate-pulse" />
+                <Flame className="w-3.5 h-3.5 text-orange-400" />
                 Revenue-Prioritized Action Queue
               </div>
-              <span className="text-xs text-blue-200 font-medium">Updated 4m ago</span>
+              <span className="text-xs text-blue-200 font-medium">{latestAnalyzedLabel}</span>
             </div>
             <h1 className="text-2xl font-black tracking-tight">
               Today's High-Impact Retention Actions
@@ -187,7 +229,9 @@ export const ActionQueueView: React.FC<ActionQueueViewProps> = ({
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-blue-950/60 p-3 rounded-xl border border-blue-700/40">
             <div className="text-center p-2">
               <span className="text-[10px] uppercase font-bold text-blue-300 block">At-Risk MRR Today</span>
-              <span className="text-lg font-black text-amber-300">{formatCurrency(totalAtRiskMrr)}</span>
+              <span className="text-lg font-black text-amber-300">
+                {telemetrySummary.hasMrrValues ? formatCurrency(totalAtRiskMrr) : 'Not connected'}
+              </span>
             </div>
             <div className="text-center p-2 border-l border-blue-800">
               <span className="text-[10px] uppercase font-bold text-blue-300 block">Urgent Actions</span>
@@ -310,8 +354,9 @@ export const ActionQueueView: React.FC<ActionQueueViewProps> = ({
             className="px-2.5 py-1.5 bg-gray-50 border border-gray-200 rounded-lg text-gray-700 font-medium focus:ring-2 focus:ring-blue-500"
           >
             <option value="all">All Account Owners</option>
-            <option value="Alex Vance (Founder)">Alex Vance (Founder)</option>
-            <option value="Elena Rostova">Elena Rostova (CS Lead)</option>
+            {ownerOptions.map((owner) => (
+              <option key={owner} value={owner}>{owner}</option>
+            ))}
           </select>
 
           {(selectedPlan !== 'all' || selectedUrgency !== 'all' || selectedOwner !== 'all' || searchQuery) && (
@@ -398,7 +443,7 @@ export const ActionQueueView: React.FC<ActionQueueViewProps> = ({
                               <span className="text-gray-400">{c.companyDomain}</span>
                             </div>
                             <div className="text-[10px] text-gray-600 mt-0.5">
-                              Owner: {c.owner || 'Alex Vance (Founder)'}
+                              Owner: {c.owner || 'Unassigned'}
                             </div>
                           </div>
                         </td>
@@ -473,11 +518,16 @@ export const ActionQueueView: React.FC<ActionQueueViewProps> = ({
                           </p>
                           <div className="flex items-center gap-2 mt-1">
                             <span className="text-[10px] text-emerald-700 font-semibold bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">
-                              Recovery: {c.retentionRecommendation?.recoveryProbability || 45}%
+                              Recovery:{' '}
+                              {c.retentionRecommendation?.recoveryProbability !== undefined
+                                ? `${c.retentionRecommendation.recoveryProbability}%`
+                                : '—'}
                             </span>
                             <span className="text-[10px] text-gray-500 flex items-center gap-0.5">
                               <Clock className="w-2.5 h-2.5 text-gray-400" />
-                              {c.retentionRecommendation?.effortMinutes || 20}m
+                              {c.retentionRecommendation?.effortMinutes !== undefined
+                                ? `${c.retentionRecommendation.effortMinutes}m`
+                                : '—'}
                             </span>
                           </div>
                         </td>
@@ -562,6 +612,7 @@ export const ActionQueueView: React.FC<ActionQueueViewProps> = ({
           customer={emailModalCustomer}
           onClose={() => setEmailModalCustomer(null)}
           onMarkContacted={handleMarkContacted}
+          onShowToast={onShowToast}
         />
       )}
 

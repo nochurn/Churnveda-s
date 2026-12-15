@@ -14,6 +14,7 @@
 
 import crypto from 'crypto';
 import { db } from './db.ts';
+import { getEffectiveWhatsAppConfig, getEffectiveResendConfig } from './integrationsService.ts';
 
 export interface OutboundQueueItem {
   id: string; // Internal queue ID
@@ -400,11 +401,12 @@ async function dispatchQueueItem(item: OutboundQueueItem): Promise<{ success: bo
 
   // 1. WhatsApp Channel
   if (item.channel === 'whatsapp') {
-    if (!isWhatsAppConfigured()) {
+    const waCfg = await getEffectiveWhatsAppConfig(item.workspaceId);
+    if (!waCfg.configured) {
       return {
         success: false,
-        error: 'WhatsApp integration is not configured yet. Server-side environment variables WHATSAPP_ACCESS_TOKEN, WHATSAPP_PHONE_NUMBER_ID, and WHATSAPP_BUSINESS_ACCOUNT_ID are required.',
-        isPermanentError: false // Can be retried once admin attaches credentials
+        error: 'WhatsApp integration is not configured yet for this workspace.',
+        isPermanentError: false
       };
     }
 
@@ -425,8 +427,8 @@ async function dispatchQueueItem(item: OutboundQueueItem): Promise<{ success: bo
       };
     }
 
-    const phoneId = process.env.WHATSAPP_PHONE_NUMBER_ID!.trim();
-    const token = process.env.WHATSAPP_ACCESS_TOKEN!.trim();
+    const phoneId = waCfg.phoneNumberId;
+    const token = waCfg.accessToken;
     const waEndpoint = `https://graph.facebook.com/v18.0/${phoneId}/messages`;
 
     try {
@@ -479,10 +481,11 @@ async function dispatchQueueItem(item: OutboundQueueItem): Promise<{ success: bo
 
   // 2. Email Channel (Resend)
   if (item.channel === 'email') {
-    if (!isEmailConfigured()) {
+    const resendCfg = await getEffectiveResendConfig(item.workspaceId);
+    if (!resendCfg.configured) {
       return {
         success: false,
-        error: 'Email integration is not configured yet. Server-side environment variable RESEND_API_KEY is required.',
+        error: 'Resend email integration is not configured yet for this workspace.',
         isPermanentError: false
       };
     }
@@ -505,8 +508,8 @@ async function dispatchQueueItem(item: OutboundQueueItem): Promise<{ success: bo
       };
     }
 
-    const apiKey = process.env.RESEND_API_KEY!.trim();
-    const fromAddress = process.env.RESEND_FROM_EMAIL?.trim() || 'Churnveda <onboarding@resend.dev>';
+    const apiKey = resendCfg.apiKey;
+    const fromAddress = resendCfg.fromEmail || 'Churnveda <onboarding@resend.dev>';
     const emailSubject = item.subject || `Checking in regarding your ${item.customerName || 'account'}`;
     const siteBase = (process.env.APP_URL || process.env.VITE_SITE_URL || 'https://churnveda.com').trim().replace(/\/+$/, '');
     const unsubscribeUrl = `${siteBase}/api/communications/unsubscribe?email=${encodeURIComponent(recipientEmailClean)}`;
@@ -615,8 +618,10 @@ export async function processOutboundQueue(): Promise<QueueProcessingResult> {
         continue;
       }
 
-      // Check if integration is configured
-      const configured = item.channel === 'whatsapp' ? isWhatsAppConfigured() : isEmailConfigured();
+      // Check if integration is configured for this workspace
+      const waCheck = item.channel === 'whatsapp' ? await getEffectiveWhatsAppConfig(item.workspaceId) : null;
+      const emailCheck = item.channel === 'email' ? await getEffectiveResendConfig(item.workspaceId) : null;
+      const configured = item.channel === 'whatsapp' ? Boolean(waCheck?.configured) : Boolean(emailCheck?.configured);
       if (!configured) {
         result.skippedUnconfigured++;
         item.error = item.channel === 'whatsapp'

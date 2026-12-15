@@ -1,4 +1,12 @@
-import { Customer, IntegrationStatus, DailyAlert, RetentionRecommendation } from '../types';
+import {
+  Customer,
+  IntegrationStatus,
+  DailyAlert,
+  RetentionRecommendation,
+  CustomerUsageIntelligenceResponse,
+  PostHogProjectOption,
+  Ga4PropertyOption
+} from '../types';
 
 const metaEnv = typeof import.meta !== 'undefined' ? (import.meta as any).env : undefined;
 const rawEnvApiUrl: string = (
@@ -462,55 +470,269 @@ export async function batchPredictChurn(customerIds?: string[]): Promise<{
 
 export const DEFAULT_INTEGRATIONS: IntegrationStatus[] = [
   {
-    id: 'razorpay',
-    name: 'Razorpay Recurring Billing & Subscriptions',
+    id: 'stripe',
+    name: 'Stripe',
     category: 'billing',
+    categoryLabel: 'Billing & Subscription Data',
     icon: 'CreditCard',
-    description: 'Sync customer subscriptions, invoices, MRR in USD, automated recurring payment webhooks, smart dunning retries, and failed payment telemetry.',
+    description: 'One-click Stripe Connect sync for SaaS subscriptions, MRR, failed invoices, and renewal dates.',
+    dataImported: 'Customers, subscriptions, invoices, cancellations, renewal dates, and payment failures',
+    benefit: 'Automatically surface revenue at risk, past-due renewals, and payment failure churn signals.',
+    connectionType: 'oauth',
+    recommended: true,
+    status: 'not_connected',
+    isConnected: false,
+    lastSyncAt: null,
+    syncedRecordsCount: 0,
+    syncFrequency: 'Real-time',
+    statusText: 'Not Connected',
+    isFallbackCatalog: true
+  },
+  {
+    id: 'razorpay',
+    name: 'Razorpay',
+    category: 'billing',
+    categoryLabel: 'Billing & Subscription Data',
+    icon: 'CreditCard',
+    description: 'Connect your Razorpay merchant account to monitor customer subscriptions and failed recurring charges.',
+    dataImported: 'Customer records, recurring subscriptions, failed payments, renewals, and cancellations',
+    benefit: 'Detect payment mandate failures, halted subscriptions, and at-risk MRR before involuntary churn.',
+    connectionType: 'api_key',
+    recommended: true,
+    status: 'not_connected',
     isConnected: false,
     lastSyncAt: null,
     syncedRecordsCount: 0,
     syncFrequency: 'Every 24 Hours',
-    statusText: 'Catalog Available — Not Connected',
+    statusText: 'Not Connected',
+    isFallbackCatalog: true
+  },
+  {
+    id: 'gmail',
+    name: 'Gmail',
+    category: 'communication',
+    categoryLabel: 'Customer Communication',
+    icon: 'Mail',
+    description: 'Authorize your Gmail inbox to read customer email threads and send founder retention outreach.',
+    dataImported: 'Recent customer reply threads and email conversation context (read & send with permission)',
+    benefit: 'Send personalized retention check-ins directly from your own email address and spot silent accounts.',
+    connectionType: 'workspace_google',
+    recommended: true,
+    status: 'not_connected',
+    isConnected: false,
+    lastSyncAt: null,
+    syncedRecordsCount: 0,
+    syncFrequency: 'Manual',
+    statusText: 'Not Connected',
+    isFallbackCatalog: true
+  },
+  {
+    id: 'whatsapp',
+    name: 'WhatsApp Cloud API',
+    category: 'communication',
+    categoryLabel: 'Customer Communication',
+    icon: 'Smartphone',
+    description: 'Deliver approved retention messages to consented customer phone numbers via Meta WhatsApp Cloud API.',
+    dataImported: 'Delivery receipts, opt-out (STOP) webhook events, and verified sender status',
+    benefit: 'Reach high-value founders faster on WhatsApp for urgent billing recovery and onboarding check-ins.',
+    connectionType: 'platform_channel',
+    recommended: true,
+    status: 'not_connected',
+    isConnected: false,
+    lastSyncAt: null,
+    syncedRecordsCount: 0,
+    syncFrequency: 'Real-time',
+    statusText: 'Not Connected',
+    isFallbackCatalog: true
+  },
+  {
+    id: 'resend',
+    name: 'Resend',
+    category: 'communication',
+    categoryLabel: 'Customer Communication',
+    icon: 'Mail',
+    description: 'Send transactional retention outreach and daily morning risk digests through your verified domain.',
+    dataImported: 'Verified sender domain status, outbound email message IDs, and unsubscribe suppression',
+    benefit: 'Reliable inbox delivery for automated retention campaigns and founder brief notifications.',
+    connectionType: 'platform_channel',
+    recommended: false,
+    status: 'not_connected',
+    isConnected: false,
+    lastSyncAt: null,
+    syncedRecordsCount: 0,
+    syncFrequency: 'Real-time',
+    statusText: 'Not Connected',
+    isFallbackCatalog: true
+  },
+  {
+    id: 'posthog',
+    name: 'PostHog',
+    category: 'analytics',
+    categoryLabel: 'Product & Web Analytics',
+    icon: 'Activity',
+    description: 'Sync customer product events, feature adoption, active users, and declining workflows from PostHog.',
+    dataImported: 'Product events, unique users, person properties, feature frequency, and retention baselines',
+    benefit: 'Automatically score feature adoption, spot missed workflows, and detect usage drops before renewal.',
+    connectionType: 'api_key',
+    recommended: true,
+    status: 'not_connected',
+    isConnected: false,
+    lastSyncAt: null,
+    syncedRecordsCount: 0,
+    syncFrequency: 'Every 24 Hours',
+    statusText: 'Not Connected',
     isFallbackCatalog: true
   },
   {
     id: 'mixpanel',
-    name: 'Mixpanel Product Analytics',
-    category: 'usage',
+    name: 'Mixpanel',
+    category: 'analytics',
+    categoryLabel: 'Product & Web Analytics',
     icon: 'Activity',
-    description: 'Track active user logins, feature utilization rate, session duration, and workspace health.',
+    description: 'Sync user profiles, feature adoption cohorts, and engagement drops from your Mixpanel project.',
+    dataImported: 'User profiles, last seen dates, feature event activity, and weekly active cohorts',
+    benefit: 'Distinguish activation gaps from disengagement and catch silent usage drops early.',
+    connectionType: 'api_key',
+    recommended: true,
+    status: 'not_connected',
     isConnected: false,
     lastSyncAt: null,
     syncedRecordsCount: 0,
     syncFrequency: 'Every 24 Hours',
-    statusText: 'Catalog Available — Not Connected',
+    statusText: 'Not Connected',
+    isFallbackCatalog: true
+  },
+  {
+    id: 'amplitude',
+    name: 'Amplitude',
+    category: 'analytics',
+    categoryLabel: 'Product & Web Analytics',
+    icon: 'Activity',
+    description: 'Connect Amplitude project metrics to track feature adoption velocity, active cohorts, and event trends.',
+    dataImported: 'Event segmentation totals, unique users per feature, and matched user activity streams',
+    benefit: 'Identify shrinking power-user workflows and low-adoption features across your customer base.',
+    connectionType: 'api_key',
+    recommended: true,
+    status: 'not_connected',
+    isConnected: false,
+    lastSyncAt: null,
+    syncedRecordsCount: 0,
+    syncFrequency: 'Every 24 Hours',
+    statusText: 'Not Connected',
+    isFallbackCatalog: true
+  },
+  {
+    id: 'ga4',
+    name: 'Google Analytics 4',
+    category: 'analytics',
+    categoryLabel: 'Product & Web Analytics',
+    icon: 'BarChart3',
+    description: 'Connect a GA4 property via Service Account JSON or Google OAuth for traffic, engagement, and conversion trends.',
+    dataImported: 'Aggregate sessions, engaged sessions, engagement rate, conversions, top pages, and devices',
+    benefit: 'Pair macro web engagement and conversion shifts with customer-level retention intelligence.',
+    connectionType: 'api_key',
+    recommended: false,
+    status: 'not_connected',
+    isConnected: false,
+    lastSyncAt: null,
+    syncedRecordsCount: 0,
+    syncFrequency: 'Every 24 Hours',
+    statusText: 'Not Connected',
+    isFallbackCatalog: true
+  },
+  {
+    id: 'clarity',
+    name: 'Microsoft Clarity',
+    category: 'analytics',
+    categoryLabel: 'Product & Web Analytics',
+    icon: 'Eye',
+    description: 'Pull Clarity Data Export live insights on rage clicks, dead clicks, scroll depth, and script errors.',
+    dataImported: 'Aggregate sessions, scroll depth, rage clicks, dead clicks, quickbacks, and top URLs (1–3 day window)',
+    benefit: 'Surface UX friction hotspots like rage clicks and script errors that silently hurt retention.',
+    connectionType: 'api_key',
+    recommended: false,
+    status: 'not_connected',
+    isConnected: false,
+    lastSyncAt: null,
+    syncedRecordsCount: 0,
+    syncFrequency: 'Manual',
+    statusText: 'Not Connected',
     isFallbackCatalog: true
   },
   {
     id: 'intercom',
-    name: 'Intercom Support',
-    category: 'support',
+    name: 'Intercom',
+    category: 'behavior',
+    categoryLabel: 'Customer & Product Behavior',
     icon: 'MessageSquare',
-    description: 'Ingest open support conversations, ticket response times, bug reports, and CSAT sentiment.',
+    description: 'Ingest open support conversations, unresolved customer issues, and support friction signals.',
+    dataImported: 'Customer contacts, open conversation counts, and unresolved support threads',
+    benefit: 'Spot frustrated customers with unresolved tickets so customer success can intervene early.',
+    connectionType: 'api_key',
+    recommended: false,
+    status: 'not_connected',
     isConnected: false,
     lastSyncAt: null,
     syncedRecordsCount: 0,
     syncFrequency: 'Every 24 Hours',
-    statusText: 'Catalog Available — Not Connected',
+    statusText: 'Not Connected',
     isFallbackCatalog: true
   },
   {
-    id: 'sendgrid',
-    name: 'SendGrid / Mailchimp',
-    category: 'engagement',
-    icon: 'Mail',
-    description: 'Monitor outbound customer email open rates, click rates, and unsubscribes.',
+    id: 'hubspot',
+    name: 'HubSpot',
+    category: 'crm',
+    categoryLabel: 'CRM & Customer Management',
+    icon: 'Building2',
+    description: 'Sync CRM account owners, lifecycle stages, and renewal pipeline notes.',
+    dataImported: 'Company records, lifecycle stages, deal renewals, and CSM account ownership',
+    benefit: 'Align customer success and account managers around unified retention priorities.',
+    connectionType: 'coming_soon',
+    recommended: false,
+    status: 'coming_soon',
     isConnected: false,
     lastSyncAt: null,
     syncedRecordsCount: 0,
     syncFrequency: 'Every 24 Hours',
-    statusText: 'Catalog Available — Not Connected',
+    statusText: 'Coming Soon',
+    isFallbackCatalog: true
+  },
+  {
+    id: 'zendesk',
+    name: 'Zendesk',
+    category: 'support',
+    categoryLabel: 'Support & Feedback',
+    icon: 'LifeBuoy',
+    description: 'Track escalated support tickets, SLA breaches, and CSAT ratings.',
+    dataImported: 'Support tickets, priority escalations, and customer satisfaction feedback',
+    benefit: 'Automatically elevate churn risk when key accounts experience repeated support friction.',
+    connectionType: 'coming_soon',
+    recommended: false,
+    status: 'coming_soon',
+    isConnected: false,
+    lastSyncAt: null,
+    syncedRecordsCount: 0,
+    syncFrequency: 'Every 24 Hours',
+    statusText: 'Coming Soon',
+    isFallbackCatalog: true
+  },
+  {
+    id: 'crisp',
+    name: 'Crisp',
+    category: 'support',
+    categoryLabel: 'Support & Feedback',
+    icon: 'MessageCircle',
+    description: 'Monitor live chat support conversations and early onboarding questions.',
+    dataImported: 'Live chat transcripts, unresolved conversations, and onboarding blockers',
+    benefit: 'Identify customers struggling during onboarding before they abandon your product.',
+    connectionType: 'coming_soon',
+    recommended: false,
+    status: 'coming_soon',
+    isConnected: false,
+    lastSyncAt: null,
+    syncedRecordsCount: 0,
+    syncFrequency: 'Every 24 Hours',
+    statusText: 'Coming Soon',
     isFallbackCatalog: true
   }
 ];
@@ -530,22 +752,226 @@ export async function fetchIntegrations(): Promise<IntegrationStatus[]> {
   }
 }
 
-export async function syncIntegration(integrationId?: string): Promise<{ success: boolean; integrations: IntegrationStatus[] }> {
+export async function syncIntegration(integrationId?: string): Promise<{
+  success: boolean;
+  message?: string;
+  error?: string;
+  syncedCount?: number;
+  integrations: IntegrationStatus[];
+}> {
   const res = await apiFetch('/api/integrations/sync', {
     method: 'POST',
     headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ integrationId })
   });
-  return safeJson(res, { success: false, integrations: DEFAULT_INTEGRATIONS });
+  return parseJsonResponse(res, 'Failed to synchronize integration');
 }
 
-export async function toggleIntegration(integrationId: string, isConnected: boolean): Promise<{ success: boolean; integrations: IntegrationStatus[] }> {
+export async function toggleIntegration(integrationId: string, isConnected: boolean): Promise<{
+  success: boolean;
+  integrations: IntegrationStatus[];
+}> {
   const res = await apiFetch('/api/integrations/toggle', {
     method: 'POST',
     headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ integrationId, isConnected })
   });
-  return safeJson(res, { success: false, integrations: DEFAULT_INTEGRATIONS });
+  return parseJsonResponse(res, 'Failed to update integration');
+}
+
+export async function startStripeConnect(): Promise<{ success: boolean; authUrl?: string; error?: string; code?: string }> {
+  const res = await apiFetch('/api/integrations/stripe/connect', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' })
+  });
+  return parseJsonResponse(res, 'Could not start Stripe Connect authorization');
+}
+
+export async function disconnectStripeIntegration(): Promise<{ success: boolean; integrations: IntegrationStatus[] }> {
+  const res = await apiFetch('/api/integrations/stripe/disconnect', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' })
+  });
+  return parseJsonResponse(res, 'Failed to disconnect Stripe');
+}
+
+export async function connectRazorpayClient(payload: {
+  keyId: string;
+  keySecret: string;
+  webhookSecret?: string;
+}): Promise<{ success: boolean; syncedCount: number; message: string; integrations: IntegrationStatus[] }> {
+  const res = await apiFetch('/api/integrations/razorpay/connect', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  return parseJsonResponse(res, 'Failed to connect Razorpay account');
+}
+
+export async function connectWhatsAppIntegration(payload: {
+  accessToken: string;
+  phoneNumberId: string;
+  businessAccountId: string;
+}): Promise<{ success: boolean; message: string; integrations: IntegrationStatus[] }> {
+  const res = await apiFetch('/api/integrations/whatsapp/connect', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  return parseJsonResponse(res, 'Failed to connect WhatsApp Cloud API');
+}
+
+export async function connectResendIntegration(payload: {
+  apiKey: string;
+  fromEmail?: string;
+}): Promise<{ success: boolean; message: string; integrations: IntegrationStatus[] }> {
+  const res = await apiFetch('/api/integrations/resend/connect', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  return parseJsonResponse(res, 'Failed to connect Resend email');
+}
+
+export async function connectIntercomIntegration(payload: {
+  accessToken: string;
+}): Promise<{ success: boolean; syncedCount: number; message: string; integrations: IntegrationStatus[] }> {
+  const res = await apiFetch('/api/integrations/intercom/connect', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  return parseJsonResponse(res, 'Failed to connect Intercom');
+}
+
+export async function connectMixpanelIntegration(payload: {
+  projectId: string;
+  region?: 'us' | 'eu';
+  serviceAccountUser: string;
+  serviceAccountSecret: string;
+  periodDays?: number;
+}): Promise<{ success: boolean; syncedCount: number; message: string; integrations: IntegrationStatus[] }> {
+  const res = await apiFetch('/api/integrations/mixpanel/connect', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  return parseJsonResponse(res, 'Failed to connect Mixpanel');
+}
+
+export async function fetchPostHogProjects(payload: {
+  host: string;
+  apiKey: string;
+}): Promise<{ success: boolean; host: string; projects: PostHogProjectOption[] }> {
+  const res = await apiFetch('/api/integrations/posthog/projects', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  return parseJsonResponse(res, 'Failed to list PostHog projects');
+}
+
+export async function connectPostHogIntegration(payload: {
+  host: string;
+  apiKey: string;
+  projectId?: string;
+  periodDays?: number;
+}): Promise<{ success: boolean; syncedCount: number; message: string; integrations: IntegrationStatus[] }> {
+  const res = await apiFetch('/api/integrations/posthog/connect', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  return parseJsonResponse(res, 'Failed to connect PostHog');
+}
+
+export async function connectAmplitudeIntegration(payload: {
+  apiKey: string;
+  secretKey: string;
+  region?: 'us' | 'eu';
+  periodDays?: number;
+}): Promise<{ success: boolean; syncedCount: number; message: string; integrations: IntegrationStatus[] }> {
+  const res = await apiFetch('/api/integrations/amplitude/connect', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  return parseJsonResponse(res, 'Failed to connect Amplitude');
+}
+
+export async function fetchGa4Properties(payload: {
+  serviceAccountJson?: string;
+  accessToken?: string;
+}): Promise<{ success: boolean; properties: Ga4PropertyOption[] }> {
+  const res = await apiFetch('/api/integrations/ga4/properties', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  return parseJsonResponse(res, 'Failed to load GA4 properties');
+}
+
+export async function connectGa4Integration(payload: {
+  serviceAccountJson?: string;
+  accessToken?: string;
+  propertyId?: string;
+  periodDays?: number;
+}): Promise<{ success: boolean; syncedCount: number; message: string; integrations: IntegrationStatus[] }> {
+  const res = await apiFetch('/api/integrations/ga4/connect', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  return parseJsonResponse(res, 'Failed to connect Google Analytics 4');
+}
+
+export async function connectClarityIntegration(payload: {
+  projectApiToken: string;
+  numOfDays?: number;
+}): Promise<{ success: boolean; syncedCount: number; message: string; integrations: IntegrationStatus[] }> {
+  const res = await apiFetch('/api/integrations/clarity/connect', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  return parseJsonResponse(res, 'Failed to connect Microsoft Clarity');
+}
+
+export async function fetchUsageIntelligence(params?: {
+  periodDays?: number;
+  provider?: string;
+}): Promise<CustomerUsageIntelligenceResponse> {
+  const qs = new URLSearchParams();
+  if (params?.periodDays) qs.set('periodDays', String(params.periodDays));
+  if (params?.provider && params.provider !== 'all') qs.set('provider', params.provider);
+  const query = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await apiFetch(`/api/analytics/usage-intelligence${query}`, {
+    headers: getAuthHeaders({ Accept: 'application/json' })
+  });
+  return parseJsonResponse(res, 'Failed to fetch customer usage intelligence');
+}
+
+export async function syncUsageIntelligence(params?: {
+  periodDays?: number;
+  providerId?: string;
+}): Promise<CustomerUsageIntelligenceResponse & { syncedCount?: number; syncErrors?: string[] }> {
+  const res = await apiFetch('/api/analytics/usage-intelligence/sync', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(params || {})
+  });
+  return parseJsonResponse(res, 'Failed to synchronize customer usage intelligence');
+}
+
+export async function disconnectWorkspaceIntegration(providerId: string): Promise<{
+  success: boolean;
+  integrations: IntegrationStatus[];
+}> {
+  const res = await apiFetch(`/api/integrations/${encodeURIComponent(providerId)}/disconnect`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' })
+  });
+  return parseJsonResponse(res, 'Failed to disconnect integration');
 }
 
 export async function importCustomers(customers: any[]): Promise<{ success: boolean; importedCount: number; totalCount: number }> {
@@ -579,11 +1005,11 @@ export async function triggerDailyAlert(): Promise<{ success: boolean; alert: Da
   return await parseJsonResponse(res, 'Failed to trigger daily alert');
 }
 
-export async function testSlackAlert(channel?: string): Promise<{ success: boolean; message: string; payload: any }> {
+export async function testSlackAlert(channel?: string, slackWebhook?: string, email?: string): Promise<{ success: boolean; delivered?: boolean; simulated?: boolean; message: string; payload: any }> {
   const res = await apiFetch('/api/alerts/test-slack', {
     method: 'POST',
     headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ channel })
+    body: JSON.stringify({ channel, slackWebhook, email })
   });
   return await parseJsonResponse(res, 'Failed to send test Slack alert');
 }
@@ -1044,6 +1470,7 @@ export async function importCustomersData(payload: {
   deduplicationMode?: 'overwrite' | 'skip';
   validateOnly?: boolean;
   importValidOnly?: boolean;
+  columnMapping?: Record<string, string>;
 }) {
   const authHeaders = getAuthHeaders({ 'Content-Type': 'application/json' });
 
@@ -1985,14 +2412,14 @@ export const apiService = {
     }
   },
 
-  async syncAllIntegrations(): Promise<{ integrations: IntegrationStatus[] }> {
+  async syncAllIntegrations(): Promise<{ integrations: IntegrationStatus[]; syncedCount?: number; errors?: string[] }> {
     return syncIntegration();
   },
 
-  async syncIntegration(id: string): Promise<{ integration: IntegrationStatus }> {
+  async syncIntegration(id: string): Promise<{ integration: IntegrationStatus; message?: string }> {
     const res = await syncIntegration(id);
     const found = res.integrations.find((item) => item.id === id) || res.integrations[0];
-    return { integration: found };
+    return { integration: found, message: res.message };
   },
 
   async toggleIntegration(id: string, isConnected: boolean): Promise<{ integration: IntegrationStatus }> {
@@ -2000,6 +2427,23 @@ export const apiService = {
     const found = res.integrations.find((item) => item.id === id) || res.integrations[0];
     return { integration: found };
   },
+
+  startStripeConnect,
+  disconnectStripeIntegration,
+  connectRazorpayClient,
+  connectWhatsAppIntegration,
+  connectResendIntegration,
+  connectIntercomIntegration,
+  connectMixpanelIntegration,
+  fetchPostHogProjects,
+  connectPostHogIntegration,
+  connectAmplitudeIntegration,
+  fetchGa4Properties,
+  connectGa4Integration,
+  connectClarityIntegration,
+  fetchUsageIntelligence,
+  syncUsageIntelligence,
+  disconnectWorkspaceIntegration,
 
   async importCustomers(customers: any[]) {
     return importCustomers(customers);
@@ -2015,7 +2459,7 @@ export const apiService = {
   },
 
   async sendTestAlert(email: string, slackWebhook?: string) {
-    return testSlackAlert();
+    return testSlackAlert('#retention-alerts', slackWebhook, email);
   },
 
   fetchRoiMetrics,

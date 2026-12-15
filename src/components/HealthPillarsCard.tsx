@@ -1,6 +1,7 @@
 import React from 'react';
 import { Customer } from '../types';
 import { calculateHealthPillars } from '../utils/retentionEngine';
+import { assessCustomerTelemetry } from '../utils/telemetryCompleteness';
 import { Activity, CreditCard, Headphones, HeartHandshake, Mail, AlertCircle, CheckCircle2 } from 'lucide-react';
 
 interface HealthPillarsCardProps {
@@ -10,6 +11,12 @@ interface HealthPillarsCardProps {
 
 export const HealthPillarsCard: React.FC<HealthPillarsCardProps> = ({ customer, showDetails = true }) => {
   const pillars = calculateHealthPillars(customer);
+  const telemetry = assessCustomerTelemetry(customer);
+
+  const hasSeatData =
+    typeof customer.activeSeats === 'number' ||
+    typeof customer.totalSeats === 'number' ||
+    Boolean(customer.isDemo || customer.is_demo_data);
 
   const pillarItems = [
     {
@@ -20,7 +27,11 @@ export const HealthPillarsCard: React.FC<HealthPillarsCardProps> = ({ customer, 
       icon: Activity,
       color: pillars.productScore > 70 ? 'bg-red-500' : pillars.productScore > 40 ? 'bg-amber-500' : 'bg-emerald-500',
       textColor: pillars.productScore > 70 ? 'text-red-700' : pillars.productScore > 40 ? 'text-amber-700' : 'text-emerald-700',
-      meta: `${pillars.activeSeats || 0}/${pillars.totalSeats || 10} seats active (${pillars.seatUtilizationRate || 0}%)`
+      meta: !telemetry.hasUsageTelemetry && !hasSeatData
+        ? 'Not tracked'
+        : hasSeatData
+        ? `${pillars.activeSeats || 0}/${pillars.totalSeats || 10} seats active (${pillars.seatUtilizationRate || 0}%)`
+        : `${customer.usageTrendPercentage ?? 0}% usage trend`
     },
     {
       id: 'billing',
@@ -30,7 +41,15 @@ export const HealthPillarsCard: React.FC<HealthPillarsCardProps> = ({ customer, 
       icon: CreditCard,
       color: pillars.billingScore > 70 ? 'bg-red-500' : pillars.billingScore > 40 ? 'bg-amber-500' : 'bg-emerald-500',
       textColor: pillars.billingScore > 70 ? 'text-red-700' : pillars.billingScore > 40 ? 'text-amber-700' : 'text-emerald-700',
-      meta: customer.paymentStatus === 'Failed' ? 'Payment Failed' : customer.paymentStatus === 'Retried' ? 'Payment Retried 2x' : `Current (Renews in ${pillars.renewalDaysLeft || 45}d)`
+      meta: !telemetry.hasBillingData
+        ? 'Not connected'
+        : customer.paymentStatus === 'Failed'
+        ? 'Payment Failed'
+        : customer.paymentStatus === 'Retried'
+        ? 'Payment Retried'
+        : customer.renewalDate || customer.renewal_date
+        ? `Current (Renews in ${pillars.renewalDaysLeft}d)`
+        : 'Current'
     },
     {
       id: 'support',
@@ -40,7 +59,9 @@ export const HealthPillarsCard: React.FC<HealthPillarsCardProps> = ({ customer, 
       icon: Headphones,
       color: pillars.supportScore > 70 ? 'bg-red-500' : pillars.supportScore > 40 ? 'bg-amber-500' : 'bg-emerald-500',
       textColor: pillars.supportScore > 70 ? 'text-red-700' : pillars.supportScore > 40 ? 'text-amber-700' : 'text-emerald-700',
-      meta: `${customer.openTicketsCount || 0} open tickets`
+      meta: telemetry.hasSupportTelemetry
+        ? `${customer.openTicketsCount || 0} open tickets`
+        : 'Not tracked'
     },
     {
       id: 'relationship',
@@ -50,7 +71,11 @@ export const HealthPillarsCard: React.FC<HealthPillarsCardProps> = ({ customer, 
       icon: HeartHandshake,
       color: pillars.relationshipScore > 70 ? 'bg-red-500' : pillars.relationshipScore > 40 ? 'bg-amber-500' : 'bg-emerald-500',
       textColor: pillars.relationshipScore > 70 ? 'text-red-700' : pillars.relationshipScore > 40 ? 'text-amber-700' : 'text-emerald-700',
-      meta: customer.npsScore ? `NPS: ${customer.npsScore}/10` : `Admin inactive ${customer.lastLoginDays}d`
+      meta: typeof customer.npsScore === 'number'
+        ? `NPS: ${customer.npsScore}/10`
+        : telemetry.hasUsageTelemetry
+        ? `Admin inactive ${customer.lastLoginDays}d`
+        : 'Not tracked'
     },
     {
       id: 'engagement',
@@ -60,7 +85,9 @@ export const HealthPillarsCard: React.FC<HealthPillarsCardProps> = ({ customer, 
       icon: Mail,
       color: pillars.engagementScore > 70 ? 'bg-red-500' : pillars.engagementScore > 40 ? 'bg-amber-500' : 'bg-emerald-500',
       textColor: pillars.engagementScore > 70 ? 'text-red-700' : pillars.engagementScore > 40 ? 'text-amber-700' : 'text-emerald-700',
-      meta: `${customer.emailOpenRate || 10}% email open rate`
+      meta: telemetry.hasEngagementTelemetry && typeof customer.emailOpenRate === 'number'
+        ? `${customer.emailOpenRate}% email open rate`
+        : 'Not tracked'
     }
   ];
 
@@ -68,7 +95,7 @@ export const HealthPillarsCard: React.FC<HealthPillarsCardProps> = ({ customer, 
     <div className="bg-white rounded-xl border border-gray-200 p-4 shadow-xs space-y-3.5">
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
-          <div className="w-2.5 h-2.5 rounded-full bg-blue-600 animate-pulse" />
+          <div className="w-2.5 h-2.5 rounded-full bg-blue-600" />
           <h4 className="text-xs font-bold uppercase tracking-wider text-gray-800">
             5-Pillar Churn Health Signals
           </h4>

@@ -81,9 +81,9 @@ export const OutboundConfigGuidanceModal: React.FC<OutboundConfigGuidanceModalPr
             <span>How to enable {isWa ? 'WhatsApp' : 'Email'} outreach:</span>
           </p>
           <ol className="list-decimal list-inside space-y-1 pl-1 text-[11px]">
-            <li>Open <strong>Settings &gt; Connected Channels</strong> to inspect your workspace delivery status.</li>
-            <li>Run <strong>Verify Connection</strong> to confirm live provider availability without sending customer messages.</li>
-            <li>If the channel remains inactive, contact workspace support to complete sender verification.</li>
+            <li>Open the <strong>Integrations</strong> section from the main sidebar to inspect your workspace delivery status.</li>
+            <li>Connect or run <strong>Manage Connection</strong> to verify live provider availability without sending customer messages.</li>
+            <li>If the channel remains inactive, complete sender verification or connect Gmail for direct retention outreach.</li>
           </ol>
         </div>
 
@@ -105,7 +105,7 @@ export const OutboundConfigGuidanceModal: React.FC<OutboundConfigGuidanceModalPr
               className="px-4 py-2 bg-blue-900 hover:bg-blue-800 text-white rounded-xl text-xs font-bold transition-colors flex items-center gap-1.5 shadow-2xs cursor-pointer"
             >
               <Sliders className="w-3.5 h-3.5" />
-              <span>Open Channel Settings</span>
+              <span>Open Integrations Hub</span>
             </button>
           )}
         </div>

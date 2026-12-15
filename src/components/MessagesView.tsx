@@ -24,6 +24,11 @@ import {
 import { aiEmployeeService } from '../services/aiEmployeeService';
 import { authService } from '../services/authService';
 import { fetchOutboundStatus, OutboundStatusResponse } from '../services/api';
+import {
+  subscribeGmailState,
+  sendGmailRetentionEmail,
+  GmailConnectionState
+} from '../services/gmailService';
 import { OutboundConfigGuidanceModal } from './OutboundConfigGuidanceModal';
 
 interface MessagesViewProps {
@@ -51,6 +56,18 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
   // Configuration guidance modal state
   const [guidanceChannel, setGuidanceChannel] = useState<'whatsapp' | 'email' | null>(null);
 
+  // Gmail Workspace connection status & explicit confirmation modal
+  const [gmailState, setGmailState] = useState<GmailConnectionState>({
+    connected: false,
+    email: null,
+    messagesTotal: null,
+    threadsTotal: null,
+    connectedAt: null,
+    lastError: null
+  });
+  const [gmailConfirmMsg, setGmailConfirmMsg] = useState<RetentionMessage | null>(null);
+  const [isSendingGmail, setIsSendingGmail] = useState<boolean>(false);
+
   // Edit Modal State
   const [editingMessage, setEditingMessage] = useState<RetentionMessage | null>(null);
   const [editContent, setEditContent] = useState<string>('');
@@ -76,6 +93,8 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
 
   useEffect(() => {
     loadOutboundConfigStatus();
+    const unsubGmail = subscribeGmailState(setGmailState);
+    return () => unsubGmail();
   }, []);
 
   // Filter messages based on active tab and channel
@@ -241,7 +260,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
         );
       } else {
         onShowToast(
-          `Provider rejected message: ${result.error || 'Check outbound integration status in Settings.'}`,
+          `Provider rejected message: ${result.error || 'Check outbound integration status in Integrations.'}`,
           'error'
         );
       }
@@ -251,6 +270,37 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
       if (onRefreshMessages) onRefreshMessages();
     } finally {
       setIsProcessing(null);
+    }
+  };
+
+  const handleConfirmSendGmail = async () => {
+    if (!gmailConfirmMsg) return;
+    setIsSendingGmail(true);
+    try {
+      const result = await sendGmailRetentionEmail({
+        to: gmailConfirmMsg.customerEmail,
+        subject: gmailConfirmMsg.subject || `Checking in with ${gmailConfirmMsg.customerName}`,
+        body: gmailConfirmMsg.content
+      });
+      if (!result.success) {
+        onShowToast(result.error || 'Failed to send email via Gmail.', 'error');
+        return;
+      }
+      await aiEmployeeService.recordGmailSent(
+        gmailConfirmMsg.id,
+        result.messageId,
+        gmailState.email || undefined
+      );
+      onShowToast(
+        `Email sent via Gmail${gmailState.email ? ` (${gmailState.email})` : ''} to ${gmailConfirmMsg.customerEmail}.`,
+        'success'
+      );
+      setGmailConfirmMsg(null);
+      if (onRefreshMessages) onRefreshMessages();
+    } catch (err: any) {
+      onShowToast(err?.message || 'Gmail dispatch error.', 'error');
+    } finally {
+      setIsSendingGmail(false);
     }
   };
 
@@ -264,29 +314,42 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
             <span>Outreach Messages &amp; Real Dispatch</span>
           </h1>
           <p className="text-xs text-gray-600 mt-0.5">
-            Review personalized retention messages. Direct sending uses real WhatsApp Business Cloud API &amp; Resend Email API. No simulated sends.
+            Review personalized retention messages. Direct sending uses WhatsApp Cloud API, Resend API, or your connected Gmail account.
           </p>
         </div>
 
         {/* Integration Status Quick Indicator & Channel Filter */}
         <div className="flex flex-wrap items-center gap-3 shrink-0 text-xs">
-          {/* Outbound Health Quick Pill */}
-          <div className="flex items-center gap-2 bg-gray-50 border border-gray-200 px-3 py-1.5 rounded-xl">
+          {/* Outbound Health Quick Status */}
+          <div className="flex flex-wrap items-center gap-2 bg-gray-50 border border-gray-200 px-3 py-1.5 rounded-xl">
             <div className="flex items-center gap-1.5" title="WhatsApp Business Cloud API Status">
               <span className={`w-2 h-2 rounded-full ${outboundStatus?.whatsapp.configured ? 'bg-emerald-500' : 'bg-amber-400'}`} />
               <span className="font-semibold text-[11px] text-gray-700">WhatsApp:</span>
               <span className="text-[11px] text-gray-500">
-                {outboundStatus?.whatsapp.configured ? 'Ready' : 'Unconfigured'}
+                {outboundStatus?.whatsapp.configured ? 'Ready' : 'Not Connected'}
               </span>
             </div>
             <span className="text-gray-300">|</span>
             <div className="flex items-center gap-1.5" title="Resend Email API Status">
               <span className={`w-2 h-2 rounded-full ${outboundStatus?.email.configured ? 'bg-emerald-500' : 'bg-amber-400'}`} />
-              <span className="font-semibold text-[11px] text-gray-700">Email:</span>
+              <span className="font-semibold text-[11px] text-gray-700">Resend:</span>
               <span className="text-[11px] text-gray-500">
-                {outboundStatus?.email.configured ? 'Ready' : 'Unconfigured'}
+                {outboundStatus?.email.configured ? 'Ready' : 'Not Connected'}
               </span>
             </div>
+            <span className="text-gray-300">|</span>
+            <button
+              type="button"
+              onClick={() => onNavigate && onNavigate('integrations')}
+              className="flex items-center gap-1.5 hover:underline cursor-pointer"
+              title={gmailState.connected ? `Connected as ${gmailState.email}` : 'Connect Gmail in Integrations'}
+            >
+              <span className={`w-2 h-2 rounded-full ${gmailState.connected ? 'bg-emerald-500' : 'bg-gray-400'}`} />
+              <span className="font-semibold text-[11px] text-gray-700">Gmail:</span>
+              <span className="text-[11px] text-gray-600">
+                {gmailState.connected ? 'Connected' : 'Connect'}
+              </span>
+            </button>
           </div>
 
           <div className="flex items-center gap-1.5">
@@ -463,7 +526,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
             <span>
               <strong>Automatic Sending Queue Active:</strong> {counts.queued} message(s) awaiting delivery.
               {!outboundStatus?.whatsapp.configured && !outboundStatus?.email.configured
-                ? ' Messages will remain safely queued and will automatically dispatch once messaging delivery is enabled in Settings.'
+                ? ' Messages will remain safely queued and will automatically dispatch once messaging delivery is enabled in Integrations.'
                 : ' Background worker is actively dispatching messages with duplicate prevention.'}
             </span>
           </div>
@@ -501,6 +564,10 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
             const isConfigured = isWa
               ? outboundStatus?.whatsapp.configured
               : outboundStatus?.email.configured;
+            const matchedCustomer = customers.find((c) => c.id === msg.customerId);
+            const hasInsufficientData = matchedCustomer?.riskConfidence === 'Insufficient Data';
+            const decliningFeatures = matchedCustomer?.analyticsSummary?.decliningFeatures || [];
+            const missedWorkflows = matchedCustomer?.analyticsSummary?.missedWorkflows || [];
 
             return (
               <div
@@ -530,6 +597,12 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                       </span>
                     )}
 
+                    {hasInsufficientData && (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200">
+                        Insufficient Telemetry
+                      </span>
+                    )}
+
                     <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-900 border border-indigo-200 flex items-center gap-1">
                       <Sparkles className="w-2.5 h-2.5 text-indigo-700" />
                       <span>AI-Generated Draft</span>
@@ -542,7 +615,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                         : msg.status === 'approved'
                         ? 'bg-blue-100 text-blue-900 border-blue-200'
                         : msg.status === 'sending'
-                        ? 'bg-purple-100 text-purple-900 border-purple-300 animate-pulse'
+                        ? 'bg-purple-100 text-purple-900 border-purple-300'
                         : msg.status === 'sent'
                         ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
                         : msg.status === 'copied'
@@ -574,9 +647,31 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                 </div>
 
                 {/* Reason */}
-                <div className="text-xs text-gray-600 bg-gray-50 p-2.5 rounded-lg border border-gray-200/60">
-                  <span className="font-semibold text-gray-700">Reason: </span>
-                  <span>{msg.reason}</span>
+                <div className="text-xs text-gray-600 bg-gray-50 p-2.5 rounded-lg border border-gray-200/60 space-y-1.5">
+                  <div>
+                    <span className="font-semibold text-gray-700">Reason: </span>
+                    <span>{msg.reason}</span>
+                  </div>
+                  {(decliningFeatures.length > 0 || missedWorkflows.length > 0) && (
+                    <div className="flex flex-wrap gap-1.5 pt-0.5">
+                      {decliningFeatures.slice(0, 3).map((feat) => (
+                        <span
+                          key={`msg-dec-${feat}`}
+                          className="text-[10px] px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-200 font-medium"
+                        >
+                          Declining: {feat}
+                        </span>
+                      ))}
+                      {missedWorkflows.slice(0, 3).map((wf) => (
+                        <span
+                          key={`msg-miss-${wf}`}
+                          className="text-[10px] px-2 py-0.5 rounded bg-red-100 text-red-900 border border-red-200 font-medium"
+                        >
+                          Stopped using: {wf}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 {/* Content Box */}
@@ -630,7 +725,12 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                     <div className="space-y-0.5 flex-1">
                       <div className="flex items-center justify-between">
                         <p className="font-bold">
-                          Successfully Dispatched via {isWa ? 'WhatsApp Business Cloud API' : 'Resend Email API'}
+                          Successfully Dispatched via{' '}
+                          {isWa
+                            ? 'WhatsApp Business Cloud API'
+                            : msg.sentVia === 'gmail'
+                            ? 'Connected Gmail Account'
+                            : 'Resend Email API'}
                         </p>
                         {msg.sentAt && (
                           <span className="text-[10px] text-emerald-800 font-mono">
@@ -644,7 +744,9 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                         </p>
                       )}
                       <p className="text-[10px] text-emerald-700 italic pt-0.5">
-                        Queued with provider. Webhook confirmation required for final delivered status.
+                        {msg.sentVia === 'gmail'
+                          ? 'Dispatched from your authorized Google Workspace / Gmail inbox.'
+                          : 'Queued with provider. Webhook confirmation required for final delivered status.'}
                       </p>
                     </div>
                   </div>
@@ -666,12 +768,12 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                 )}
 
                 {/* Configuration Notice when APPROVED */}
-                {msg.status === 'approved' && !isConfigured && (
+                {msg.status === 'approved' && !isConfigured && !(msg.channel === 'email' && gmailState.connected) && (
                   <div className="text-[11px] text-amber-900 bg-amber-50/80 border border-amber-200 p-2.5 rounded-xl flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
                       <span>
-                        {isWa ? 'WhatsApp' : 'Email'} sending is not configured yet. Server environment variables required for automated dispatch.
+                        {isWa ? 'WhatsApp' : 'Email'} sending is not connected yet. Connect {isWa ? 'WhatsApp Cloud API' : 'Gmail or Resend'} in Integrations to send directly.
                       </span>
                     </div>
                     <button
@@ -766,12 +868,33 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                           <Send className="w-3.5 h-3.5" />
                           <span>Approve &amp; Send</span>
                         </button>
+                        {/* Optional Direct Send via Connected Gmail (with explicit confirmation modal) */}
+                        {!isWa && gmailState.connected && msg.customerEmail && (
+                          <button
+                            onClick={() => setGmailConfirmMsg(msg)}
+                            disabled={isProcessing === msg.id}
+                            className="px-3.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg font-bold flex items-center gap-1.5 shadow-2xs cursor-pointer"
+                          >
+                            <Mail className="w-3.5 h-3.5" />
+                            <span>Send via Gmail</span>
+                          </button>
+                        )}
                       </>
                     )}
 
                     {/* APPROVED STATUS: SEND BUTTON */}
                     {msg.status === 'approved' && (
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {!isWa && gmailState.connected && msg.customerEmail && (
+                          <button
+                            onClick={() => setGmailConfirmMsg(msg)}
+                            disabled={isProcessing === msg.id}
+                            className="px-4 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg font-bold flex items-center gap-1.5 shadow-2xs cursor-pointer transition-all"
+                          >
+                            <Mail className="w-3.5 h-3.5" />
+                            <span>Send via Gmail</span>
+                          </button>
+                        )}
                         <button
                           onClick={() => handleSendMessage(msg)}
                           disabled={isProcessing === msg.id}
@@ -789,7 +912,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
 
                     {/* SENDING STATUS: SPINNER */}
                     {msg.status === 'sending' && (
-                      <span className="inline-flex items-center gap-1.5 font-bold text-purple-700 bg-purple-50 border border-purple-200 px-3 py-1 rounded-lg text-xs animate-pulse">
+                      <span className="inline-flex items-center gap-1.5 font-bold text-purple-700 bg-purple-50 border border-purple-200 px-3 py-1 rounded-lg text-xs">
                         <RefreshCw className="w-3.5 h-3.5 animate-spin" />
                         <span>Sending to Provider API...</span>
                       </span>
@@ -797,18 +920,30 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
 
                     {/* COPIED STATUS: SEND PROVIDER OPTION */}
                     {msg.status === 'copied' && (
-                      <button
-                        onClick={() => handleSendMessage(msg)}
-                        disabled={isProcessing === msg.id}
-                        className={`px-3 py-1 text-white rounded-lg font-semibold flex items-center gap-1 shadow-2xs cursor-pointer text-xs ${
-                          isWa
-                            ? 'bg-emerald-600 hover:bg-emerald-700'
-                            : 'bg-blue-600 hover:bg-blue-700'
-                        }`}
-                      >
-                        <Send className="w-3 h-3" />
-                        <span>Dispatch via {isWa ? 'WhatsApp API' : 'Resend API'}</span>
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {!isWa && gmailState.connected && msg.customerEmail && (
+                          <button
+                            onClick={() => setGmailConfirmMsg(msg)}
+                            disabled={isProcessing === msg.id}
+                            className="px-3 py-1 bg-slate-900 hover:bg-slate-800 text-white rounded-lg font-semibold flex items-center gap-1 shadow-2xs cursor-pointer text-xs"
+                          >
+                            <Mail className="w-3 h-3" />
+                            <span>Send via Gmail</span>
+                          </button>
+                        )}
+                        <button
+                          onClick={() => handleSendMessage(msg)}
+                          disabled={isProcessing === msg.id}
+                          className={`px-3 py-1 text-white rounded-lg font-semibold flex items-center gap-1 shadow-2xs cursor-pointer text-xs ${
+                            isWa
+                              ? 'bg-emerald-600 hover:bg-emerald-700'
+                              : 'bg-blue-600 hover:bg-blue-700'
+                          }`}
+                        >
+                          <Send className="w-3 h-3" />
+                          <span>Dispatch via {isWa ? 'WhatsApp API' : 'Resend API'}</span>
+                        </button>
+                      </div>
                     )}
 
                     {/* FAILED STATUS: RETRY SEND */}
@@ -827,7 +962,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                     {msg.status === 'sent' && (
                       <span className="inline-flex items-center gap-1 font-bold text-emerald-800 bg-emerald-100 border border-emerald-300 px-3 py-1 rounded-lg text-xs">
                         <CheckCheck className="w-3.5 h-3.5 text-emerald-700" />
-                        <span>Sent via {isWa ? 'WhatsApp' : 'Resend'}</span>
+                        <span>Sent via {isWa ? 'WhatsApp' : msg.sentVia === 'gmail' ? 'Gmail' : 'Resend'}</span>
                       </span>
                     )}
                   </div>
@@ -894,6 +1029,72 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
         </div>
       )}
 
+      {/* Explicit Gmail Send Confirmation Modal */}
+      {gmailConfirmMsg && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-gray-200 space-y-4">
+            <div className="flex items-center justify-between border-b border-gray-100 pb-3">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-lg bg-blue-50 border border-blue-200 flex items-center justify-center">
+                  <Mail className="w-4 h-4 text-blue-900" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-sm text-gray-900">Confirm Send via Gmail</h3>
+                  <p className="text-[11px] text-gray-500">Review recipient, sender, and message before dispatching</p>
+                </div>
+              </div>
+              <button
+                onClick={() => !isSendingGmail && setGmailConfirmMsg(null)}
+                className="text-gray-400 hover:text-gray-600 p-1 rounded-lg hover:bg-gray-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="bg-gray-50 border border-gray-200 rounded-xl p-3.5 space-y-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-gray-500 font-medium">From:</span>
+                <span className="font-semibold text-gray-900">{gmailState.email || 'Connected Gmail'}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-gray-500 font-medium">To:</span>
+                <span className="font-semibold text-gray-900">{gmailConfirmMsg.customerEmail}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-gray-500 font-medium">Subject:</span>
+                <span className="font-semibold text-gray-900 truncate max-w-[300px]">
+                  {gmailConfirmMsg.subject || `Checking in with ${gmailConfirmMsg.customerName}`}
+                </span>
+              </div>
+            </div>
+
+            <div className="p-3 bg-blue-50/40 border border-blue-100 rounded-xl text-xs text-gray-800 whitespace-pre-wrap max-h-48 overflow-y-auto leading-relaxed">
+              {gmailConfirmMsg.content}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-gray-100 text-xs">
+              <button
+                type="button"
+                disabled={isSendingGmail}
+                onClick={() => setGmailConfirmMsg(null)}
+                className="px-3.5 py-2 text-gray-700 hover:bg-gray-100 rounded-lg font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isSendingGmail}
+                onClick={handleConfirmSendGmail}
+                className="px-4 py-2 bg-blue-900 hover:bg-blue-800 text-white rounded-lg font-bold shadow-2xs cursor-pointer flex items-center gap-1.5 disabled:opacity-60"
+              >
+                {isSendingGmail ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                <span>{isSendingGmail ? 'Sending via Gmail...' : 'Confirm & Send via Gmail'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Admin Outbound Configuration Guidance Modal */}
       <OutboundConfigGuidanceModal
         isOpen={Boolean(guidanceChannel)}
@@ -901,7 +1102,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
         onClose={() => setGuidanceChannel(null)}
         onNavigateToSettings={() => {
           setGuidanceChannel(null);
-          if (onNavigate) onNavigate('settings');
+          if (onNavigate) onNavigate('integrations');
         }}
       />
     </div>

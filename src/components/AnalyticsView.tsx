@@ -28,6 +28,7 @@ import {
   isMediumRiskScore,
   isLowRiskScore
 } from '../config/riskThresholds';
+import { summarizePortfolioTelemetry } from '../utils/telemetryCompleteness';
 
 interface AnalyticsViewProps {
   customers: Customer[];
@@ -40,6 +41,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ customers, onNavig
   const riskDist = getRiskDistribution(customers);
   const planDist = getPlanDistribution(customers);
   const paymentDist = getPaymentStatusDistribution(customers);
+  const telemetrySummary = summarizePortfolioTelemetry(customers);
 
   // Exact 4 canonical cohorts from live customer dataset
   const critical = customers.filter(c => isCriticalRiskScore(c.risk_score ?? c.riskScore));
@@ -130,7 +132,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ customers, onNavig
 
         <div className="flex items-center gap-3 text-xs bg-gray-50 border border-gray-200 px-3 py-1.5 rounded-lg shrink-0">
           <span className="text-gray-500">Total Monitored MRR:</span>
-          <span className="font-mono tabular-nums font-bold text-gray-900">{formatCurrency(totalMrr)}</span>
+          <span className="font-mono tabular-nums font-bold text-gray-900">
+            {telemetrySummary.hasMrrValues ? formatCurrency(totalMrr) : 'Not connected'}
+          </span>
         </div>
       </div>
 
@@ -149,7 +153,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ customers, onNavig
           </div>
           <div className="text-xs text-gray-600 mt-3 pt-2 border-t border-red-100 flex items-center justify-between">
             <span>MRR at stake:</span>
-            <span className="font-mono tabular-nums font-bold text-red-700">{formatCurrency(criticalMrr)} ({criticalPct}%)</span>
+            <span className="font-mono tabular-nums font-bold text-red-700">
+              {telemetrySummary.hasMrrValues ? `${formatCurrency(criticalMrr)} (${criticalPct}%)` : 'Not connected'}
+            </span>
           </div>
         </div>
 
@@ -166,7 +172,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ customers, onNavig
           </div>
           <div className="text-xs text-gray-600 mt-3 pt-2 border-t border-orange-100 flex items-center justify-between">
             <span>MRR at stake:</span>
-            <span className="font-mono tabular-nums font-bold text-orange-700">{formatCurrency(highMrr)} ({highPct}%)</span>
+            <span className="font-mono tabular-nums font-bold text-orange-700">
+              {telemetrySummary.hasMrrValues ? `${formatCurrency(highMrr)} (${highPct}%)` : 'Not connected'}
+            </span>
           </div>
         </div>
 
@@ -183,7 +191,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ customers, onNavig
           </div>
           <div className="text-xs text-gray-600 mt-3 pt-2 border-t border-amber-100 flex items-center justify-between">
             <span>MRR at stake:</span>
-            <span className="font-mono tabular-nums font-bold text-amber-800">{formatCurrency(mediumMrr)} ({mediumPct}%)</span>
+            <span className="font-mono tabular-nums font-bold text-amber-800">
+              {telemetrySummary.hasMrrValues ? `${formatCurrency(mediumMrr)} (${mediumPct}%)` : 'Not connected'}
+            </span>
           </div>
         </div>
 
@@ -200,7 +210,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ customers, onNavig
           </div>
           <div className="text-xs text-gray-600 mt-3 pt-2 border-t border-emerald-100 flex items-center justify-between">
             <span>Healthy MRR:</span>
-            <span className="font-mono tabular-nums font-bold text-emerald-700">{formatCurrency(lowMrr)} ({lowPct}%)</span>
+            <span className="font-mono tabular-nums font-bold text-emerald-700">
+              {telemetrySummary.hasMrrValues ? `${formatCurrency(lowMrr)} (${lowPct}%)` : 'Not connected'}
+            </span>
           </div>
         </div>
       </div>
@@ -209,7 +221,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ customers, onNavig
       <div className="bg-white p-5 rounded-xl border border-gray-200 shadow-xs space-y-3">
         <div className="flex items-center justify-between text-xs font-bold text-gray-900">
           <span>MRR Distribution by Churn Risk Tier</span>
-          <span className="text-gray-600 font-mono tabular-nums">Total: {formatCurrency(totalMrr)}</span>
+          <span className="text-gray-600 font-mono tabular-nums">
+            Total: {telemetrySummary.hasMrrValues ? formatCurrency(totalMrr) : 'Not connected'}
+          </span>
         </div>
 
         {/* Visual Bar */}

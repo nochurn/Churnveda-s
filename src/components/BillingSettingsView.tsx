@@ -750,7 +750,7 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
             <div className="mt-1 text-sm font-bold text-gray-900 flex items-center gap-2">
               <span
                 className={`w-2 h-2 rounded-full ${
-                  isCanceled ? 'bg-red-500' : autopayAuthorized ? 'bg-emerald-500' : 'bg-amber-500 animate-pulse'
+                  isCanceled ? 'bg-red-500' : autopayAuthorized ? 'bg-emerald-500' : 'bg-amber-500'
                 }`}
               />
               <span>
@@ -1146,7 +1146,7 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
                 <h3 className="text-base font-bold text-white">International Recurring USD Billing</h3>
                 {internationalStatus?.status === 'active_verified' ? (
                   <span className="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase tracking-wide bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 flex items-center gap-1">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" /> Active &amp; Verified
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" /> Active &amp; Verified
                   </span>
                 ) : (
                   <span className="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase tracking-wide bg-blue-500/20 text-blue-300 border border-blue-500/30 flex items-center gap-1">

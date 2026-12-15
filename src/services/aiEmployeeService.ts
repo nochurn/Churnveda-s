@@ -241,7 +241,13 @@ class AiEmployeeService {
    * 5. Prepares WhatsApp + Email messages in "ready" (Ready for Review) status
    * 6. Builds the Morning Retention Brief
    */
-  public async runScan(customers: Customer[], ownerEmail?: string, planTier?: string, planEdition?: string): Promise<{
+  public async runScan(
+    customers: Customer[],
+    ownerEmail?: string,
+    planTier?: string,
+    planEdition?: string,
+    senderName?: string
+  ): Promise<{
     top5: Top5CustomerPriority[];
     messages: RetentionMessage[];
     report: DailyRetentionBrief;
@@ -269,7 +275,7 @@ class AiEmployeeService {
       const planLimit = planTier
         ? getPlanLimits(planTier, planEdition).topAtRiskCustomers
         : (this.settings.dailyPriorityCount || 5);
-      const top5 = identifyTop5Priorities(customers, this.settings.messageTone, this.messages, planLimit);
+      const top5 = identifyTop5Priorities(customers, this.settings.messageTone, this.messages, planLimit, senderName);
 
       // 2. Prepare drafts in "ready" (Ready for Review) status
       const now = new Date().toISOString();
@@ -361,7 +367,7 @@ class AiEmployeeService {
 
       this.lastScanAt = now;
       if (typeof window !== 'undefined') {
-        localStorage.setItem(STORAGE_KEY_LAST_SCAN, now);
+        localStorage.setItem(this.getScopedKey(STORAGE_KEY_LAST_SCAN), now);
       }
 
       this.status = 'COMPLETED';
@@ -720,6 +726,31 @@ class AiEmployeeService {
         error: msg.failureReason
       };
     }
+  }
+
+  public async recordGmailSent(
+    messageId: string,
+    gmailMessageId?: string,
+    approverEmail?: string
+  ): Promise<RetentionMessage> {
+    const idx = this.messages.findIndex((m) => m.id === messageId);
+    if (idx === -1) throw new Error('Message not found');
+    const msg = this.messages[idx];
+    const now = new Date().toISOString();
+    if (!msg.approvedAt) {
+      msg.approvedAt = now;
+      msg.approvedBy = approverEmail || 'Gmail Connected User';
+    }
+    msg.status = 'sent';
+    msg.sentAt = now;
+    msg.sentVia = 'gmail';
+    msg.providerMessageId = gmailMessageId ? `gmail:${gmailMessageId}` : undefined;
+    msg.deliveryStatus = 'delivered';
+    msg.failureReason = undefined;
+    this.saveMessages();
+    this.syncTop5DraftStatus(msg.customerId);
+    this.notify();
+    return msg;
   }
 
   public async sendOwnerBrief(email?: string): Promise<{ success: boolean; message: string; status: 'sent' | 'pending_credentials' | 'failed' }> {

@@ -241,7 +241,7 @@ export const BillingVerifyView: React.FC<BillingVerifyViewProps> = ({
           >
             <div className="flex items-center justify-between pb-2 border-b border-blue-200/70">
               <div className="flex items-center gap-2">
-                <div className="w-2.5 h-2.5 rounded-full bg-blue-600 animate-pulse" />
+                <div className="w-2.5 h-2.5 rounded-full bg-blue-600" />
                 <span className="font-bold text-blue-950 text-sm">
                   {authoritativePlan.name} ({editionLabel})
                 </span>

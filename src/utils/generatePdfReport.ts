@@ -192,18 +192,14 @@ export function generateRoiPdfReport(options: PdfReportOptions): void {
     });
   }
 
-  // Ensure high quality audit records if saved list is small
-  if (tableData.length < 3) {
-    const verifiedDefaults = [
-      ['Acme Corp', 'Enterprise', '$2,400 / mo', 'Founder In-Person Check-in & 2mo API Credits', 'Retained'],
-      ['TechStart Inc', 'Growth', '$890 / mo', '20% Annual Contract Upgrade Concession', 'Retained'],
-      ['DevFlow Systems', 'Growth', '$730 / mo', 'Technical Architecture & Onboarding Refresh', 'Retained']
-    ];
-    verifiedDefaults.forEach((row) => {
-      if (!tableData.some((existing) => existing[0] === row[0])) {
-        tableData.push(row);
-      }
-    });
+  if (tableData.length === 0) {
+    tableData.push([
+      'No retained accounts logged yet',
+      '—',
+      '$0 / mo',
+      'Mark accounts as rescued in Action Queue to populate realized ledger',
+      'Pending'
+    ]);
   }
 
   // Generate Table with autoTable

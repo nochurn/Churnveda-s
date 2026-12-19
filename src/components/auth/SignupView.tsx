@@ -27,6 +27,7 @@ import {
 import { ensureRazorpaySdk } from '../../services/razorpaySdk';
 import {
   CENTRAL_PRICING,
+  TRIAL_CONFIG,
   getEditionLabel,
   getEditionMarketing,
   normalizePlanEdition,
@@ -93,11 +94,13 @@ export const SignupView: React.FC<SignupViewProps> = ({
     const rPrice = routeParams ? routeParams['price'] : undefined;
     const rBilling = routeParams ? (routeParams['billing'] || routeParams['billing-cycle']) : undefined;
     const rEdition = routeParams ? (routeParams['edition'] || routeParams['offer']) : undefined;
+    const rCurrency = routeParams ? routeParams['currency'] : undefined;
 
     let pPlan = rPlan || initialPlan;
     let pPrice = rPrice;
     let pBilling = rBilling;
     let pEdition = rEdition;
+    let pCurrency = rCurrency;
 
     if (typeof window !== 'undefined') {
       const searchParams = new URLSearchParams(window.location.search);
@@ -107,6 +110,7 @@ export const SignupView: React.FC<SignupViewProps> = ({
       if (!pBilling && searchParams.get('billing-cycle')) pBilling = searchParams.get('billing-cycle');
       if (!pEdition && searchParams.get('edition')) pEdition = searchParams.get('edition') || undefined;
       if (!pEdition && searchParams.get('offer')) pEdition = searchParams.get('offer') || undefined;
+      if (!pCurrency && searchParams.get('currency')) pCurrency = searchParams.get('currency') || undefined;
 
       if (window.location.hash && window.location.hash.includes('?')) {
         const hashQuery = window.location.hash.split('?')[1];
@@ -117,12 +121,15 @@ export const SignupView: React.FC<SignupViewProps> = ({
         if (!pBilling && hashParams.get('billing-cycle')) pBilling = hashParams.get('billing-cycle');
         if (!pEdition && hashParams.get('edition')) pEdition = hashParams.get('edition') || undefined;
         if (!pEdition && hashParams.get('offer')) pEdition = hashParams.get('offer') || undefined;
+        if (!pCurrency && hashParams.get('currency')) pCurrency = hashParams.get('currency') || undefined;
       }
     }
 
     const cleanPlan = (pPlan || 'growth').toLowerCase();
     const validPlan = ['starter', 'growth', 'pro'].includes(cleanPlan) ? cleanPlan : 'growth';
     const validEdition: PlanEdition = normalizePlanEdition(pEdition || 'standard', 'standard');
+    const validCurrency: 'USD' | 'INR' =
+      (pCurrency || '').toUpperCase() === 'INR' ? 'INR' : 'USD';
 
     let validBilling: 'monthly' | 'annual' = 'monthly';
     if (
@@ -132,20 +139,23 @@ export const SignupView: React.FC<SignupViewProps> = ({
       pPrice === '590' ||
       pPrice === '790' ||
       pPrice === '3490' ||
-      pPrice === '468' ||
-      pPrice === '1428' ||
-      pPrice === '4788'
+      pPrice === '18058' ||
+      pPrice === '27562' ||
+      pPrice === '56073' ||
+      pPrice === '75082' ||
+      pPrice === '331690'
     ) {
       validBilling = 'annual';
     }
 
-    return { plan: validPlan, billing: validBilling, price: pPrice, edition: validEdition };
+    return { plan: validPlan, billing: validBilling, price: pPrice, edition: validEdition, currency: validCurrency };
   };
 
   const initialRouteData = extractParams();
   const [selectedPlan, setSelectedPlan] = useState<string>(initialRouteData.plan);
   const [billingCycle, setBillingCycle] = useState<'monthly' | 'annual'>(initialRouteData.billing);
   const [planEdition, setPlanEdition] = useState<PlanEdition>(initialRouteData.edition);
+  const [currency, setCurrency] = useState<'USD' | 'INR'>(initialRouteData.currency);
 
   // Form input fields
   const [name, setName] = useState('');
@@ -200,7 +210,10 @@ export const SignupView: React.FC<SignupViewProps> = ({
     if (updated.edition) {
       setPlanEdition(updated.edition);
     }
-  }, [routeParams ? routeParams['plan'] : undefined, routeParams ? routeParams['price'] : undefined, routeParams ? routeParams['billing'] : undefined, routeParams ? routeParams['edition'] : undefined, initialPlan]);
+    if (updated.currency) {
+      setCurrency(updated.currency);
+    }
+  }, [routeParams ? routeParams['plan'] : undefined, routeParams ? routeParams['price'] : undefined, routeParams ? routeParams['billing'] : undefined, routeParams ? routeParams['edition'] : undefined, routeParams ? routeParams['currency'] : undefined, initialPlan]);
 
   // Validation and Touched State
   const [touched, setTouched] = useState<Record<string, boolean>>({});
@@ -242,7 +255,12 @@ export const SignupView: React.FC<SignupViewProps> = ({
     annualMonthlyRate: authoritativePlan.annualPrice
   };
   const editionMarketing = getEditionMarketing(planEdition);
-  const currentPrice = billingCycle === 'annual' ? currentPlanConfig.annualPrice : currentPlanConfig.monthlyPrice;
+  const currentPrice = currency === 'INR'
+    ? (billingCycle === 'annual' ? authoritativePlan.annualTotalPriceInr : authoritativePlan.monthlyPriceInr)
+    : (billingCycle === 'annual' ? currentPlanConfig.annualPrice : currentPlanConfig.monthlyPrice);
+  const formattedSelectedPrice = currency === 'INR'
+    ? (billingCycle === 'annual' ? authoritativePlan.formattedAnnualInr : authoritativePlan.formattedMonthlyInr)
+    : (billingCycle === 'annual' ? authoritativePlan.formattedAnnual : authoritativePlan.formattedMonthly);
 
   // Pay $1 & Start Free / Annual Trial
   const handlePayVerificationAndStartTrial = async () => {
@@ -268,6 +286,7 @@ export const SignupView: React.FC<SignupViewProps> = ({
         company: company.trim(),
         phone: phone.trim() || undefined,
         password,
+        confirmPassword,
         plan: selectedPlan,
         planEdition,
         billingCycle: billingCycle as 'monthly' | 'annual'
@@ -359,10 +378,11 @@ export const SignupView: React.FC<SignupViewProps> = ({
       const customerEmail = email.trim();
 
       if (billingCycle === 'annual') {
-        // 2A. Create server-side one-time order for Annual billing
+        // 2A. Create server-side one-time order for Annual billing in selected currency
         const orderRes = await apiService.createRazorpayOrder({
           plan: normalizedTier,
           billingCycle: 'annual',
+          currency,
           customerName,
           customerEmail,
           planEdition,
@@ -553,10 +573,7 @@ export const SignupView: React.FC<SignupViewProps> = ({
 
   // Format notice string
   const planName = currentPlanConfig.name;
-  const noticePriceDisplay =
-    billingCycle === 'annual'
-      ? `${planName} Plan ($${currentPlanConfig.annualPrice.toLocaleString()}/year)`
-      : `${planName} Plan ($${currentPlanConfig.monthlyPrice}/month)`;
+  const noticePriceDisplay = `${planName} Plan (${formattedSelectedPrice})`;
 
   return (
     <div className="min-h-[calc(100vh-14rem)] flex items-center justify-center px-4 py-12">
@@ -603,17 +620,18 @@ export const SignupView: React.FC<SignupViewProps> = ({
 
             <div className="grid grid-cols-2 gap-2 text-xs">
               <div>
-                <span className="text-gray-500 block text-[11px]">Pricing after trial:</span>
+                <span className="text-gray-500 block text-[11px]">Pricing after trial ({currency}):</span>
                 <strong className="text-gray-900 font-bold text-sm">
-                  {billingCycle === 'annual'
-                    ? authoritativePlan.formattedAnnual
-                    : authoritativePlan.formattedMonthly}
+                  {formattedSelectedPrice}
                 </strong>
+                <span className="block text-[10px] text-gray-500 capitalize">
+                  {billingCycle} billing · {currency}
+                </span>
               </div>
               <div>
                 <span className="text-gray-500 block text-[11px]">Free Trial:</span>
                 <strong className="text-emerald-700 font-bold text-sm">
-                  14 days free
+                  {TRIAL_CONFIG.durationDays} days free
                 </strong>
               </div>
             </div>
@@ -621,10 +639,10 @@ export const SignupView: React.FC<SignupViewProps> = ({
             <div className="pt-2 border-t border-blue-200/70 space-y-1.5 text-xs text-gray-700 leading-relaxed">
               <div className="flex items-start gap-1.5 text-blue-950 font-bold">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                <span>No credit card or upfront payment required.</span>
+                <span>No credit card or upfront verification required.</span>
               </div>
               <p className="text-gray-600 pl-5 text-[11px]">
-                Full instant access to AI Employee scans, customer churn predictions, and automated recovery messages.
+                {TRIAL_CONFIG.paidActivationDisclosure}
               </p>
             </div>
           </div>
@@ -722,29 +740,8 @@ export const SignupView: React.FC<SignupViewProps> = ({
             {/* Hidden fields pre-populated for form integration */}
             <input type="hidden" id="plan" name="plan" value={selectedPlan} />
             <input type="hidden" name="price" value={currentPrice} />
+            <input type="hidden" name="currency" value={currency} />
             <input type="hidden" id="billing-cycle" name="billing-cycle" value={billingCycle} />
-
-            {/* Selected Plan: Read-only, prefilled from URL parameter */}
-            <div className="p-3.5 bg-blue-50/70 border border-blue-200 rounded-xl flex items-center justify-between">
-              <div>
-                <span className="text-[10px] font-bold text-blue-900 uppercase tracking-wider block">
-                  Selected Plan (Prefilled)
-                </span>
-                <span className="text-sm font-bold text-gray-900">
-                  {currentPlanConfig.name} ({getEditionLabel(planEdition)})
-                </span>
-                <span className="text-xs text-gray-600 ml-2">
-                  ${currentPrice.toLocaleString('en-US')}{billingCycle === 'annual' ? '/year' : '/month'} ({billingCycle === 'annual' ? 'Annual' : 'Monthly'})
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => onNavigate('pricing')}
-                className="text-xs font-semibold text-blue-900 hover:underline"
-              >
-                Change Plan
-              </button>
-            </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>

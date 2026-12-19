@@ -62,6 +62,27 @@ export const EDITION_MARKETING: Record<PlanEdition, EditionMarketingInfo> = {
 };
 
 /**
+ * Centralized Trial, Annual Savings & Payment Authorization Policy
+ * Decision 1 (Option A): No credit card or upfront verification required at signup.
+ */
+export const TRIAL_CONFIG = {
+  durationDays: 14,
+  creditCardRequiredAtSignup: false,
+  upfrontVerificationRequiredAtSignup: false,
+  verificationAmountUsd: 1,
+  annualMonthsCharged: 10,
+  annualMonthsFree: 2,
+  annualSavingsPercent: 16.7,
+  annualSavingsLabel: '2 months free (~16.7% savings)',
+  trialPolicySummary:
+    '14-day free trial. No credit card or upfront verification required to create an account or start your trial.',
+  paidActivationDisclosure:
+    'Optional $1.00 USD card verification and recurring Autopay authorization apply only when you explicitly activate a paid recurring plan. Churnveda never charges automatically without valid authorization.',
+  annualSavingsDisclosure:
+    'Annual billing equals 10 months of the monthly price (2 months free, ~16.7% savings).'
+} as const;
+
+/**
  * Authoritative Edition Configuration (Founding Member Edition vs Standard Regular Pricing)
  */
 export interface FoundingOfferPlan {
@@ -558,8 +579,8 @@ export const EDITION_PRICING: Record<PlanEdition, Record<'starter' | 'growth' | 
       id: 'pro',
       displayName: 'Enterprise',
       customersIncluded: 'Unlimited customers',
-      description: 'Enterprise retention intelligence, dedicated scale & custom integrations.',
-      features: getEditionPlanFeatures('pro', 'standard'),
+      description: 'Enterprise retention intelligence (Founding Member Edition — 2,500 AI retention messages/month).',
+      features: getEditionPlanFeatures('pro', 'founding'),
       monthly: {
         amountUsd: 349,
         amountCents: 34900,
@@ -715,8 +736,7 @@ export function getPlanPricing(
   rawEdition?: string | boolean | null
 ): PlanPricingDetails {
   const key = normalizePlanTier(rawTier);
-  // Enterprise has a single regular pricing schedule
-  const edition: PlanEdition = key === 'pro' ? 'standard' : normalizePlanEdition(rawEdition, 'standard');
+  const edition: PlanEdition = normalizePlanEdition(rawEdition, 'standard');
   return EDITION_PRICING[edition][key];
 }
 
@@ -748,7 +768,7 @@ export function getExpectedPlanAmount(
   const tier = normalizePlanTier(rawTier);
   const cycle = normalizeBillingInterval(rawCycle);
   const requestedEdition = normalizePlanEdition(editionOrFounding, 'standard');
-  const effectiveEdition: PlanEdition = tier === 'pro' ? 'standard' : requestedEdition;
+  const effectiveEdition: PlanEdition = requestedEdition;
   const plan = EDITION_PRICING[effectiveEdition][tier];
   const currency: 'USD' | 'INR' = String(rawCurrency || 'USD').toUpperCase().trim() === 'INR' ? 'INR' : 'USD';
   const isFounding = effectiveEdition === 'founding';

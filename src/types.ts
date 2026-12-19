@@ -1,3 +1,5 @@
+import { CENTRAL_PRICING } from './config/pricing';
+
 export type RiskCategory = 'Low' | 'Medium' | 'High' | 'Critical' | 'Healthy' | 'Watch' | 'High Risk';
 
 export interface RiskFactor {
@@ -523,57 +525,25 @@ export interface PricingTier {
 export const PRICING_TIERS: PricingTier[] = [
   {
     id: 'starter',
-    name: 'Starter',
-    monthlyPrice: 49,
-    customersIncluded: '1,000 customers',
-    features: [
-      '1,000 customers monitored',
-      '1 AI scan / day (1,000 analyzed)',
-      'Top 5 priorities identified daily',
-      '50 AI retention messages / month',
-      '50 WhatsApp & 50 Email messages / month',
-      '10 CSV & 5 PDF imports / month',
-      '90 days customer history',
-      '1 team member & 1 workspace',
-      'Daily Retention Brief & basic reports'
-    ]
+    name: CENTRAL_PRICING.starter.displayName,
+    monthlyPrice: CENTRAL_PRICING.starter.monthly.amountUsd,
+    customersIncluded: CENTRAL_PRICING.starter.customersIncluded,
+    features: CENTRAL_PRICING.starter.features
   },
   {
     id: 'growth',
-    name: 'Growth',
-    monthlyPrice: 149,
-    customersIncluded: '10,000 customers',
+    name: CENTRAL_PRICING.growth.displayName,
+    monthlyPrice: CENTRAL_PRICING.growth.monthly.amountUsd,
+    customersIncluded: CENTRAL_PRICING.growth.customersIncluded,
     isPopular: true,
-    features: [
-      '10,000 customers monitored',
-      '3 AI scans / day (10,000 analyzed)',
-      'Top 10 priorities identified daily',
-      '500 AI retention messages / month',
-      '500 WhatsApp & 500 Email messages / month',
-      '50 CSV & 25 PDF imports / month',
-      '1 year customer history',
-      '5 team members & 3 workspaces',
-      'API access & Webhooks',
-      'Advanced automation & priority support'
-    ]
+    features: CENTRAL_PRICING.growth.features
   },
   {
     id: 'enterprise',
-    name: 'Enterprise',
-    monthlyPrice: 349,
-    customersIncluded: 'Unlimited customers',
-    features: [
-      'Unlimited customers monitored',
-      'Unlimited AI scans & analyses',
-      'Top 25 priorities identified daily',
-      '2,500 AI retention messages / month',
-      '2,500 WhatsApp & 2,500 Email messages / month',
-      'Unlimited CSV & PDF imports',
-      'Unlimited customer history',
-      '20 team members & 10 workspaces',
-      'Full API, Webhooks & integrations',
-      'Custom risk rules & dedicated onboarding'
-    ]
+    name: CENTRAL_PRICING.pro.displayName,
+    monthlyPrice: CENTRAL_PRICING.pro.monthly.amountUsd,
+    customersIncluded: CENTRAL_PRICING.pro.customersIncluded,
+    features: CENTRAL_PRICING.pro.features
   }
 ];
 

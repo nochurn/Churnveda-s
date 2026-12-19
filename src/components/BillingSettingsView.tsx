@@ -33,6 +33,8 @@ import {
   getAuthoritativePlan
 } from '../services/razorpayConfig';
 import {
+  TRIAL_CONFIG,
+  EDITION_PRICING,
   getEditionLabel,
   getEditionMarketing,
   getPlanLimits,
@@ -68,9 +70,9 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
   const [cancelReason, setCancelReason] = useState('');
   const [subscriptionDetails, setSubscriptionDetails] = useState<any>(null);
 
-  // Fallback / Normalized values
-  const userPlan = currentUser?.selectedPlan || currentUser?.plan?.toLowerCase() || 'starter';
-  const normTier = normalizePlanTier(userPlan);
+  // Normalized values (no fabricated billing state when unauthenticated)
+  const userPlan = currentUser?.selectedPlan || currentUser?.plan?.toLowerCase() || '';
+  const normTier = normalizePlanTier(userPlan || 'starter');
   const activeEdition: PlanEdition = normalizePlanEdition(
     subscriptionDetails?.planEdition || currentUser?.planEdition || 'standard',
     'standard'
@@ -137,6 +139,15 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
 
   // Load existing payment methods, international status, subscription details, and transactions ledger
   useEffect(() => {
+    if (!currentUser) {
+      setSavedMethods([]);
+      setInternationalStatus(null);
+      setTransactions([]);
+      setSubscriptionDetails(null);
+      setIsLoadingMethods(false);
+      setIsLoadingTransactions(false);
+      return;
+    }
     let isMounted = true;
     const loadBillingData = async () => {
       try {
@@ -177,12 +188,16 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
     return () => {
       isMounted = false;
     };
-  }, []);
+  }, [currentUser?.id]);
 
-  // Calculate days remaining in 14-day trial
+  // Calculate days remaining in trial from authoritative server/profile date (never fabricate)
+  const trialEndSource = subscriptionDetails?.subscription?.trial_ends_at || currentUser?.trialEndDate;
+  const trialStartSource = subscriptionDetails?.subscription?.trial_starts_at || currentUser?.trialStartDate;
+
   const calculateDaysRemaining = () => {
-    if (!currentUser?.trialEndDate) return 14;
-    const end = new Date(currentUser.trialEndDate).getTime();
+    if (!trialEndSource) return null;
+    const end = new Date(trialEndSource).getTime();
+    if (Number.isNaN(end)) return null;
     const now = Date.now();
     const diffDays = Math.ceil((end - now) / (1000 * 60 * 60 * 24));
     return Math.max(0, diffDays);
@@ -190,29 +205,21 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
 
   const daysRemaining = calculateDaysRemaining();
 
-  const formattedTrialEnd = currentUser?.trialEndDate
-    ? new Date(currentUser.trialEndDate).toLocaleDateString(undefined, {
+  const formattedTrialEnd = trialEndSource
+    ? new Date(trialEndSource).toLocaleDateString(undefined, {
         month: 'long',
         day: 'numeric',
         year: 'numeric'
       })
-    : new Date(Date.now() + 14 * 86400000).toLocaleDateString(undefined, {
-        month: 'long',
-        day: 'numeric',
-        year: 'numeric'
-      });
+    : 'Not scheduled';
 
-  const formattedTrialStart = currentUser?.trialStartDate
-    ? new Date(currentUser.trialStartDate).toLocaleDateString(undefined, {
+  const formattedTrialStart = trialStartSource
+    ? new Date(trialStartSource).toLocaleDateString(undefined, {
         month: 'long',
         day: 'numeric',
         year: 'numeric'
       })
-    : new Date().toLocaleDateString(undefined, {
-        month: 'long',
-        day: 'numeric',
-        year: 'numeric'
-      });
+    : 'Not recorded';
 
 
 
@@ -280,7 +287,7 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
       await refreshSubscriptionDetails();
       const targetPriceLabel = getPlanPricing(targetPlan, activeEdition).monthly.formatted;
       onShowToast(
-        `Upgraded to ${targetPlan === 'growth' ? `Growth (${targetPriceLabel})` : 'Enterprise ($349/month)'} (${editionLabel}).`,
+        `Upgraded to ${targetPlan === 'growth' ? `Growth (${targetPriceLabel})` : `Enterprise (${targetPriceLabel})`} (${editionLabel}).`,
         'success'
       );
     } catch (err: any) {
@@ -638,6 +645,36 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
 
   const defaultMethod = savedMethods.find((m) => m.isDefault) || savedMethods[0];
 
+  if (!currentUser) {
+    return (
+      <div className="max-w-xl mx-auto my-12 bg-white rounded-2xl border border-gray-200 p-8 text-center space-y-4 shadow-xs">
+        <div className="w-12 h-12 rounded-xl bg-blue-50 text-blue-900 flex items-center justify-center mx-auto">
+          <Lock className="w-6 h-6" />
+        </div>
+        <h2 className="text-xl font-bold text-gray-900">Sign in to manage billing</h2>
+        <p className="text-xs text-gray-600">
+          Subscription status, invoices, and payment methods are private to your authenticated workspace.
+        </p>
+        <div className="flex items-center justify-center gap-3 pt-2">
+          <button
+            type="button"
+            onClick={() => onNavigate('login')}
+            className="px-4 py-2 bg-[#1E3A8A] hover:bg-blue-800 text-white text-xs font-bold rounded-xl cursor-pointer"
+          >
+            Sign In
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('pricing')}
+            className="px-4 py-2 bg-white border border-gray-300 hover:bg-gray-50 text-gray-800 text-xs font-semibold rounded-xl cursor-pointer"
+          >
+            View Public Pricing
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6 max-w-5xl mx-auto">
       {/* Header */}
@@ -718,10 +755,10 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
                   ? 'Your trial has been canceled. You can reactivate anytime to resume automated churn monitoring.'
                   : isTrial
                   ? autopayAuthorized
-                    ? `Your 14-day free trial and recurring USD card Autopay mandate are authorized. Automatic billing ($${displayPlanPrice}${pricePeriodLabel}) starts on ${formattedTrialEnd} unless cancelled.`
+                    ? `Your ${TRIAL_CONFIG.durationDays}-day free trial and recurring USD card Autopay mandate are authorized. Automatic billing ($${displayPlanPrice}${pricePeriodLabel}) starts on ${formattedTrialEnd} unless cancelled.`
                     : hasPaymentMethod
-                    ? `Your $1 verification payment was recorded, but recurring Autopay is currently ${String(rawAutopayStatus).replace(/_/g, ' ')}. Authorize recurring Autopay below so service continues uninterrupted after ${formattedTrialEnd}.`
-                    : `No verification or recurring mandate is attached yet. Complete $1.00 USD card verification & Autopay authorization before ${formattedTrialEnd}.`
+                    ? `Your $1 verification payment was recorded, but recurring Autopay is currently ${String(rawAutopayStatus).replace(/_/g, ' ')}. Authorize recurring Autopay below only if you want automatic renewal after ${formattedTrialEnd}.`
+                    : `No credit card is required to use your ${TRIAL_CONFIG.durationDays}-day free trial. You will never be charged automatically unless you explicitly activate a paid plan and authorize billing.`
                   : autopayAuthorized
                   ? 'Your subscription and recurring USD card Autopay mandate are active.'
                   : 'Your subscription access is active. Recurring Autopay authorization can be configured below.'}
@@ -776,7 +813,13 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
             <span className="text-gray-500 font-medium">Days Remaining</span>
             <div className="mt-1 text-sm font-bold text-blue-950 flex items-center gap-1.5">
               <Clock className="w-4 h-4 text-blue-700" />
-              <span>{isCanceled ? '0 days' : `Days Remaining: ${daysRemaining} days`}</span>
+              <span>
+                {isCanceled
+                  ? '0 days'
+                  : daysRemaining === null
+                  ? 'Not available'
+                  : `Days Remaining: ${daysRemaining} days`}
+              </span>
             </div>
             <p className="text-[11px] text-gray-500 mt-1">
               Trial window: {formattedTrialStart} – {formattedTrialEnd}
@@ -1041,25 +1084,27 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="text-base font-bold text-gray-900">Growth Plan</span>
                 <span className="text-xs text-blue-900 font-bold bg-blue-50 px-2 py-0.5 rounded">
-                  {activeEdition === 'founding' ? '$59/mo Founding · $79/mo Standard' : '$79/month (Standard)'}
+                  {activeEdition === 'founding'
+                    ? `$${EDITION_PRICING.founding.growth.monthly.amountUsd}/mo Founding · $${EDITION_PRICING.standard.growth.monthly.amountUsd}/mo Standard`
+                    : `$${EDITION_PRICING.standard.growth.monthly.amountUsd}/month (Standard)`}
                 </span>
               </div>
               <p className="text-xs text-gray-600 mt-1">
-                For scaling SaaS teams monitoring up to 1,000 (Founding Member Edition) or 2,500 (Standard) accounts with automated retention workflows.
+                For scaling SaaS teams monitoring up to {getPlanLimits('growth', 'founding').customers.toLocaleString()} (Founding Member Edition) or {getPlanLimits('growth', 'standard').customers.toLocaleString()} (Standard) accounts with automated retention workflows.
               </p>
 
               <ul className="mt-4 space-y-2 text-xs text-gray-700">
                 <li className="flex items-center gap-2">
                   <CheckCircle2 className="w-3.5 h-3.5 text-blue-900 shrink-0" />
-                  <span>1,000 (Founding) or 2,500 (Standard) customers monitored</span>
+                  <span>{getPlanLimits('growth', 'founding').customers.toLocaleString()} (Founding) or {getPlanLimits('growth', 'standard').customers.toLocaleString()} (Standard) customers monitored</span>
                 </li>
                 <li className="flex items-center gap-2">
                   <CheckCircle2 className="w-3.5 h-3.5 text-blue-900 shrink-0" />
-                  <span>3–5 scans/day with Top 10–15 daily priorities</span>
+                  <span>{getPlanLimits('growth', 'founding').aiScansPerDay}–{getPlanLimits('growth', 'standard').aiScansPerDay} scans/day with Top {getPlanLimits('growth', 'founding').topAtRiskCustomers}–{getPlanLimits('growth', 'standard').topAtRiskCustomers} daily priorities</span>
                 </li>
                 <li className="flex items-center gap-2">
                   <CheckCircle2 className="w-3.5 h-3.5 text-blue-900 shrink-0" />
-                  <span>500 (Founding) to 1,000 (Standard) messages / month</span>
+                  <span>{getPlanLimits('growth', 'founding').aiRetentionMessagesPerMonth.toLocaleString()} (Founding) to {getPlanLimits('growth', 'standard').aiRetentionMessagesPerMonth.toLocaleString()} (Standard) messages / month</span>
                 </li>
               </ul>
             </div>
@@ -1098,7 +1143,11 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
                 </li>
                 <li className="flex items-center gap-2">
                   <CheckCircle2 className="w-3.5 h-3.5 text-indigo-900 shrink-0" />
-                  <span>2,500 retention messages / month</span>
+                  <span>
+                    {activeEdition === 'founding'
+                      ? `${getPlanLimits('pro', 'founding').aiRetentionMessagesPerMonth.toLocaleString()} AI retention messages / month (Founding Enterprise)`
+                      : `${getPlanLimits('pro', 'standard').aiRetentionMessagesPerMonth.toLocaleString()} AI retention messages / month (Standard Enterprise)`}
+                  </span>
                 </li>
                 <li className="flex items-center gap-2">
                   <CheckCircle2 className="w-3.5 h-3.5 text-indigo-900 shrink-0" />
@@ -1108,7 +1157,7 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
             </div>
 
             <div className="mt-5 pt-4 border-t border-gray-100 flex items-center justify-between">
-              <span className="text-[11px] text-gray-500 font-medium">SOC-2 Type II certified</span>
+              <span className="text-[11px] text-gray-500 font-medium">AES-256 &amp; TLS 1.3 encryption</span>
               <button
                 type="button"
                 onClick={() => handlePayWithRazorpay('pro', 'monthly')}
@@ -1168,7 +1217,9 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 text-xs">
           <div className="bg-white/5 border border-white/10 rounded-xl p-3.5">
             <span className="text-indigo-200/70 block text-[11px] font-medium">Fixed USD Subscription Plans</span>
-            <span className="font-bold text-white text-sm mt-0.5 block">Standard: $29 / $79 / $349 · Founding: $19 / $59</span>
+            <span className="font-bold text-white text-sm mt-0.5 block">
+              Standard: ${EDITION_PRICING.standard.starter.monthly.amountUsd} / ${EDITION_PRICING.standard.growth.monthly.amountUsd} / ${EDITION_PRICING.standard.pro.monthly.amountUsd} · Founding: ${EDITION_PRICING.founding.starter.monthly.amountUsd} / ${EDITION_PRICING.founding.growth.monthly.amountUsd}
+            </span>
             <span className="text-[11px] text-indigo-300/80 mt-1 block">Prices stay fixed in USD regardless of FX movements</span>
           </div>
 
@@ -1366,7 +1417,7 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
                 className="mt-0.5 rounded border-gray-300 text-blue-900 cursor-pointer"
               />
               <span>
-                I explicitly authorize Churnveda via Razorpay to establish recurring card Autopay for ${currentPlanMonthlyPrice}/month ({billingCycle}) starting {formattedTrialEnd} until cancelled.
+                I explicitly authorize Churnveda via Razorpay to establish recurring card Autopay for ${displayPlanPrice}{pricePeriodLabel} ({billingCycle}) starting {formattedTrialEnd} until cancelled.
               </span>
             </label>
 
@@ -1402,8 +1453,11 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
             <div className="text-center space-y-1">
               <h3 className="text-base font-bold text-gray-900">Cancel 14-Day Free Trial?</h3>
               <p className="text-gray-600">
-                You still have <strong className="text-gray-900">{daysRemaining} days remaining</strong> of free
-                predictive churn monitoring.
+                {daysRemaining !== null ? (
+                  <>You still have <strong className="text-gray-900">{daysRemaining} days remaining</strong> of free predictive churn monitoring.</>
+                ) : (
+                  <>Cancel your current trial window for predictive churn monitoring.</>
+                )}
               </p>
             </div>
 

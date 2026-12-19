@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { apiService } from '../../services/api';
 import { openCookieSettings } from './CookieConsentBanner';
+import { EDITION_PRICING, TRIAL_CONFIG } from '../../config/pricing';
 
 export type LegalPageKey = 'terms' | 'dpa' | 'cookies' | 'refund' | 'deletion' | 'acceptable-use' | 'contact' | 'help' | 'unsubscribe';
 
@@ -183,16 +184,6 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({ page, initialEma
       </div>
 
       <div className="bg-white rounded-2xl border border-gray-200 shadow-xs p-6 sm:p-10 space-y-8">
-        {/* Notice banner on all legal documents */}
-        <aside aria-label="Legal document notice" className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-amber-900 text-xs flex items-start gap-2.5">
-          <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
-          <div className="space-y-0.5">
-            <span className="font-bold">Draft Notice:</span>
-            <p className="text-[11px] text-amber-800">
-              Draft: review with a lawyer before launch. This document describes the actual operational architecture of Churnveda as a B2B SaaS data processor.
-            </p>
-          </div>
-        </aside>
 
         {/* 1. TERMS OF SERVICE */}
         {page === 'terms' && (
@@ -228,12 +219,18 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({ page, initialEma
               </section>
 
               <section className="space-y-2">
-                <h2 className="text-sm font-bold text-gray-900">3. Accounts, 14-Day Free Trial & Subscriptions</h2>
+                <h2 className="text-sm font-bold text-gray-900">3. Accounts, {TRIAL_CONFIG.durationDays}-Day Free Trial &amp; Subscriptions</h2>
                 <p>
-                  New subscribers receive a 14-day free trial on selected plans. A $1 nominal card authorization is utilized to verify account legitimacy and prevent automated registration abuse.
+                  {TRIAL_CONFIG.trialPolicySummary} {TRIAL_CONFIG.paidActivationDisclosure}
                 </p>
                 <p>
-                  Subscription Billing: Subscriptions renew automatically at the end of each billing cycle (monthly or annual) at the clear advertised pricing ($49/mo Starter, $149/mo Growth, $349/mo Enterprise; Founding Offer $29/mo Starter & $79/mo Growth). No hidden charges or automatic tier upsells apply.
+                  <strong>Published Standard Pricing:</strong> Starter {EDITION_PRICING.standard.starter.monthly.formatted} ({EDITION_PRICING.standard.starter.annual.formatted} | {EDITION_PRICING.standard.starter.monthly.formattedInr} / {EDITION_PRICING.standard.starter.annual.formattedInr}), Growth {EDITION_PRICING.standard.growth.monthly.formatted} ({EDITION_PRICING.standard.growth.annual.formatted} | {EDITION_PRICING.standard.growth.monthly.formattedInr} / {EDITION_PRICING.standard.growth.annual.formattedInr}), Enterprise {EDITION_PRICING.standard.pro.monthly.formatted} ({EDITION_PRICING.standard.pro.annual.formatted} | {EDITION_PRICING.standard.pro.monthly.formattedInr} / {EDITION_PRICING.standard.pro.annual.formattedInr} · 5,000 AI retention messages/month).
+                </p>
+                <p>
+                  <strong>Founding Member Edition (eligible early workspaces only):</strong> Starter {EDITION_PRICING.founding.starter.monthly.formatted} ({EDITION_PRICING.founding.starter.annual.formatted} | {EDITION_PRICING.founding.starter.monthly.formattedInr} / {EDITION_PRICING.founding.starter.annual.formattedInr}), Growth {EDITION_PRICING.founding.growth.monthly.formatted} ({EDITION_PRICING.founding.growth.annual.formatted} | {EDITION_PRICING.founding.growth.monthly.formattedInr} / {EDITION_PRICING.founding.growth.annual.formattedInr}), Enterprise {EDITION_PRICING.founding.pro.monthly.formatted} ({EDITION_PRICING.founding.pro.annual.formatted} | {EDITION_PRICING.founding.pro.monthly.formattedInr} / {EDITION_PRICING.founding.pro.annual.formattedInr} · 2,500 AI retention messages/month). {TRIAL_CONFIG.annualSavingsDisclosure}
+                </p>
+                <p>
+                  Recurring subscriptions renew automatically only after explicit customer payment and mandate authorization. No hidden charges or automatic tier upsells apply.
                 </p>
               </section>
 
@@ -269,7 +266,7 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({ page, initialEma
                 <p>
                   <strong>Reporting Abuse &amp; Copyright Takedowns:</strong> To report abusive content, unauthorized personal data uploads, or submit a copyright/DMCA takedown notice, email{' '}
                   <a href="mailto:sharatbuchanalli4@gmail.com" className="text-blue-900 underline font-semibold">sharatbuchanalli4@gmail.com</a>{' '}
-                  with (a) identification of the material or copyrighted work, (b) workspace or URL context, (c) your contact information, and (d) a good-faith statement of authority. Verified notices are reviewed within 2 business days, and infringing content is removed or disabled promptly. <em>[Ask a lawyer to designate a registered DMCA agent if serving US users commercially.]</em>
+                  with (a) identification of the material or copyrighted work, (b) workspace or URL context, (c) your contact information, and (d) a good-faith statement of authority. Verified notices are reviewed within 2 business days, and infringing content is removed or disabled promptly. Registered US DMCA agent designation is pending founder legal confirmation.
                 </p>
               </section>
             </div>
@@ -300,16 +297,16 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({ page, initialEma
               </section>
 
               <section className="space-y-2">
-                <h2 className="text-sm font-bold text-gray-900">2. 14-Day Free Trial Policy</h2>
+                <h2 className="text-sm font-bold text-gray-900">2. {TRIAL_CONFIG.durationDays}-Day Free Trial Policy</h2>
                 <p>
-                  All new signups receive a 14-day free trial. If you cancel prior to the conclusion of the 14-day trial period, your card will not be charged for the upcoming monthly or annual billing cycle.
+                  {TRIAL_CONFIG.trialPolicySummary} If you choose not to activate a paid plan or cancel prior to the conclusion of any authorized trial mandate, no recurring billing charge will occur.
                 </p>
               </section>
 
               <section className="space-y-2">
                 <h2 className="text-sm font-bold text-gray-900">3. 7-Day Money-Back Guarantee (New Paid Subscriptions)</h2>
                 <p>
-                  If you are billed for your first paid subscription cycle and determine that Churnveda does not fit your team's workflow, contact us within <strong>7 calendar days</strong> of the billing charge at <strong>billing@churnveda.com</strong>. We will issue a full refund of your first billing charge—no questions asked.
+                  If you are billed for your first paid subscription cycle and determine that Churnveda does not fit your team's workflow, contact us within <strong>7 calendar days</strong> of the billing charge at <a href="mailto:sharatbuchanalli4@gmail.com" className="text-blue-900 underline font-semibold">sharatbuchanalli4@gmail.com</a>. We will issue a full refund of your first billing charge—no questions asked.
                 </p>
               </section>
 
@@ -390,7 +387,7 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({ page, initialEma
                 <div className="space-y-1">
                   <span className="font-bold text-gray-900 block">No Third-Party Advertising Pixels or Session Replay</span>
                   <p className="text-[11px] text-gray-600">
-                    Churnveda never loads Meta/Facebook Pixels, Google Ads remarketing tags, Hotjar/Clarity session replay, or keystroke loggers. You can withdraw or update analytics consent at any time.
+                    Churnveda itself does not load Meta/Facebook Pixels, Google Ads remarketing tags, or keystroke loggers. Third-party analytics integrations (such as Microsoft Clarity) operate only inside a customer&apos;s own workspace when explicitly connected by an authorized administrator. You can withdraw or update analytics consent at any time.
                   </p>
                 </div>
                 <button
@@ -629,7 +626,7 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({ page, initialEma
               </p>
               <ul className="space-y-2 list-disc pl-5">
                 <li>Reverse engineer, decompile, or extract proprietary algorithms or machine learning weights.</li>
-                <li>Ingest or upload Protected Health Information (PHI) unless a formal HIPAA Business Associate Agreement (BAA) has been executed.</li>
+                <li>Ingest or upload Protected Health Information (PHI) or regulated medical records.</li>
                 <li>Upload personal data belonging to children under 18 years of age.</li>
                 <li>Submit intentionally fraudulent, forged, or stolen customer billing profiles.</li>
                 <li>Execute automated vulnerability fuzzing, denial-of-service stress tests, or unauthorized port scans without written authorization.</li>

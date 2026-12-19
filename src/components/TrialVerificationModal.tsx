@@ -18,6 +18,7 @@ import {
 import { apiService } from '../services/api';
 import { authService } from '../services/authService';
 import {
+  INR_FIXED_PAYMENT_DISCLOSURE,
   ONE_TIME_PAYMENT_DISCLOSURE,
   USD_RECURRING_CARD_DISCLOSURE,
   buildRazorpayOneTimeOptions,
@@ -32,6 +33,7 @@ interface TrialVerificationModalProps {
   onClose: () => void;
   tier: 'starter' | 'growth' | 'pro';
   billingCycle: 'monthly' | 'annual';
+  currency?: 'USD' | 'INR';
   planEdition?: PlanEdition;
   isFoundingOffer?: boolean;
   onSuccess: (result: {
@@ -51,6 +53,7 @@ export const TrialVerificationModal: React.FC<TrialVerificationModalProps> = ({
   onClose,
   tier,
   billingCycle,
+  currency = 'USD',
   planEdition,
   isFoundingOffer = false,
   onSuccess,
@@ -76,8 +79,14 @@ export const TrialVerificationModal: React.FC<TrialVerificationModalProps> = ({
   } | null>(null);
   const [exchangeRate, setExchangeRate] = useState<number>(86.85);
   const [displayRate, setDisplayRate] = useState<string>('1 USD = ₹86.85');
-  // Preserve $1 USD as default currency for recurring card Autopay
-  const [paymentCurrency, setPaymentCurrency] = useState<'USD' | 'INR'>('USD');
+  // Sync payment currency from parent PricingView selection whenever modal opens
+  const [paymentCurrency, setPaymentCurrency] = useState<'USD' | 'INR'>(currency);
+
+  React.useEffect(() => {
+    if (isOpen) {
+      setPaymentCurrency(currency);
+    }
+  }, [isOpen, currency]);
 
   React.useEffect(() => {
     apiService.fetchExchangeRate().then(res => {
@@ -91,9 +100,15 @@ export const TrialVerificationModal: React.FC<TrialVerificationModalProps> = ({
   if (!isOpen) return null;
 
   const authoritativePlan = getAuthoritativePlan(tier, resolvedEdition);
-  const planUsd = billingCycle === 'annual' ? authoritativePlan.annualTotalPrice : authoritativePlan.monthlyPrice;
-  const estimatedInr = Math.round(planUsd * exchangeRate);
-  const authoritativePrice = billingCycle === 'annual'
+  const isInrSelected = paymentCurrency === 'INR';
+  const authoritativePrice = isInrSelected
+    ? (billingCycle === 'annual'
+        ? authoritativePlan.formattedAnnualInr
+        : authoritativePlan.formattedMonthlyInr)
+    : (billingCycle === 'annual'
+        ? authoritativePlan.formattedAnnual
+        : authoritativePlan.formattedMonthly);
+  const authoritativeUsdPrice = billingCycle === 'annual'
     ? authoritativePlan.formattedAnnual
     : authoritativePlan.formattedMonthly;
 
@@ -105,15 +120,14 @@ export const TrialVerificationModal: React.FC<TrialVerificationModalProps> = ({
   });
 
   const verificationInr = Math.round(1.0 * exchangeRate);
-  const isInrSelected = paymentCurrency === 'INR';
   const activeDisclosure = isInrSelected
-    ? ONE_TIME_PAYMENT_DISCLOSURE
+    ? `${ONE_TIME_PAYMENT_DISCLOSURE} ${INR_FIXED_PAYMENT_DISCLOSURE}`
     : USD_RECURRING_CARD_DISCLOSURE;
 
   const ctaLabel = isInrSelected
-    ? `Pay ₹${verificationInr} ($1 USD eq.) & Verify`
+    ? `Pay ₹${verificationInr} ($1 USD eq.) & Verify Card`
     : billingCycle === 'annual'
-    ? 'Authorize $1 USD Card & Start Annual Trial'
+    ? 'Authorize $1 USD Card & Activate Annual Autopay'
     : 'Authorize $1 USD Card & Enable Autopay';
 
   const handleVerifyResponse = async (response: {
@@ -377,11 +391,11 @@ export const TrialVerificationModal: React.FC<TrialVerificationModalProps> = ({
 
           <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-white/15 text-blue-100 mb-2">
             <Sparkles className="w-3.5 h-3.5 text-amber-300" />
-            <span>14-Day Trial · $1.00 USD Card &amp; Autopay Verification</span>
+            <span>Optional Paid Billing Setup · No Card Required to Start Trial</span>
           </div>
 
           <h2 className="text-xl font-bold tracking-tight">
-            Verify &amp; Start Your {authoritativePlan.name} Trial
+            Activate Billing for {authoritativePlan.name}
           </h2>
           <p className="text-xs text-blue-100 mt-1">
             {authoritativePlan.name} ({editionLabel}) · {billingCycle === 'annual' ? 'Annual Billing' : 'Monthly Recurring'} · {authoritativePrice}
@@ -529,12 +543,12 @@ export const TrialVerificationModal: React.FC<TrialVerificationModalProps> = ({
               <span className="font-semibold text-gray-800">{futureBillingDate}</span>
             </div>
             <div className="flex items-center justify-between">
-              <span>Recurring charge after day 14:</span>
+              <span>{isInrSelected ? 'Published fixed INR plan price:' : 'Recurring charge after day 14:'}</span>
               <span className="font-semibold text-gray-800 text-right">
                 {authoritativePrice} ({billingCycle === 'annual' ? 'Annual' : 'Monthly'})
                 {isInrSelected && (
                   <span className="block text-[10px] font-normal text-gray-500">
-                    ≈ ₹{estimatedInr.toLocaleString('en-IN')}/{billingCycle === 'annual' ? 'yr' : 'mo'}
+                    One-time INR checkout does not set up automatic USD charges
                   </span>
                 )}
               </span>
@@ -577,8 +591,8 @@ export const TrialVerificationModal: React.FC<TrialVerificationModalProps> = ({
               />
               <span className="leading-relaxed">
                 {isInrSelected
-                  ? `I agree to pay ₹${verificationInr} INR ($1.00 USD eq.) today as a one-time trial verification and understand recurring USD Autopay is not established by an INR one-time payment.`
-                  : `I explicitly authorize Churnveda via Razorpay to charge $1.00 USD today for card verification and set up recurring Autopay billing for ${authoritativePrice} starting ${futureBillingDate} until I cancel in Billing Settings.`}
+                  ? `I agree to pay ₹${verificationInr} INR ($1.00 USD eq.) today as an optional one-time verification and understand recurring USD Autopay is not established by an INR one-time payment.`
+                  : `I explicitly authorize Churnveda via Razorpay to charge $1.00 USD today for card verification and set up recurring Autopay billing for ${authoritativeUsdPrice} starting ${futureBillingDate} until I cancel in Billing Settings.`}
               </span>
             </label>
           </div>

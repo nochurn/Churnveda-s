@@ -36,7 +36,7 @@ export const SecurityTermsView: React.FC<SecurityTermsViewProps> = ({ onNavigate
       `CHURNVEDA - SECURITY & ARCHITECTURE WHITE PAPER\n` +
       `Platform: Churnveda AI Retention Employee\n` +
       `Data Processing Role: B2B SaaS Data Processor\n` +
-      `Hosting: Tier-4 Cloud Infrastructure (PostgreSQL & Google Cloud Run)\n` +
+      `Hosting: Cloud Infrastructure (Google Cloud Run & Firebase Firestore)\n` +
       `Encryption: AES-256 at Rest, TLS 1.3 In-Transit\n` +
       `AI Processing: Google Gemini API (Enterprise Non-Training Agreement)\n` +
       `Access Controls: Strict Tenant Isolation & Multi-Factor Authentication\n` +
@@ -52,7 +52,7 @@ export const SecurityTermsView: React.FC<SecurityTermsViewProps> = ({ onNavigate
   const faqs = [
     {
       q: 'Where is customer data physically stored?',
-      a: 'All database records and telemetry logs reside in Tier-4 cloud infrastructure with encrypted PostgreSQL databases. All customer accounts are strictly isolated by workspace ID with row-level tenant barriers.'
+      a: 'Application data is hosted on managed cloud infrastructure (Google Cloud Run and Firebase Firestore) with encrypted connections and strict workspace-level tenant isolation.'
     },
     {
       q: 'Who at Churnveda has access to my customer data?',
@@ -87,16 +87,6 @@ export const SecurityTermsView: React.FC<SecurityTermsViewProps> = ({ onNavigate
       </div>
 
       <div className="bg-white rounded-2xl border border-gray-200 shadow-xs p-6 sm:p-10 space-y-8">
-        {/* Notice banner */}
-        <aside aria-label="Legal draft notice" className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-amber-900 text-xs flex items-start gap-2.5">
-          <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
-          <div className="space-y-0.5">
-            <span className="font-bold">Draft Notice:</span>
-            <p className="text-[11px] text-amber-800">
-              Draft: review with a lawyer before launch. This document describes the actual operational architecture of Churnveda as a B2B SaaS data processor.
-            </p>
-          </div>
-        </aside>
 
         {/* Header */}
         <div className="border-b border-gray-200 pb-6">
@@ -118,9 +108,9 @@ export const SecurityTermsView: React.FC<SecurityTermsViewProps> = ({ onNavigate
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
             <div className="p-3.5 bg-gray-50 border border-gray-200 rounded-xl space-y-1.5 text-xs">
-              <span className="font-bold text-gray-900 block">Tier-4 Cloud Infrastructure</span>
+              <span className="font-bold text-gray-900 block">Managed Cloud Infrastructure</span>
               <p className="text-gray-600 text-[11px] leading-relaxed">
-                Hosted in isolated VPC containers with automated health monitoring and managed PostgreSQL database replicas.
+                Hosted on Google Cloud Run and Firebase Firestore with workspace-scoped authorization and security rules.
               </p>
             </div>
 
@@ -181,8 +171,8 @@ export const SecurityTermsView: React.FC<SecurityTermsViewProps> = ({ onNavigate
               <span className="text-[10px] text-blue-800 font-medium">Encryption in Transit</span>
             </div>
             <div className="p-3 bg-blue-50/60 border border-blue-200 rounded-xl">
-              <span className="block text-xs font-bold text-blue-950">GDPR Ready</span>
-              <span className="text-[10px] text-blue-800 font-medium">Article 28 DPA & SCCs</span>
+              <span className="block text-xs font-bold text-blue-950">DPA Available</span>
+              <span className="text-[10px] text-blue-800 font-medium">Data Processing Terms</span>
             </div>
             <div className="p-3 bg-blue-50/60 border border-blue-200 rounded-xl">
               <span className="block text-xs font-bold text-blue-950">PCI-DSS Level 1</span>
@@ -227,11 +217,11 @@ export const SecurityTermsView: React.FC<SecurityTermsViewProps> = ({ onNavigate
         <section className="space-y-4 border-t border-gray-100 pt-8">
           <div className="flex items-center gap-2">
             <AlertTriangle className="w-5 h-5 text-amber-600" aria-hidden="true" />
-            <h2 className="text-lg font-bold text-gray-900">4. Written Data Breach Response &amp; Notification Plan (Draft — Review with a Lawyer)</h2>
+            <h2 className="text-lg font-bold text-gray-900">4. Data Breach Response &amp; Notification Plan</h2>
           </div>
           <div className="p-4 bg-gray-50 border border-gray-200 rounded-xl text-xs text-gray-700 space-y-2.5 leading-relaxed">
             <p>
-              <strong>Incident Lead &amp; Decision Authority:</strong> <em>[FILL IN: Founder / Data Protection Lead, sharatbuchanalli4@gmail.com]</em> is responsible for triaging security incidents, revoking compromised keys/sessions, and authorizing regulatory notifications.
+              <strong>Security Incident Contact:</strong> <a href="mailto:sharatbuchanalli4@gmail.com" className="text-blue-900 underline">sharatbuchanalli4@gmail.com</a> (designated Data Protection Lead name pending founder confirmation) handles triage, key/session revocation, and regulatory notifications.
             </p>
             <ul className="list-disc pl-5 space-y-1">
               <li><strong>Step 1 — Containment (0–4 hours):</strong> Revoke affected API secrets, invalidate active sessions, isolate affected workspace records, and preserve immutable audit logs.</li>

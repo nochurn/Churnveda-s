@@ -193,14 +193,16 @@ export const Navbar: React.FC<NavbarProps> = ({
 
       {/* Right Actions & Status */}
       <div className="flex items-center gap-2 sm:gap-3">
-        {/* Quick Action Queue CTA */}
-        <button
-          onClick={() => onNavigate('action-queue')}
-          className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 rounded-lg text-xs font-bold transition-colors cursor-pointer"
-        >
-          <span className="w-2 h-2 rounded-full bg-red-600" />
-          <span>Action Queue</span>
-        </button>
+        {/* Quick Action Queue CTA (authenticated users only) */}
+        {currentUser && (
+          <button
+            onClick={() => onNavigate('action-queue')}
+            className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 rounded-lg text-xs font-bold transition-colors cursor-pointer"
+          >
+            <span className="w-2 h-2 rounded-full bg-red-600" />
+            <span>Action Queue</span>
+          </button>
+        )}
 
         {/* 14-Day Free Trial Remaining / Trial Expired Badge */}
         {currentUser && isTrialing && !isTrialExpired && (

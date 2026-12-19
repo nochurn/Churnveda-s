@@ -295,7 +295,7 @@ export function generateRoiPdfReport(options: PdfReportOptions): void {
   doc.setFontSize(7);
   doc.setTextColor(textMuted[0], textMuted[1], textMuted[2]);
   doc.text(
-    'CONFIDENTIAL • Churnveda Platform • SOC 2 Type II Certified • 256-Bit Encrypted Data Governance',
+    'CONFIDENTIAL • Churnveda Platform • Encrypted Data Governance (AES-256 at rest, TLS 1.3 in transit)',
     14,
     footerY
   );

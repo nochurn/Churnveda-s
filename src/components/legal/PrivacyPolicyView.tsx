@@ -41,22 +41,11 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onNavigate
 
       {/* Main Container */}
       <div className="bg-white rounded-2xl border border-gray-200 shadow-xs p-6 sm:p-10 space-y-8">
-        {/* Notice banner */}
-        <aside aria-label="Legal draft notice" className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-amber-900 text-xs flex items-start gap-2.5">
-          <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
-          <div className="space-y-0.5">
-            <span className="font-bold">Draft Notice:</span>
-            <p className="text-[11px] text-amber-800">
-              Draft: review with a lawyer before launch. This document describes the actual operational architecture of Churnveda as a B2B SaaS data processor.
-            </p>
-          </div>
-        </aside>
-
         {/* Header */}
         <div className="border-b border-gray-200 pb-6">
           <div className="inline-flex items-center gap-2 px-3 py-1 bg-blue-50 text-blue-900 rounded-full text-xs font-bold mb-3">
             <Shield className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>GDPR & CCPA Compliant Privacy Policy</span>
+            <span>Privacy Policy &amp; Data Protection Disclosures</span>
           </div>
           <h1 className="text-3xl font-extrabold text-gray-900 tracking-tight">Churnveda Privacy Policy</h1>
           <p className="text-sm text-gray-600 mt-2 leading-relaxed">
@@ -140,7 +129,7 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onNavigate
             </p>
             <ul className="list-disc pl-5 space-y-1 text-gray-700">
               <li><strong>Zero Foundation Model Training:</strong> Your uploaded customer telemetry is processed under enterprise non-training commitments. Google does not use customer inputs or generated retention drafts to train foundation models.</li>
-              <li><strong>Subprocessor Location:</strong> Google Cloud Platform infrastructure with SOC 2, ISO 27001, and HIPAA compliance attestations.</li>
+              <li><strong>Subprocessor Infrastructure:</strong> Hosted on Google Cloud Platform &amp; Firebase Firestore infrastructure. Churnveda itself does not claim SOC 2, ISO 27001, or HIPAA certification.</li>
               <li><strong>Human in the Loop:</strong> The AI only generates suggested drafts. No message is dispatched without manual review and human approval.</li>
             </ul>
           </div>
@@ -187,7 +176,7 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onNavigate
                   <td className="p-3 font-bold text-gray-900">Resend (Email API)</td>
                   <td className="p-3">Recipient email, approved email body</td>
                   <td className="p-3">Retention check-in emails</td>
-                  <td className="p-3 text-emerald-800 font-medium">SOC 2 compliant infrastructure</td>
+                  <td className="p-3 text-emerald-800 font-medium">Encrypted TLS email delivery</td>
                 </tr>
               </tbody>
             </table>
@@ -227,7 +216,7 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onNavigate
               <strong>We Do Not Sell or Share Personal Data (US CCPA/CPRA):</strong> Churnveda does not sell personal information for monetary value or share personal data for cross-context behavioral advertising.
             </p>
             <p>
-              <strong>EU/UK GDPR &amp; India DPDP Act:</strong> Users in the EEA/UK and Data Principals in India may exercise rights to access, correction, erasure, grievance redressal, and consent withdrawal by contacting our Privacy / Grievance Contact below or using self-serve settings. <em>[ASK A LAWYER: Confirm cross-border transfer SCCs, EU/UK Article 27 representative requirement, and India DPDP Grievance Officer details before launch.]</em>
+              <strong>EU/UK GDPR &amp; India DPDP Act:</strong> Users in the EEA/UK and Data Principals in India may exercise rights to access, correction, erasure, grievance redressal, and consent withdrawal by contacting our Privacy Contact below or using self-serve settings. Formal cross-border transfer documentation, EU/UK representative applicability, and statutory Grievance Officer appointments remain pending founder legal input.
             </p>
           </div>
         </section>
@@ -236,12 +225,12 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onNavigate
         <section className="space-y-3 border-t border-gray-100 pt-6">
           <div className="flex items-center gap-2">
             <Building className="w-5 h-5 text-blue-900" aria-hidden="true" />
-            <h2 className="text-lg font-bold text-gray-900">Business Information, Grievance Officer &amp; Contact</h2>
+            <h2 className="text-lg font-bold text-gray-900">Business Information, Grievance Contact &amp; Support</h2>
           </div>
           <div className="p-4 bg-gray-50 border border-gray-200 rounded-xl text-xs space-y-1.5 text-gray-700">
-            <p><strong>Operating Entity:</strong> Churnveda — <em>[FILL IN / ASK A LAWYER: Registered legal business entity name &amp; incorporation status]</em></p>
-            <p><strong>Physical Mailing Address (CAN-SPAM / Statutory):</strong> <em>[FILL IN: Registered street address, city, state/postal code, country — also set <code>POSTAL_ADDRESS</code> env var]</em></p>
-            <p><strong>Privacy &amp; Grievance Contact:</strong> <a href="mailto:sharatbuchanalli4@gmail.com" className="text-blue-900 underline">sharatbuchanalli4@gmail.com</a> <em>[FILL IN: Dedicated Privacy / Grievance Officer name]</em></p>
+            <p><strong>Operating Entity:</strong> Churnveda is currently not registered as an incorporated company. Legal entity registration details are pending founder confirmation.</p>
+            <p><strong>Physical Mailing Address:</strong> Not yet published (pending founder input; configurable via environment variable).</p>
+            <p><strong>Privacy &amp; Grievance Contact:</strong> <a href="mailto:sharatbuchanalli4@gmail.com" className="text-blue-900 underline">sharatbuchanalli4@gmail.com</a> (designated Grievance Officer name pending founder input)</p>
             <p><strong>Direct Support Phone:</strong> <a href="tel:+919620262041" className="text-blue-900 underline">+91 96202 62041</a></p>
           </div>
         </section>

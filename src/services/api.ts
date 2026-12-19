@@ -1570,6 +1570,7 @@ export async function fetchExchangeRate(): Promise<{
 export async function createRazorpayOrder(payload: {
   plan: string;
   billingCycle: string;
+  currency?: 'USD' | 'INR';
   customerName?: string;
   customerEmail?: string;
   isFoundingOffer?: boolean;
@@ -1579,7 +1580,10 @@ export async function createRazorpayOrder(payload: {
   orderId: string;
   amount: number;
   amountInr: number;
+  amountPaise?: number;
   amountUsd?: number;
+  amountCents?: number;
+  pricingSource?: string;
   exchangeRate?: number;
   displayExchangeRate?: string;
   exchangeRateNotice?: string;
@@ -1591,6 +1595,7 @@ export async function createRazorpayOrder(payload: {
   planName?: string;
   billingCycle: string;
   formattedUsd?: string;
+  checkoutLabel?: string;
   error?: string;
 }> {
   const res = await apiFetch('/api/razorpay/create-order', {

@@ -16,6 +16,7 @@ import {
   Activity
 } from 'lucide-react';
 import { authService } from '../services/authService';
+import { getPlanPricing } from '../config/pricing';
 
 interface SidebarProps {
   activeView: string;
@@ -35,12 +36,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenPricing
 }) => {
   const user = authService.getCurrentUser();
-  const isTrialExpired = user?.billingStatus === 'trial_expired' || Boolean(user?.trialEndDate && new Date(user.trialEndDate).getTime() <= Date.now() && user.billingStatus !== 'active');
-  const isActive = user?.billingStatus === 'active';
-  const isTrialing = !isActive && !isTrialExpired;
+  if (!user) return null;
+
+  const isTrialExpired = user.billingStatus === 'trial_expired' || Boolean(user.trialEndDate && new Date(user.trialEndDate).getTime() <= Date.now() && user.billingStatus !== 'active');
+  const isActive = user.billingStatus === 'active';
+  const defaultPlanPrice = getPlanPricing(user.selectedPlan || user.plan || 'growth', user.planEdition).monthly.amountUsd;
 
   let daysRemaining = 14;
-  if (user?.trialEndDate) {
+  if (user.trialEndDate) {
     const diff = new Date(user.trialEndDate).getTime() - Date.now();
     daysRemaining = Math.max(0, Math.ceil(diff / (1000 * 60 * 60 * 24)));
   }
@@ -171,7 +174,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               {isTrialExpired ? 'Trial Expired' : isActive ? 'Active Plan' : '14-Day Free Trial'}
             </span>
             <span className="text-xs font-bold text-gray-900">
-              {isTrialExpired ? 'Expired' : isActive ? `$${user?.planPrice || 149}/mo` : `${daysRemaining} days left`}
+              {isTrialExpired ? 'Expired' : isActive ? `$${user.planPrice || defaultPlanPrice}/mo` : `${daysRemaining} days left`}
             </span>
           </div>
 

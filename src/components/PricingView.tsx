@@ -19,10 +19,11 @@ import {
   Building2,
   Wallet
 } from 'lucide-react';
-import { authService } from '../services/authService';
+import { authService, validatePasswordRequirements } from '../services/authService';
 import { apiService } from '../services/api';
 import { TrialVerificationModal } from './TrialVerificationModal';
 import {
+  INR_FIXED_PAYMENT_DISCLOSURE,
   ONE_TIME_PAYMENT_DISCLOSURE,
   RECURRING_MANDATE_DISCLOSURE,
   buildRazorpayOneTimeOptions,
@@ -32,9 +33,11 @@ import {
 import { ensureRazorpaySdk } from '../services/razorpaySdk';
 
 import {
+  EDITION_PRICING,
   FOUNDING_OFFER_CONFIG,
   FoundingOfferPlan,
   PlanEdition,
+  TRIAL_CONFIG,
   getEditionLabel,
   getEditionMarketing,
   getEditionPlanFeatures,
@@ -143,6 +146,8 @@ export const PricingView: React.FC<PricingViewProps> = ({
   const [email, setEmail] = useState('');
   const [company, setCompany] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [inlineFormError, setInlineFormError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [salesNotes, setSalesNotes] = useState('');
   const [salesConsent, setSalesConsent] = useState(false);
@@ -191,12 +196,25 @@ export const PricingView: React.FC<PricingViewProps> = ({
   // Active tier object based on current selectedPlan and active edition
   const activeTier = pricingTiersConfig.find((t) => t.id === selectedPlan) || pricingTiersConfig[1];
 
-  // Active price in dollars (for charge / query params)
-  const activeChargePrice = isAnnual ? activeTier.annualTotalPrice : activeTier.monthlyPrice;
+  // Active price in selected currency (for charge / query params)
+  const activeChargePrice = currency === 'INR'
+    ? (isAnnual ? activeTier.annualTotalPriceInr : activeTier.monthlyPriceInr)
+    : (isAnnual ? activeTier.annualTotalPrice : activeTier.monthlyPrice);
+  const activeFormattedPrice = currency === 'INR'
+    ? (isAnnual
+        ? `₹${activeTier.annualTotalPriceInr.toLocaleString('en-IN')}/year`
+        : `₹${activeTier.monthlyPriceInr.toLocaleString('en-IN')}/month`)
+    : (isAnnual
+        ? `$${activeTier.annualTotalPrice.toLocaleString('en-US')}/year`
+        : `$${activeTier.monthlyPrice.toLocaleString('en-US')}/month`);
 
-  // Dedicated $1 Verification checkout launcher
+  // Optional billing verification checkout launcher (never required for initial 14-day signup)
   const handleStartTrialVerification = (planId: 'starter' | 'growth' | 'pro') => {
     setSelectedPlan(planId);
+    if (!authService.isAuthenticated() && !authService.getCurrentUser()) {
+      handleRedirectToSignup(planId);
+      return;
+    }
     setVerificationTier(planId);
     setVerificationModalOpen(true);
     if (onSelectPlan) {
@@ -218,7 +236,9 @@ export const PricingView: React.FC<PricingViewProps> = ({
     }
 
     const tier = pricingTiersConfig.find((t) => t.id === planId) || pricingTiersConfig[1];
-    const priceVal = isAnnual ? tier.annualTotalPrice : tier.monthlyPrice;
+    const priceVal = currency === 'INR'
+      ? (isAnnual ? tier.annualTotalPriceInr : tier.monthlyPriceInr)
+      : (isAnnual ? tier.annualTotalPrice : tier.monthlyPrice);
     const billingVal = isAnnual ? 'annual' : 'monthly';
 
     // Auto-fill hidden input fields in DOM immediately
@@ -240,23 +260,28 @@ export const PricingView: React.FC<PricingViewProps> = ({
     }
   };
 
-  // Direct redirection to /signup?plan=...&price=...
-  const handleRedirectToSignup = () => {
-    const effectiveEdition: PlanEdition = selectedPlan === 'pro' ? 'standard' : offerMode;
-    const priceVal = isAnnual ? activeTier.annualTotalPrice : activeTier.monthlyPrice;
+  // Direct redirection to /signup?plan=...&price=...&billing=...&edition=...&currency=...
+  const handleRedirectToSignup = (overridePlanId?: string) => {
+    const targetPlanId = overridePlanId || selectedPlan;
+    const targetTier = pricingTiersConfig.find((t) => t.id === targetPlanId) || activeTier;
+    const effectiveEdition: PlanEdition = offerMode;
+    const priceVal = currency === 'INR'
+      ? (isAnnual ? targetTier.annualTotalPriceInr : targetTier.monthlyPriceInr)
+      : (isAnnual ? targetTier.annualTotalPrice : targetTier.monthlyPrice);
     const billingVal = isAnnual ? 'annual' : 'monthly';
     const isPlanFounding = effectiveEdition === 'founding';
     const queryParams: Record<string, string> = {
-      plan: selectedPlan,
+      plan: targetPlanId,
       price: String(priceVal),
       billing: billingVal,
       edition: effectiveEdition,
+      currency,
       ...(isPlanFounding ? { offer: 'founding' } : {})
     };
     if (onNavigate) {
       onNavigate('signup', queryParams);
     } else {
-      window.location.hash = `#signup?plan=${selectedPlan}&price=${priceVal}&billing=${billingVal}&edition=${effectiveEdition}${isPlanFounding ? '&offer=founding' : ''}`;
+      window.location.hash = `#signup?plan=${targetPlanId}&price=${priceVal}&billing=${billingVal}&edition=${effectiveEdition}&currency=${currency}${isPlanFounding ? '&offer=founding' : ''}`;
     }
   };
 
@@ -284,10 +309,11 @@ export const PricingView: React.FC<PricingViewProps> = ({
       if (onShowToast) onShowToast('Connecting to Razorpay payment gateway...', 'info');
 
       if (selectedCycle === 'annual') {
-        // Annual billing uses the One-Time Order Checkout Flow (UPI, Cards, Netbanking, Wallets)
+        // Annual billing uses the One-Time Order Checkout Flow in the selected currency
         const orderRes = await apiService.createRazorpayOrder({
           plan: planId,
           billingCycle: 'annual',
+          currency,
           customerName,
           customerEmail,
           isFoundingOffer: isFoundingEligible,
@@ -448,41 +474,62 @@ export const PricingView: React.FC<PricingViewProps> = ({
   };
 
   // Submit inline signup form
-  const handleInlineSignupSubmit = (e: React.FormEvent) => {
+  const handleInlineSignupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !email.trim() || !company.trim() || !password.trim()) {
-      if (onShowToast) onShowToast('Please fill in all required fields.', 'error');
+    setInlineFormError(null);
+    if (!name.trim() || !email.trim() || !company.trim() || !password) {
+      const msg = 'Please fill in all required fields.';
+      setInlineFormError(msg);
+      if (onShowToast) onShowToast(msg, 'error');
+      return;
+    }
+    const pwdCheck = validatePasswordRequirements(password);
+    if (!pwdCheck.isValid) {
+      const msg = 'Password must be at least 8 characters with 1 uppercase letter, 1 lowercase letter, 1 number, and 1 special character.';
+      setInlineFormError(msg);
+      if (onShowToast) onShowToast(msg, 'error');
+      return;
+    }
+    if (password !== confirmPassword) {
+      const msg = 'Passwords do not match. Please re-enter.';
+      setInlineFormError(msg);
+      if (onShowToast) onShowToast(msg, 'error');
       return;
     }
     if (!inlineConsent) {
-      if (onShowToast) onShowToast('Please agree to the Terms of Service and Privacy Policy to continue.', 'error');
+      const msg = 'Please agree to the Terms of Service and Privacy Policy to continue.';
+      setInlineFormError(msg);
+      if (onShowToast) onShowToast(msg, 'error');
       return;
     }
 
     setIsSubmitting(true);
-    setTimeout(async () => {
+    try {
       const res = await authService.signup({
-        name,
-        email,
-        company,
+        name: name.trim(),
+        email: email.trim(),
+        company: company.trim(),
         password,
+        confirmPassword,
         plan: selectedPlan,
         planEdition: offerMode,
         billingCycle: isAnnual ? 'annual' : 'monthly'
       });
-      setIsSubmitting(false);
 
       if (res.success) {
         if (onShowToast) {
-          onShowToast(`Account created for ${activeTier.name} Plan! Check your email to verify.`, 'success');
+          onShowToast(`Account created for ${activeTier.name} Plan! Your 14-day free trial has started.`, 'success');
         }
         if (onNavigate) {
-          onNavigate('login', { email, plan: selectedPlan, verified: 'false' });
+          onNavigate('dashboard');
         }
       } else {
+        setInlineFormError(res.message);
         if (onShowToast) onShowToast(res.message, 'error');
       }
-    }, 500);
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   // Submit Pro sales contact
@@ -655,7 +702,9 @@ export const PricingView: React.FC<PricingViewProps> = ({
               </h2>
               <p className="text-xs sm:text-sm text-blue-100/90 leading-relaxed">
                 {offerMode === 'founding' && canSelectFounding
-                  ? 'Best for early supporters who want founding-member pricing. Starter at $19/mo ($190/yr) and Growth at $59/mo ($590/yr); upgrade to Standard anytime for higher limits.'
+                  ? currency === 'INR'
+                    ? `Best for early supporters who want founding-member pricing. Starter at ₹${EDITION_PRICING.founding.starter.monthly.amountInr.toLocaleString('en-IN')}/mo (₹${EDITION_PRICING.founding.starter.annual.totalAmountInr.toLocaleString('en-IN')}/yr) and Growth at ₹${EDITION_PRICING.founding.growth.monthly.amountInr.toLocaleString('en-IN')}/mo (₹${EDITION_PRICING.founding.growth.annual.totalAmountInr.toLocaleString('en-IN')}/yr); upgrade to Standard anytime for higher limits.`
+                    : `Best for early supporters who want founding-member pricing. Starter at $${EDITION_PRICING.founding.starter.monthly.amountUsd}/mo ($${EDITION_PRICING.founding.starter.annual.totalAmountUsd}/yr) and Growth at $${EDITION_PRICING.founding.growth.monthly.amountUsd}/mo ($${EDITION_PRICING.founding.growth.annual.totalAmountUsd}/yr); upgrade to Standard anytime for higher limits.`
                   : 'Best for businesses that need higher limits and more retention capacity — up to 2.5× customer monitoring, automated daily retention briefs, expanded messaging quotas, and API access.'}
               </p>
             </div>
@@ -700,7 +749,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 max-w-6xl mx-auto items-stretch px-2 sm:px-4">
         {pricingTiersConfig.map((tier) => {
           const isSelected = selectedPlan === tier.id;
-          const cardEdition: PlanEdition = tier.id === 'pro' ? 'standard' : offerMode;
+          const cardEdition: PlanEdition = offerMode;
           const editionLimits = getPlanLimits(tier.id, cardEdition);
           const dynamicFeatures = getEditionPlanFeatures(tier.id, cardEdition);
           const dynamicCapacityLabel =
@@ -817,7 +866,9 @@ export const PricingView: React.FC<PricingViewProps> = ({
                     </span>
                   ) : cardEdition === 'founding' && tier.foundingOffer.monthlySavingsUsd > 0 ? (
                     <span className="inline-flex items-center text-[11px] font-bold text-blue-900 bg-blue-50 border border-blue-200 px-2.5 py-0.5 rounded-full">
-                      Exclusive Early Customer Pricing · Save ${tier.foundingOffer.monthlySavingsUsd}/mo
+                      {currency === 'INR'
+                        ? `Exclusive Early Customer Pricing · Save ₹${(EDITION_PRICING.standard[tier.id].monthly.amountInr - EDITION_PRICING.founding[tier.id].monthly.amountInr).toLocaleString('en-IN')}/mo`
+                        : `Exclusive Early Customer Pricing · Save $${tier.foundingOffer.monthlySavingsUsd}/mo`}
                     </span>
                   ) : (
                     <span className="inline-flex items-center text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full">
@@ -876,19 +927,21 @@ export const PricingView: React.FC<PricingViewProps> = ({
                       <span>Contact Sales</span>
                     </>
                   ) : isAnnual ? (
-                    <span>Start Annual Trial ({getEditionLabel(offerMode)})</span>
+                    <span>Start 14-Day Free Trial (Annual · {getEditionLabel(offerMode)})</span>
                   ) : (
-                    <span>Start {getEditionLabel(offerMode)} Trial ($1 USD)</span>
+                    <span>Start 14-Day Free Trial ({getEditionLabel(offerMode)})</span>
                   )}
                 </button>
 
                 <div className="text-[10px] text-center text-gray-500 mt-2 font-medium">
                   {tier.id === 'pro'
                     ? 'Custom contracts • Dedicated onboarding • SLA'
-                    : '$1.00 USD card verification & Autopay • 14-day free trial • Cancel anytime'}
+                    : 'No credit card required at signup • 14-day free trial • Cancel anytime'}
                 </div>
                 <div className="text-[10px] text-center text-gray-500 mt-1">
-                  {isAnnual ? ONE_TIME_PAYMENT_DISCLOSURE : RECURRING_MANDATE_DISCLOSURE}
+                  {isAnnual
+                    ? (currency === 'INR' ? INR_FIXED_PAYMENT_DISCLOSURE : ONE_TIME_PAYMENT_DISCLOSURE)
+                    : RECURRING_MANDATE_DISCLOSURE}
                 </div>
               </div>
             </div>
@@ -921,7 +974,9 @@ export const PricingView: React.FC<PricingViewProps> = ({
                     : 'text-gray-600 hover:text-gray-900'
                 }`}
               >
-                Starter ($19 vs $29/mo)
+                Starter ({currency === 'INR'
+                  ? `₹${EDITION_PRICING.founding.starter.monthly.amountInr.toLocaleString('en-IN')} vs ₹${EDITION_PRICING.standard.starter.monthly.amountInr.toLocaleString('en-IN')}/mo`
+                  : `$${EDITION_PRICING.founding.starter.monthly.amountUsd} vs $${EDITION_PRICING.standard.starter.monthly.amountUsd}/mo`})
               </button>
               <button
                 type="button"
@@ -932,7 +987,9 @@ export const PricingView: React.FC<PricingViewProps> = ({
                     : 'text-gray-600 hover:text-gray-900'
                 }`}
               >
-                Growth ($59 vs $79/mo)
+                Growth ({currency === 'INR'
+                  ? `₹${EDITION_PRICING.founding.growth.monthly.amountInr.toLocaleString('en-IN')} vs ₹${EDITION_PRICING.standard.growth.monthly.amountInr.toLocaleString('en-IN')}/mo`
+                  : `$${EDITION_PRICING.founding.growth.monthly.amountUsd} vs $${EDITION_PRICING.standard.growth.monthly.amountUsd}/mo`})
               </button>
             </div>
           </div>
@@ -943,10 +1000,14 @@ export const PricingView: React.FC<PricingViewProps> = ({
                 <tr>
                   <th className="py-3.5 px-5 w-1/3">Pricing / Capability</th>
                   <th className="py-3.5 px-5 w-1/3 text-blue-950">
-                    Founding Member Edition ({comparisonTier === 'starter' ? '$19/mo' : '$59/mo'})
+                    Founding Member Edition ({currency === 'INR'
+                      ? `₹${EDITION_PRICING.founding[comparisonTier].monthly.amountInr.toLocaleString('en-IN')}/mo`
+                      : `$${EDITION_PRICING.founding[comparisonTier].monthly.amountUsd}/mo`})
                   </th>
                   <th className="py-3.5 px-5 w-1/3 text-emerald-900 bg-emerald-50/60">
-                    Standard ({comparisonTier === 'starter' ? '$29/mo' : '$79/mo'})
+                    Standard ({currency === 'INR'
+                      ? `₹${EDITION_PRICING.standard[comparisonTier].monthly.amountInr.toLocaleString('en-IN')}/mo`
+                      : `$${EDITION_PRICING.standard[comparisonTier].monthly.amountUsd}/mo`})
                   </th>
                 </tr>
               </thead>
@@ -954,19 +1015,27 @@ export const PricingView: React.FC<PricingViewProps> = ({
                 <tr className="bg-blue-50/30">
                   <td className="py-3 px-5 font-semibold text-gray-800">Monthly Price</td>
                   <td className="py-3 px-5 font-bold text-blue-950">
-                    {getPlanPricing(comparisonTier, 'founding').monthly.formatted} (Exclusive Early Offer)
+                    {currency === 'INR'
+                      ? getPlanPricing(comparisonTier, 'founding').monthly.formattedInr
+                      : getPlanPricing(comparisonTier, 'founding').monthly.formatted} (Exclusive Early Offer)
                   </td>
                   <td className="py-3 px-5 font-bold text-emerald-900 bg-emerald-50/30">
-                    {getPlanPricing(comparisonTier, 'standard').monthly.formatted} (Regular Pricing)
+                    {currency === 'INR'
+                      ? getPlanPricing(comparisonTier, 'standard').monthly.formattedInr
+                      : getPlanPricing(comparisonTier, 'standard').monthly.formatted} (Regular Pricing)
                   </td>
                 </tr>
                 <tr className="bg-blue-50/30">
-                  <td className="py-3 px-5 font-semibold text-gray-800">Annual Price (10 Months · 2 Months Free)</td>
+                  <td className="py-3 px-5 font-semibold text-gray-800">Annual Price (10 Months · 2 Months Free · ~16.7% savings)</td>
                   <td className="py-3 px-5 font-bold text-blue-950">
-                    {getPlanPricing(comparisonTier, 'founding').annual.formatted}
+                    {currency === 'INR'
+                      ? getPlanPricing(comparisonTier, 'founding').annual.formattedInr
+                      : getPlanPricing(comparisonTier, 'founding').annual.formatted}
                   </td>
                   <td className="py-3 px-5 font-bold text-emerald-900 bg-emerald-50/30">
-                    {getPlanPricing(comparisonTier, 'standard').annual.formatted}
+                    {currency === 'INR'
+                      ? getPlanPricing(comparisonTier, 'standard').annual.formattedInr
+                      : getPlanPricing(comparisonTier, 'standard').annual.formatted}
                   </td>
                 </tr>
                 {getFoundationVsStandardComparison(comparisonTier).map((row) => (
@@ -1005,22 +1074,21 @@ export const PricingView: React.FC<PricingViewProps> = ({
             <div>
               <div className="text-xs text-gray-500 font-medium">Selected Configuration</div>
               <div className="text-sm font-bold text-gray-900">
-                {activeTier.name} ({getEditionLabel(selectedPlan === 'pro' ? 'standard' : offerMode)}) —{' '}
-                {isAnnual
-                  ? `$${activeTier.annualTotalPrice.toLocaleString('en-US')} USD/year`
-                  : `$${activeTier.monthlyPrice.toLocaleString('en-US')} USD/month`}
+                {activeTier.name} ({getEditionLabel(offerMode)}) — {activeFormattedPrice}
               </div>
               <div className="text-[11px] text-gray-600 font-medium mt-0.5 flex items-center gap-2 flex-wrap">
-                <span>Billing currency: <strong className="text-blue-900">USD</strong></span>
+                <span>Billing currency: <strong className="text-blue-900">{currency}</strong></span>
                 <span className="text-gray-400">·</span>
-                <span className="text-gray-500">14-day free trial included</span>
+                <span className="text-gray-500">14-day free trial (no card required at signup)</span>
                 <span className="text-gray-400">·</span>
                 <span className="text-blue-900 font-bold bg-blue-100/70 px-2 py-0.5 rounded-full border border-blue-200">
-                  {getEditionLabel(selectedPlan === 'pro' ? 'standard' : offerMode)}
+                  {getEditionLabel(offerMode)}
                 </span>
               </div>
               <div className="text-[10px] text-blue-900/80">
-                All recurring subscriptions are billed transparently in USD ($) on a card mandate.
+                {currency === 'INR'
+                  ? INR_FIXED_PAYMENT_DISCLOSURE
+                  : 'Fixed published USD rates. Recurring billing is activated only with your explicit card mandate authorization.'}
               </div>
             </div>
           </div>
@@ -1028,22 +1096,19 @@ export const PricingView: React.FC<PricingViewProps> = ({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => handleStartTrialVerification(selectedPlan as any)}
+              onClick={() => handleRedirectToSignup()}
               className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#1E3A8A] hover:bg-blue-800 text-white text-xs font-bold rounded-lg transition-colors shadow-2xs cursor-pointer"
             >
-              <CreditCard className="w-3.5 h-3.5" />
-              <span>
-                {isAnnual
-                  ? 'Start Annual Trial ($1 USD)'
-                  : `Start ${getEditionLabel(selectedPlan === 'pro' ? 'standard' : offerMode)} ($1 USD)`}
-              </span>
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Start Free Trial ({activeFormattedPrice})</span>
             </button>
             <button
               type="button"
-              onClick={handleRedirectToSignup}
+              onClick={() => handleStartTrialVerification(selectedPlan as any)}
               className="inline-flex items-center gap-1 px-3 py-2 bg-white hover:bg-gray-50 text-gray-700 border border-gray-200 text-xs font-semibold rounded-lg transition-colors shadow-2xs cursor-pointer"
             >
-              <span>Full Signup</span>
+              <CreditCard className="w-3.5 h-3.5 text-gray-500" />
+              <span>{currentUser ? 'Activate Paid Billing' : 'Full Signup'}</span>
               <ArrowRight className="w-3.5 h-3.5 text-gray-400" />
             </button>
           </div>
@@ -1182,7 +1247,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
                   className="w-full sm:w-auto px-4 py-2.5 border border-gray-200 hover:bg-gray-50 text-gray-800 text-xs font-semibold rounded-xl transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <Calendar className="w-4 h-4 text-blue-900" />
-                  <span>Open Calendly to book instantly</span>
+                  <span>Select preferred call slot</span>
                 </button>
               </div>
             </form>
@@ -1264,13 +1329,54 @@ export const PricingView: React.FC<PricingViewProps> = ({
                       type="password"
                       required
                       value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="Min 8 chars, 1 uppercase, 1 special"
+                      onChange={(e) => {
+                        setPassword(e.target.value);
+                        if (inlineFormError) setInlineFormError(null);
+                      }}
+                      placeholder="Min 8 chars, upper, lower, num, special"
                       className="w-full pl-9 pr-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-lg text-gray-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]/20 focus:border-[#1E3A8A]"
                     />
                   </div>
                 </div>
               </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                    Confirm Password <span className="text-red-500">*</span>
+                  </label>
+                  <div className="relative">
+                    <Lock className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="password"
+                      required
+                      value={confirmPassword}
+                      onChange={(e) => {
+                        setConfirmPassword(e.target.value);
+                        if (inlineFormError) setInlineFormError(null);
+                      }}
+                      placeholder="Re-enter your password"
+                      className={`w-full pl-9 pr-3 py-2 text-xs bg-gray-50 border rounded-lg text-gray-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]/20 focus:border-[#1E3A8A] ${
+                        confirmPassword && confirmPassword !== password ? 'border-red-400 bg-red-50/20' : 'border-gray-200'
+                      }`}
+                    />
+                  </div>
+                  {confirmPassword && confirmPassword !== password && (
+                    <p className="mt-1 text-[11px] text-red-600 font-medium">Passwords do not match.</p>
+                  )}
+                </div>
+                <div className="flex items-end pb-1">
+                  <p className="text-[11px] text-gray-500 leading-snug">
+                    Password requires 8+ characters with 1 uppercase letter, 1 lowercase letter, 1 number, and 1 special character.
+                  </p>
+                </div>
+              </div>
+
+              {inlineFormError && (
+                <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 font-medium">
+                  {inlineFormError}
+                </div>
+              )}
 
               {/* Explicit Consent Checkbox (unchecked by default) */}
               <div className="pt-1">
@@ -1314,16 +1420,12 @@ export const PricingView: React.FC<PricingViewProps> = ({
 
               <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2">
                 <button
-                  type="button"
-                  onClick={() => handleStartTrialVerification(selectedPlan as any)}
-                  className="w-full sm:w-auto px-6 py-2.5 bg-[#1E3A8A] hover:bg-blue-800 text-white text-xs font-bold rounded-xl transition-all shadow-xs flex items-center justify-center gap-2 cursor-pointer"
+                  type="submit"
+                  disabled={isSubmitting}
+                  className="w-full sm:w-auto px-6 py-2.5 bg-[#1E3A8A] hover:bg-blue-800 disabled:opacity-50 text-white text-xs font-bold rounded-xl transition-all shadow-xs flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  <CreditCard className="w-4 h-4 text-emerald-300" />
-                  <span>
-                    {isAnnual
-                      ? `Start ${getEditionLabel(offerMode)} Annual ($1 USD)`
-                      : `Start ${getEditionLabel(offerMode)} Trial ($1 USD)`}
-                  </span>
+                  <Sparkles className="w-4 h-4 text-emerald-300" />
+                  <span>{isSubmitting ? 'Creating Account...' : 'Start 14-Day Free Trial (No Card Required)'}</span>
                 </button>
 
                 <button
@@ -1335,17 +1437,19 @@ export const PricingView: React.FC<PricingViewProps> = ({
                   <CreditCard className="w-4 h-4 text-cyan-300" />
                   <span>
                     {isAnnual
-                      ? 'Pay Annual via Razorpay (UPI, Cards, Netbanking, Wallets)'
+                      ? `Pay ${activeFormattedPrice} via Razorpay`
+                      : currency === 'INR'
+                      ? `Activate Billing (${activeFormattedPrice})`
                       : 'Authorize USD Card Mandate'}
                   </span>
                 </button>
 
                 <button
                   type="button"
-                  onClick={handleRedirectToSignup}
+                  onClick={() => handleRedirectToSignup()}
                   className="text-xs font-semibold text-blue-900 hover:text-blue-950 flex items-center gap-1 cursor-pointer"
                 >
-                  <span>Or use SSO</span>
+                  <span>Or use Google SSO</span>
                   <ArrowRight className="w-3.5 h-3.5" />
                 </button>
               </div>
@@ -1366,7 +1470,9 @@ export const PricingView: React.FC<PricingViewProps> = ({
                   </div>
                 )}
                 <p>
-                  {isAnnual ? ONE_TIME_PAYMENT_DISCLOSURE : RECURRING_MANDATE_DISCLOSURE}
+                  {isAnnual
+                    ? (currency === 'INR' ? INR_FIXED_PAYMENT_DISCLOSURE : ONE_TIME_PAYMENT_DISCLOSURE)
+                    : RECURRING_MANDATE_DISCLOSURE}
                 </p>
               </div>
             </form>
@@ -1392,23 +1498,33 @@ export const PricingView: React.FC<PricingViewProps> = ({
             </div>
 
             <div className="bg-blue-50 border border-blue-200 rounded-xl p-3 text-xs text-blue-950 space-y-1">
-              <div className="font-bold">Calendly Integration: Churnveda Enterprise Desk</div>
+              <div className="font-bold">Churnveda Enterprise Consultation</div>
               <div className="text-gray-600">
-                15-Minute Technical Evaluation & Custom Retention Automation Strategy
+                Live calendar booking is not connected yet. Select a preferred window below to attach it to your inquiry form, or email{' '}
+                <a href="mailto:sharatbuchanalli4@gmail.com" className="font-semibold text-[#1E3A8A] hover:underline">
+                  sharatbuchanalli4@gmail.com
+                </a>{' '}
+                directly.
               </div>
             </div>
 
             <div className="border border-gray-200 rounded-xl p-4 bg-gray-50 text-center space-y-3">
-              <div className="text-xs text-gray-600">Available time slots for this week:</div>
+              <div className="text-xs text-gray-600">Preferred consultation window (adds to inquiry notes):</div>
               <div className="grid grid-cols-2 gap-2 text-xs">
                 {['Today at 2:00 PM', 'Today at 4:30 PM', 'Tomorrow at 10:00 AM', 'Tomorrow at 1:30 PM'].map((slot, i) => (
                   <button
                     key={i}
+                    type="button"
                     onClick={() => {
-                      if (onShowToast) onShowToast(`Booked slot: ${slot}! Calendar invitation sent.`, 'success');
+                      setSalesNotes((prev) =>
+                        prev ? `${prev}\nPreferred call slot: ${slot}` : `Preferred call slot: ${slot}`
+                      );
+                      if (onShowToast) {
+                        onShowToast(`Added "${slot}" to your inquiry notes. Submit the form to request confirmation.`, 'info');
+                      }
                       setCalendlyModalOpen(false);
                     }}
-                    className="p-2 bg-white border border-gray-200 rounded-lg font-semibold text-gray-800 hover:bg-blue-50 hover:border-[#1E3A8A] transition-colors"
+                    className="p-2 bg-white border border-gray-200 rounded-lg font-semibold text-gray-800 hover:bg-blue-50 hover:border-[#1E3A8A] transition-colors cursor-pointer"
                   >
                     {slot}
                   </button>
@@ -1481,7 +1597,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
           <div className="p-3.5 bg-gray-50 rounded-xl space-y-1 border border-gray-100">
             <span className="font-bold text-gray-900">How does the 14-day free trial work?</span>
             <p className="text-gray-600 leading-relaxed">
-              Every plan includes a 14-day free trial with no credit card required at signup. You receive instant access to telemetry ingestion, Churnveda AI predictions, and automated retention playbooks.
+              {TRIAL_CONFIG.trialPolicySummary} You receive instant access to telemetry ingestion, Churnveda AI predictions, and automated retention playbooks.
             </p>
           </div>
 
@@ -1495,7 +1611,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
           <div className="p-3.5 bg-gray-50 rounded-xl space-y-1 border border-gray-100">
             <span className="font-bold text-gray-900">How does billing and plan switching work?</span>
             <p className="text-gray-600 leading-relaxed">
-              Payments are processed securely via Razorpay Subscriptions. You can upgrade or downgrade anytime; changes are prorated automatically. Annual plans save 18% compared to monthly billing.
+              Payments are processed securely via Razorpay. You can upgrade or downgrade anytime; changes are prorated automatically. {TRIAL_CONFIG.annualSavingsDisclosure}
             </p>
           </div>
 
@@ -1546,19 +1662,20 @@ export const PricingView: React.FC<PricingViewProps> = ({
         </div>
       </div>
 
-      {/* Authoritative $1 Trial Verification & Autopay Checkout Modal */}
+      {/* Optional Billing Verification & Autopay Checkout Modal */}
       <TrialVerificationModal
         isOpen={verificationModalOpen}
         onClose={() => setVerificationModalOpen(false)}
         tier={verificationTier}
         billingCycle={isAnnual ? 'annual' : 'monthly'}
+        currency={currency}
         planEdition={offerMode}
         isFoundingOffer={offerMode === 'founding'}
         onSuccess={(result) => {
           if (onShowToast) {
             onShowToast(
               result.autopay_authorized
-                ? `$1.00 USD verification & Autopay authorized! Your 14-day ${result.tier.toUpperCase()} (${getEditionLabel(offerMode)}) trial has begun.`
+                ? `${currency === 'INR' ? 'INR' : '$1.00 USD'} verification & Autopay authorized for ${result.tier.toUpperCase()} (${getEditionLabel(offerMode)}).`
                 : result.message,
               result.autopay_authorized ? 'success' : 'info'
             );

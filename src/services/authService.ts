@@ -394,6 +394,7 @@ class AuthService {
     name: string;
     email: string;
     password: string;
+    confirmPassword?: string;
     company: string;
     phone?: string;
     plan?: string;
@@ -425,7 +426,15 @@ class AuthService {
     if (!pwdCheck.isValid) {
       return {
         success: false,
-        message: 'Password must be at least 8 characters with 1 uppercase, 1 number, and 1 special character.'
+        message: 'Password must be at least 8 characters with 1 uppercase letter, 1 lowercase letter, 1 number, and 1 special character.'
+      };
+    }
+
+    // Validate password confirmation when provided
+    if (data.confirmPassword !== undefined && data.password !== data.confirmPassword) {
+      return {
+        success: false,
+        message: 'Passwords do not match.'
       };
     }
 
@@ -438,7 +447,7 @@ class AuthService {
         companyName: data.company.trim(),
         email: emailNorm,
         password: data.password,
-        confirmPassword: data.password,
+        confirmPassword: data.confirmPassword !== undefined ? data.confirmPassword : data.password,
         phone: data.phone,
         agreedToTerms: true,
         selectedPlan: rawPlan,
@@ -786,7 +795,7 @@ class AuthService {
     if (!pwdCheck.isValid) {
       return {
         success: false,
-        message: 'New password must be at least 8 characters with 1 uppercase, 1 number, and 1 special character.'
+        message: 'New password must be at least 8 characters with 1 uppercase letter, 1 lowercase letter, 1 number, and 1 special character.'
       };
     }
 

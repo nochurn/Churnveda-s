@@ -718,22 +718,37 @@ describe('Churnveda End-to-End QA, Security, Billing & Feature Audit Suite', () 
     assert.equal(verifyReplay.data.already_verified, true);
     assert.equal(verifyReplay.data.trial_ends_at, firstTrialEndsAt);
 
-    // 6. Guest INR trial order succeeds (FK workspace created cleanly)
+    // 6. Unauthenticated guest INR trial order is REJECTED (401); authenticated INR order succeeds
     const guestInrOrder = await apiJson('/api/billing/trial-verification-order', {
       method: 'POST',
       body: { tier: 'growth', billing_cycle: 'monthly', currency: 'INR', email: 'indian.founder@example.com' }
     });
-    assert.equal(guestInrOrder.status, 200);
-    assert.equal(guestInrOrder.data.currency, 'INR');
-    assert.ok(guestInrOrder.data.amount >= 5000);
+    assert.equal(guestInrOrder.status, 401);
 
-    // 7. Create Checkout Order ignores client price tampering and enforces Standard Growth = $79
+    const authInrOrder = await apiJson('/api/billing/trial-verification-order', {
+      method: 'POST',
+      token: tokenA,
+      body: { tier: 'growth', billing_cycle: 'monthly', currency: 'INR', email: 'alice.audit@example.com' }
+    });
+    assert.equal(authInrOrder.status, 200);
+    assert.equal(authInrOrder.data.currency, 'INR');
+    assert.ok(authInrOrder.data.amount >= 5000);
+
+    // 7. Unauthenticated create-order is REJECTED (401)
+    const guestCheckoutOrder = await apiJson('/api/razorpay/create-order', {
+      method: 'POST',
+      body: { plan: 'growth', billingCycle: 'monthly', currency: 'INR' }
+    });
+    assert.equal(guestCheckoutOrder.status, 401);
+
+    // 7b. Authenticated Checkout Order ignores client price tampering and enforces fixed published Standard Growth = $79 / ₹7,508
     const checkoutOrder = await apiJson('/api/razorpay/create-order', {
       method: 'POST',
       token: tokenA,
       body: {
         plan: 'growth',
         billingCycle: 'monthly',
+        currency: 'INR',
         planEdition: 'standard',
         amount: 1, // tampered client field must be ignored
         price: 1
@@ -742,6 +757,8 @@ describe('Churnveda End-to-End QA, Security, Billing & Feature Audit Suite', () 
     assert.equal(checkoutOrder.status, 200);
     assert.equal(checkoutOrder.data.amountUsd, 79);
     assert.equal(checkoutOrder.data.currency, 'INR');
+    assert.equal(checkoutOrder.data.amount, 750800);
+    assert.equal(checkoutOrder.data.pricingSource, 'fixed_published_config');
 
     const checkoutSig = hmacHex(TEST_RZP_SECRET, `${checkoutOrder.data.orderId}|pay_test_upgrade_1`);
     const verifyCheckout = await apiJson('/api/razorpay/verify-payment', {

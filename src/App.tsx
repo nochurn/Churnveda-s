@@ -130,12 +130,17 @@ function getRouteMetadata(view: string): { title: string; description: string; i
         isPrivate: true
       };
     case 'pricing':
+      return {
+        title: 'Plans & Pricing | Churnveda',
+        description: 'Transparent USD and fixed INR pricing for predictive customer retention. 14-day free trial — no credit card required at signup.',
+        isPrivate: false
+      };
     case 'billing':
     case 'settings/billing':
       return {
-        title: 'Plans & Pricing | Churnveda',
-        description: 'Transparent USD pricing for predictive customer retention. 14-day free trial included.',
-        isPrivate: false
+        title: 'Billing & Subscription | Churnveda',
+        description: 'Manage your subscription plan, trial status, payment methods, and billing history.',
+        isPrivate: true
       };
     case 'settings':
     case 'settings/security':
@@ -197,6 +202,7 @@ function getRouteMetadata(view: string): { title: string; description: string; i
       };
     case 'refund':
     case 'cancellation':
+    case 'refund-cancellation':
       return {
         title: 'Refund & Cancellation Policy | Churnveda',
         description: 'Subscription cancellation and billing refund guidelines.',
@@ -215,6 +221,7 @@ function getRouteMetadata(view: string): { title: string; description: string; i
         isPrivate: false
       };
     case 'deletion':
+    case 'data-deletion':
       return {
         title: 'Data Deletion Request | Churnveda',
         description: 'Submit an automated request for account and telemetry deletion.',
@@ -291,6 +298,12 @@ function parseRouteHash(hashString: string): { view: string; params: Record<stri
   }
   if (resolvedView === 'settings/integrations' || resolvedView === 'settings/channels') {
     resolvedView = 'integrations';
+  }
+  if (resolvedView === 'refund-cancellation' || resolvedView === 'cancellation') {
+    resolvedView = 'refund';
+  }
+  if (resolvedView === 'data-deletion') {
+    resolvedView = 'deletion';
   }
   return { view: resolvedView, params };
 }
@@ -533,6 +546,10 @@ export default function App() {
         ? 'billing_verify'
         : view === 'settings/integrations' || view === 'settings/channels'
         ? 'integrations'
+        : view === 'refund-cancellation' || view === 'cancellation'
+        ? 'refund'
+        : view === 'data-deletion'
+        ? 'deletion'
         : view;
     setActiveView(normalizedView);
     setRouteParams(params || {});
@@ -583,11 +600,17 @@ export default function App() {
     'security',
     'privacy',
     'terms',
+    'refund',
+    'cancellation',
+    'refund-cancellation',
+    'deletion',
+    'data-deletion',
     'dpa',
     'cookies',
     'acceptable-use',
     'contact',
     'help',
+    'unsubscribe',
     'success',
     'payment-success'
   ]);
@@ -989,7 +1012,9 @@ export default function App() {
     'terms',
     'refund',
     'cancellation',
+    'refund-cancellation',
     'deletion',
+    'data-deletion',
     'dpa',
     'cookies',
     'acceptable-use',
@@ -997,6 +1022,9 @@ export default function App() {
     'help',
     'unsubscribe'
   ].includes(activeView);
+
+  // Public standalone pricing view (never displays private billing dashboard or sidebar to logged-out visitors)
+  const isStandalonePricingView = activeView === 'pricing' && !currentUser;
 
   // Check if current view is a core app view
   const isCoreView = [
@@ -1070,14 +1098,14 @@ export default function App() {
         geminiReady={geminiReady}
         currentUser={currentUser}
         onLogout={handleLogout}
-        onOpenOnboarding={() => setShowOnboarding(true)}
+        onOpenOnboarding={currentUser ? () => setShowOnboarding(true) : undefined}
         activeView={activeView}
         totalCustomers={allCustomers.length}
         readyMessagesCount={retentionMessages.filter(m => m.status === 'ready').length}
       />
 
-      {/* Sample Sandbox Alert Banner — shown ONLY when sample/demo records are actually present */}
-      {allCustomers.some((c) => c.isDemo === true || c.is_demo_data === true) && !dismissDemoBanner && !isAuthView && (
+      {/* Sample Sandbox Alert Banner — shown ONLY when authenticated and sample/demo records are actually present */}
+      {currentUser && allCustomers.some((c) => c.isDemo === true || c.is_demo_data === true) && !dismissDemoBanner && !isAuthView && !isStandalonePricingView && (
         <div className="bg-gradient-to-r from-amber-50 via-orange-50 to-amber-50 border-b border-amber-200/90 px-4 py-2.5 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3 shadow-2xs">
           <div className="flex items-center gap-2">
             <span className="px-2 py-0.5 rounded-md bg-amber-200/90 font-black text-[10px] uppercase tracking-wider text-amber-950 border border-amber-300">
@@ -1205,8 +1233,21 @@ export default function App() {
         </div>
       )}
 
+      {/* 2B. PUBLIC STANDALONE PRICING VIEW (NO SIDEBAR, NO PRIVATE BILLING DATA) */}
+      {!isAuthView && !isLegalView && isStandalonePricingView && (
+        <main className="flex-1 py-8 px-4 sm:px-6 lg:px-8 max-w-7xl mx-auto w-full">
+          <PricingView
+            onSelectPlan={(id) => showToast(`Selected ${id.toUpperCase()} tier plan`)}
+            onNavigate={handleNavigate}
+            onShowToast={showToast}
+            initialPlan={routeParams.plan || 'growth'}
+            routeParams={routeParams}
+          />
+        </main>
+      )}
+
       {/* 3. CORE APP VIEWS (WITH SIDEBAR) */}
-      {!isAuthView && !isLegalView && (
+      {!isAuthView && !isLegalView && !isStandalonePricingView && (
         <div className="flex-1 flex w-full max-w-[1700px] mx-auto min-w-0">
           {/* Desktop Sidebar */}
           <div className="hidden lg:block">
@@ -1401,24 +1442,26 @@ export default function App() {
               />
             )}
 
-            {/* 6. Billing Page (Razorpay) */}
-            {(activeView === 'billing' || activeView === 'pricing' || activeView === 'settings/billing') && (
-              <div className="space-y-6">
-                <PricingView
-                  onSelectPlan={(id) => showToast(`Selected ${id.toUpperCase()} tier plan`)}
-                  onNavigate={handleNavigate}
-                  onShowToast={showToast}
-                  initialPlan={routeParams.plan || 'growth'}
-                  routeParams={routeParams}
-                />
-                <BillingSettingsView
-                  currentUser={currentUser}
-                  onNavigate={handleNavigate}
-                  onShowToast={showToast}
-                  onUpdateUser={(updated) => setCurrentUser(updated)}
-                  initialAction={routeParams.action}
-                />
-              </div>
+            {/* 6A. Pricing View (Plans & Pricing Only — never exposes private BillingSettingsView) */}
+            {activeView === 'pricing' && (
+              <PricingView
+                onSelectPlan={(id) => showToast(`Selected ${id.toUpperCase()} tier plan`)}
+                onNavigate={handleNavigate}
+                onShowToast={showToast}
+                initialPlan={routeParams.plan || 'growth'}
+                routeParams={routeParams}
+              />
+            )}
+
+            {/* 6B. Authenticated Billing & Subscription Settings Page */}
+            {(activeView === 'billing' || activeView === 'settings/billing') && currentUser && (
+              <BillingSettingsView
+                currentUser={currentUser}
+                onNavigate={handleNavigate}
+                onShowToast={showToast}
+                onUpdateUser={(updated) => setCurrentUser(updated)}
+                initialAction={routeParams.action}
+              />
             )}
 
             {/* 7. Settings Page */}

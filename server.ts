@@ -6286,8 +6286,8 @@ app.post('/api/auth/signup', authRateLimiter, async (req, res) => {
     role: newUser.role,
     plan: (normPlan.charAt(0).toUpperCase() + normPlan.slice(1)) as any,
     selectedPlan: normPlan,
-    planEdition: newUser.plan_edition || 'founding',
-    planEditionLabel: getEditionLabel(normalizePlanEdition(newUser.plan_edition)),
+    planEdition: newUser.plan_edition || 'standard',
+    planEditionLabel: getEditionLabel(normalizePlanEdition(newUser.plan_edition, 'standard')),
     autopayStatus: newUser.autopay_status || 'not_established',
     planPrice: newUser.plan_price,
     billingStatus: 'trialing',
@@ -7091,27 +7091,9 @@ export const processedWebhookEvents = new Set<string>();
 
 /**
  * Authoritative Server-Side Plan Limit Enforcement
- * Enforces Starter ($49/mo), Growth ($149/mo), Enterprise ($499/mo) limits:
- * - Customers: Starter 100 | Growth 1,000 | Enterprise Unlimited
- * - AI Employee scans: Starter 1/day | Growth 3/day | Enterprise Unlimited
- * - Customers analyzed per scan: Starter 100 | Growth 1,000 | Enterprise Unlimited
- * - Top at-risk customers: Starter Top 5 | Growth Top 10 | Enterprise Top 25
- * - AI retention messages: Starter 50/mo | Growth 500/mo | Enterprise 2,500/mo
- * - WhatsApp messages: Starter 50/mo | Growth 500/mo | Enterprise 2,500/mo
- * - Email messages: Starter 50/mo | Growth 500/mo | Enterprise 2,500/mo
- * - CSV imports: Starter 10/mo | Growth 50/mo | Enterprise Unlimited
- * - PDF imports: Starter 5/mo | Growth 25/mo | Enterprise Unlimited
- * - Customer history: Starter 90 days | Growth 365 days | Enterprise Unlimited
- * - Team members: Starter 1 | Growth 5 | Enterprise 20
- * - Workspaces: Starter 1 | Growth 3 | Enterprise 10
- * - Custom integrations: Starter 0 | Growth 2 | Enterprise 10
- * - API access: Starter No | Growth Yes | Enterprise Yes
- * - Webhooks: Starter No | Growth Yes | Enterprise Yes
- * - Advanced automation: Starter No | Growth Yes | Enterprise Yes
- * - Custom risk rules: Starter No | Growth Limited | Enterprise Yes
- * - Priority support: Starter No | Growth Yes | Enterprise Yes
- * - Dedicated onboarding: Starter No | Growth No | Enterprise Yes
- * - SLA: Starter No | Growth No | Enterprise Available
+ * Enforces EDITION_PLAN_LIMITS from src/config/pricing.ts:
+ * Standard: Starter ($29/mo) 250 cust, 150 msgs | Growth ($79/mo) 2,500 cust, 1,000 msgs | Enterprise ($349/mo) Unlimited cust, 5,000 msgs
+ * Founding: Starter ($19/mo) 100 cust, 50 msgs  | Growth ($59/mo) 1,000 cust, 500 msgs   | Enterprise ($349/mo) Unlimited cust, 2,500 msgs
  */
 export function getWorkspacePlanTier(workspaceId: string): 'starter' | 'growth' | 'pro' {
   const sub = subscriptionsDatabase.find(
@@ -7613,7 +7595,7 @@ const createSubscriptionHandler = async (req: express.Request, res: express.Resp
       planEdition ?? plan_edition ?? edition ?? (offer === 'standard' ? 'standard' : offer === 'founding' ? 'founding' : isFoundingOffer ?? is_founding_offer),
       'standard'
     );
-    const selectedEdition: PlanEdition = selectedTier === 'pro' ? 'standard' : requestedEdition;
+    const selectedEdition: PlanEdition = requestedEdition;
 
     if (consentAccepted === false) {
       return res.status(400).json({
@@ -7908,7 +7890,7 @@ app.post('/api/billing/trial-verification-order', async (req, res) => {
       planEdition ?? plan_edition ?? edition ?? (offer === 'standard' ? 'standard' : offer === 'founding' ? 'founding' : isFoundingOffer ?? is_founding_offer),
       'standard'
     );
-    const selectedEdition: PlanEdition = selectedTier === 'pro' ? 'standard' : requestedEdition;
+    const selectedEdition: PlanEdition = requestedEdition;
 
     const requestedCurrencyRaw = typeof currency === 'string' ? currency.trim().toUpperCase() : '';
     const defaultDomesticInr = process.env.ENABLE_DOMESTIC_INR_PRICING === 'true';
@@ -7937,14 +7919,18 @@ app.post('/api/billing/trial-verification-order', async (req, res) => {
     }
 
     const authUser = await resolveAuthUser(req);
-    const workspaceId = authUser
-      ? await resolveAuthorizedWorkspace(req, authUser)
-      : `ws_guest_${crypto.randomBytes(4).toString('hex')}`;
-    const userId = authUser?.id || 'usr_guest';
-    const userEmail = (authUser?.email || (typeof req.body.email === 'string' && req.body.email.trim()) || 'guest@churnveda.com').toLowerCase();
+    if (!authUser) {
+      return res.status(401).json({
+        success: false,
+        error: 'Authentication required to start billing verification.'
+      });
+    }
+    const workspaceId = await resolveAuthorizedWorkspace(req, authUser);
+    const userId = authUser.id;
+    const userEmail = authUser.email.toLowerCase();
 
     if (selectedEdition === 'founding') {
-      const eligibility = getFoundingEligibility(authUser ? workspaceId : undefined);
+      const eligibility = getFoundingEligibility(workspaceId);
       if (!eligibility.eligible) {
         return res.status(403).json({
           success: false,
@@ -7955,12 +7941,8 @@ app.post('/api/billing/trial-verification-order', async (req, res) => {
     }
 
     // Prevent authenticated workspace from repeatedly starting new free trials with extra days
-    const alreadyVerifiedTrial = authUser
-      ? trialVerificationsDatabase.find(t => t.workspace_id === workspaceId && t.status === 'verified')
-      : undefined;
-    const existingActiveSubscription = authUser
-      ? subscriptionsDatabase.find(s => s.workspace_id === workspaceId && (s.status === 'trialing' || s.status === 'active'))
-      : undefined;
+    const alreadyVerifiedTrial = trialVerificationsDatabase.find(t => t.workspace_id === workspaceId && t.status === 'verified');
+    const existingActiveSubscription = subscriptionsDatabase.find(s => s.workspace_id === workspaceId && (s.status === 'trialing' || s.status === 'active'));
 
     if (
       alreadyVerifiedTrial &&
@@ -8268,6 +8250,16 @@ app.post('/api/billing/trial-verification-order', async (req, res) => {
 // POST /api/billing/verify-trial-payment
 app.post('/api/billing/verify-trial-payment', async (req, res) => {
   try {
+    // 0. Require authentication BEFORE any parameter/DB lookup to prevent order ID enumeration
+    const authUser = await resolveAuthUser(req);
+    if (!authUser) {
+      return res.status(401).json({
+        success: false,
+        error: 'Authentication required to verify this workspace trial order.'
+      });
+    }
+    const currentWorkspaceId = await resolveAuthorizedWorkspace(req, authUser);
+
     const {
       razorpay_payment_id,
       razorpay_subscription_id,
@@ -8309,20 +8301,11 @@ app.post('/api/billing/verify-trial-payment', async (req, res) => {
       });
     }
 
-    // 2. Tenant isolation check: Confirm row belongs to current workspace
-    const authUser = await resolveAuthUser(req);
-    if (authUser) {
-      const currentWorkspaceId = await resolveAuthorizedWorkspace(req, authUser);
-      if (verification.workspace_id !== currentWorkspaceId && verification.user_id !== authUser.id) {
-        return res.status(403).json({
-          success: false,
-          error: 'Access denied: Order belongs to a different workspace.'
-        });
-      }
-    } else if (!verification.workspace_id.startsWith('ws_guest_')) {
-      return res.status(401).json({
+    // 2. Tenant isolation check: Confirm row belongs to authenticated user's authorized workspace
+    if (verification.workspace_id !== currentWorkspaceId && verification.user_id !== authUser.id) {
+      return res.status(403).json({
         success: false,
-        error: 'Authentication required to verify this workspace trial order.'
+        error: 'Access denied: Order belongs to a different workspace.'
       });
     }
 
@@ -8727,7 +8710,7 @@ app.post('/api/billing/retry-mandate', requireAuth, async (req, res) => {
       req.body?.plan_edition ?? req.body?.planEdition ?? existingSub?.plan_edition ?? authUser.plan_edition,
       'standard'
     );
-    const selectedEdition: PlanEdition = selectedTier === 'pro' ? 'standard' : requestedEdition;
+    const selectedEdition: PlanEdition = requestedEdition;
 
     if (selectedEdition === 'founding') {
       const eligibility = getFoundingEligibility(workspaceId);
@@ -9928,24 +9911,25 @@ app.get('/api/billing/exchange-rate', async (req, res) => {
   }
 });
 
-// 16D. Create Razorpay Payment Order (Server-Authoritative USD -> INR Conversion + DB Persistence)
+// 16D. Create Razorpay Payment Order (Server-Authoritative Fixed Published Pricing + Auth + DB Persistence)
 app.post('/api/razorpay/create-order', async (req, res) => {
   try {
     const authUser = await resolveAuthUser(req);
-    const isProd = process.env.NODE_ENV === 'production' && !process.env.AIS_DEV_ENVIRONMENT;
-    if (!authUser && isProd) {
+    if (!authUser) {
       return res.status(401).json({ success: false, error: 'Authentication required to create a payment order.' });
     }
+    const isProd = process.env.NODE_ENV === 'production' && !process.env.AIS_DEV_ENVIRONMENT;
 
-    const workspaceId = authUser ? await resolveAuthorizedWorkspace(req, authUser) : 'ws-guest';
-    const userId = authUser?.id || 'usr_guest';
+    const workspaceId = await resolveAuthorizedWorkspace(req, authUser);
+    const userId = authUser.id;
 
-    // Requirements 12-15: Backend MUST NOT trust any price, rate, or amount sent by the frontend
+    // Backend MUST NOT trust any price, rate, or amount sent by the frontend
     const {
       plan,
       tier,
       billingCycle,
       billing_cycle,
+      currency,
       customerName,
       customerEmail,
       isFoundingOffer,
@@ -9957,15 +9941,16 @@ app.post('/api/razorpay/create-order', async (req, res) => {
     } = req.body;
     const selectedTier = normalizePlanTier(plan || tier || 'growth');
     const selectedCycle = String(billingCycle || billing_cycle || 'monthly').toLowerCase() === 'annual' ? 'annual' : 'monthly';
+    const orderCurrency: 'USD' | 'INR' = String(currency || 'INR').toUpperCase().trim() === 'USD' ? 'USD' : 'INR';
     const requestedEdition = normalizePlanEdition(
       planEdition ?? plan_edition ?? edition ?? (offer === 'standard' ? 'standard' : offer === 'founding' ? 'founding' : isFoundingOffer ?? is_founding_offer),
       'standard'
     );
-    const selectedEdition: PlanEdition = selectedTier === 'pro' ? 'standard' : requestedEdition;
+    const selectedEdition: PlanEdition = requestedEdition;
     const isFounding = selectedEdition === 'founding';
 
     if (isFounding) {
-      const eligibility = getFoundingEligibility(authUser ? workspaceId : undefined);
+      const eligibility = getFoundingEligibility(workspaceId);
       if (!eligibility.eligible) {
         return res.status(403).json({
           success: false,
@@ -9975,23 +9960,11 @@ app.post('/api/razorpay/create-order', async (req, res) => {
       }
     }
 
-    // 1. Authoritative USD plan from server configuration (validates edition and fixed price)
-    const expected = getExpectedPlanAmount(selectedTier, selectedCycle, selectedEdition);
+    // 1. Authoritative fixed published pricing from src/config/pricing.ts (NEVER computed from live USD FX)
+    const expected = getExpectedPlanAmount(selectedTier, selectedCycle, selectedEdition, orderCurrency);
     const amountInUsd = expected.amountUsd;
-
-    // 2. Obtain verified USD -> INR exchange rate server-authoritative
-    let conversion;
-    try {
-      conversion = await convertUsdToInr(amountInUsd);
-    } catch (rateErr: any) {
-      console.error('[Razorpay Order Creation Failed - Exchange Rate]:', rateErr.message);
-      return res.status(503).json({
-        success: false,
-        error: 'Unable to retrieve current exchange rate. Please try again shortly.'
-      });
-    }
-
-    const { inrAmount, amountPaise, rate, displayRate } = conversion;
+    const inrAmount = expected.amountInr;
+    const orderAmountMinor = orderCurrency === 'INR' ? expected.amountPaise : expected.amountCents;
     const receiptId = `rcpt_${expected.tier}_${Date.now().toString().slice(-8)}_${crypto.randomBytes(2).toString('hex')}`;
 
     const hasRazorpayKeys = Boolean(RAZORPAY_KEY_ID && RAZORPAY_KEY_SECRET);
@@ -10005,7 +9978,7 @@ app.post('/api/razorpay/create-order', async (req, res) => {
     let razorpayOrderId = `order_${crypto.randomBytes(8).toString('hex')}`;
     let isProviderLive = false;
 
-    // 3. Create real order on Razorpay using payable INR amount (supported across Cards, UPI, Netbanking, Wallets)
+    // 2. Create real order on Razorpay using exact fixed published amount & currency
     if (hasRazorpayKeys) {
       try {
         const authHeader = 'Basic ' + Buffer.from(`${RAZORPAY_KEY_ID}:${RAZORPAY_KEY_SECRET}`).toString('base64');
@@ -10017,8 +9990,8 @@ app.post('/api/razorpay/create-order', async (req, res) => {
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({
-            amount: amountPaise,
-            currency: 'INR',
+            amount: orderAmountMinor,
+            currency: orderCurrency,
             receipt: receiptId,
             notes: {
               workspaceId,
@@ -10026,12 +9999,13 @@ app.post('/api/razorpay/create-order', async (req, res) => {
               planTier: expected.tier,
               planEdition: selectedEdition,
               billingCycle: expected.billingCycle,
+              currency: orderCurrency,
               isFounding: String(isFounding),
               amountUsd: String(amountInUsd),
               amountInr: String(inrAmount),
-              exchangeRate: String(rate),
-              customerName: customerName || authUser?.full_name || 'SaaS Founder',
-              customerEmail: authUser?.email || customerEmail || 'user@example.com'
+              pricingSource: 'fixed_published_config',
+              customerName: customerName || authUser.full_name || 'SaaS Founder',
+              customerEmail: authUser.email || customerEmail || 'user@example.com'
             }
           })
         });
@@ -10068,19 +10042,21 @@ app.post('/api/razorpay/create-order', async (req, res) => {
       workspace_id: workspaceId,
       user_id: userId,
       order_id: razorpayOrderId,
-      amount_paise: amountPaise,
-      currency: 'INR',
+      amount_paise: orderAmountMinor,
+      currency: orderCurrency,
       receipt: receiptId,
       status: 'created',
       metadata_json: {
         tier: expected.tier,
         planEdition: selectedEdition,
         billingCycle: expected.billingCycle,
+        currency: orderCurrency,
         isFounding,
         amountUsd: amountInUsd,
         amountCents: expected.amountCents,
-        amountPaise,
-        exchangeRate: rate
+        amountInr: inrAmount,
+        amountPaise: expected.amountPaise,
+        pricingSource: 'fixed_published_config'
       },
       created_at: nowIso,
       updated_at: nowIso
@@ -10091,14 +10067,13 @@ app.post('/api/razorpay/create-order', async (req, res) => {
     res.json({
       success: true,
       orderId: razorpayOrderId,
-      currency: 'INR',
-      amount: amountPaise,
+      currency: orderCurrency,
+      amount: orderAmountMinor,
       amountInr: inrAmount,
-      amountPaise,
+      amountPaise: expected.amountPaise,
       amountUsd: amountInUsd,
-      exchangeRate: rate,
-      displayExchangeRate: displayRate,
-      exchangeRateNotice: 'Final INR amount is calculated using the verified exchange rate at checkout.',
+      amountCents: expected.amountCents,
+      pricingSource: 'fixed_published_config',
       keyId: RAZORPAY_KEY_ID,
       receipt: receiptId,
       plan: expected.tier,
@@ -10107,6 +10082,7 @@ app.post('/api/razorpay/create-order', async (req, res) => {
       planName: expected.name,
       billingCycle: expected.billingCycle,
       formattedUsd: expected.formatted,
+      formattedInr: expected.formattedInr,
       checkoutLabel: expected.checkoutLabel,
       isProviderLive
     });
@@ -10150,11 +10126,12 @@ app.post('/api/razorpay/verify-payment', async (req, res) => {
     if (!storedOrder) {
       return res.status(404).json({ success: false, error: 'Order record not found. Please initiate a fresh checkout.' });
     }
-    if (storedOrder.workspace_id !== workspaceId && storedOrder.user_id !== authUser.id && storedOrder.workspace_id !== 'ws-guest') {
+    if (storedOrder.workspace_id !== workspaceId && storedOrder.user_id !== authUser.id) {
       return res.status(403).json({ success: false, error: 'Access denied: Order belongs to a different workspace.' });
     }
 
     const orderMeta = storedOrder.metadata_json || {};
+    const orderCurrency: 'USD' | 'INR' = String(storedOrder.currency || orderMeta.currency || 'INR').toUpperCase() === 'USD' ? 'USD' : 'INR';
     const selectedEdition = normalizePlanEdition(
       orderMeta.planEdition ?? orderMeta.plan_edition ?? (orderMeta.isFounding === true ? 'founding' : undefined),
       'standard'
@@ -10162,7 +10139,8 @@ app.post('/api/razorpay/verify-payment', async (req, res) => {
     const expected = getExpectedPlanAmount(
       orderMeta.tier || 'growth',
       orderMeta.billingCycle === 'annual' ? 'annual' : 'monthly',
-      selectedEdition
+      selectedEdition,
+      orderCurrency
     );
 
     if (storedOrder.status === 'paid') {
@@ -10181,7 +10159,8 @@ app.post('/api/razorpay/verify-payment', async (req, res) => {
         editionLabel: getEditionLabel(selectedEdition),
         billingCycle: expected.billingCycle,
         amountUsd: expected.amountUsd,
-        currency: 'USD',
+        amountInr: expected.amountInr,
+        currency: orderCurrency,
         billingStatus: 'active'
       });
     }
@@ -10368,7 +10347,8 @@ app.post('/api/razorpay/verify-payment', async (req, res) => {
       limits: getPlanLimits(expected.tier, selectedEdition),
       billingCycle: expected.billingCycle,
       amountUsd: expected.amountUsd,
-      currency: 'USD',
+      amountInr: expected.amountInr,
+      currency: orderCurrency,
       billingStatus: 'active'
     });
   } catch (error: any) {

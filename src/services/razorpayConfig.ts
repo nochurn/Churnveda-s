@@ -43,13 +43,16 @@ export const oneTimePaymentMethods: RazorpayPaymentMethodConfig = {
  * Standard required disclosures
  */
 export const ONE_TIME_PAYMENT_DISCLOSURE =
-  'One-time payment via debit/credit card, netbanking, UPI, or wallet.';
+  'One-time payment via debit/credit card, netbanking, UPI, or wallet. No automatic recurring charges are created by a one-time payment.';
+
+export const INR_FIXED_PAYMENT_DISCLOSURE =
+  'Fixed published INR pricing via Razorpay (UPI, Cards, Netbanking, Wallets). No USD exchange-rate calculation or automatic USD recurring mandate is created.';
 
 export const USD_RECURRING_CARD_DISCLOSURE =
-  'USD recurring billing authorizes a Razorpay Subscription mandate on Visa, Mastercard, or Amex cards (UPI AutoPay is not supported for USD recurring billing).';
+  'USD recurring billing authorizes a Razorpay Subscription mandate on Visa, Mastercard, or Amex cards only after your explicit consent (UPI AutoPay is not supported for USD recurring billing).';
 
 export const MONTHLY_RECURRING_DISCLOSURE =
-  'Monthly billing charged in USD on a 30-day recurring card mandate cycle.';
+  'Monthly billing charged only after explicit payment authorization on a 30-day recurring cycle.';
 
 export const RECURRING_MANDATE_DISCLOSURE = USD_RECURRING_CARD_DISCLOSURE;
 

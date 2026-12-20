@@ -835,14 +835,20 @@ export const SignupView: React.FC<SignupViewProps> = ({
 
             {/* Password */}
             <div>
-              <label className="block text-xs font-semibold text-gray-700 mb-1">
+              <label htmlFor="signup-password" className="block text-xs font-semibold text-gray-700 mb-1">
                 Password <span className="text-red-500">*</span>
               </label>
               <div className="relative">
                 <Lock className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
+                  id="signup-password"
+                  name="password"
                   type={showPassword ? 'text' : 'password'}
                   required
+                  minLength={8}
+                  maxLength={128}
+                  autoComplete="new-password"
+                  title="Password must be 8–128 characters and include at least 1 uppercase letter, 1 lowercase letter, 1 number, and 1 special character."
                   value={password}
                   onBlur={() => setTouched((p) => ({ ...p, password: true }))}
                   onChange={(e) => {
@@ -923,14 +929,20 @@ export const SignupView: React.FC<SignupViewProps> = ({
 
             {/* Confirm Password */}
             <div>
-              <label className="block text-xs font-semibold text-gray-700 mb-1">
+              <label htmlFor="signup-confirm-password" className="block text-xs font-semibold text-gray-700 mb-1">
                 Confirm Password <span className="text-red-500">*</span>
               </label>
               <div className="relative">
                 <Lock className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
+                  id="signup-confirm-password"
+                  name="confirmPassword"
                   type={showConfirmPassword ? 'text' : 'password'}
                   required
+                  minLength={8}
+                  maxLength={128}
+                  autoComplete="new-password"
+                  title="Confirm your password (8–128 characters, matching the password above)."
                   value={confirmPassword}
                   onBlur={() => setTouched((p) => ({ ...p, confirmPassword: true }))}
                   onChange={(e) => {

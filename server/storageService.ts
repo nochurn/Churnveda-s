@@ -17,6 +17,7 @@ import fs from 'fs';
 import path from 'path';
 import { getStorage } from 'firebase-admin/storage';
 import { getFirebaseAdminApp, STORAGE_BUCKET, checkAdcAdminIamAccess } from './firebaseBackend.ts';
+import { isStagingRuntime } from './stagingGuard.ts';
 
 // Allowed logical storage categories and their strict MIME type whitelist
 export const STORAGE_BUCKET_CONFIG = {
@@ -64,8 +65,17 @@ let cachedStorageAvailable: boolean | null = null;
 let cachedStorageCheckedAt = 0;
 
 function getSigningSecret(): string {
+  const dedicated = process.env.STORAGE_SIGNING_SECRET?.trim();
+  if (isStagingRuntime()) {
+    if (!dedicated) {
+      throw new Error(
+        '[Staging Isolation] Missing dedicated STORAGE_SIGNING_SECRET in staging. Falling back to SESSION_SECRET or CRON_SECRET is forbidden.'
+      );
+    }
+    return dedicated;
+  }
   return (
-    process.env.STORAGE_SIGNING_SECRET?.trim() ||
+    dedicated ||
     process.env.SESSION_SECRET?.trim() ||
     process.env.CRON_SECRET?.trim() ||
     EPHEMERAL_SIGNING_SECRET

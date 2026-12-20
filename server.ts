@@ -56,6 +56,12 @@ import {
 } from './server/storageService.ts';
 import { initDatabase, db, DbSubscriptionPayment, getDatabaseStatusInfo } from './server/db.ts';
 import {
+  isStagingRuntime,
+  validateStagingIsolationOrThrow,
+  checkStagingEmailRecipientAllowed,
+  checkStagingWhatsappRecipientAllowed
+} from './server/stagingGuard.ts';
+import {
   enqueueApprovedMessage,
   processOutboundQueue,
   getOutboundQueueStatus,
@@ -68,7 +74,8 @@ import {
   isPhoneOptedOut,
   checkPersistentIdempotencyOrDailyDuplicate,
   recordPersistentOutboundSend,
-  removeWorkspaceQueueItems
+  removeWorkspaceQueueItems,
+  withEnqueueKeyLock
 } from './server/outboundQueue.ts';
 import {
   executeDailyRetentionScan,
@@ -669,7 +676,8 @@ app.post('/api/contact', publicFormLimiter, async (req, res) => {
     const resendFrom = (process.env.RESEND_FROM_EMAIL || 'Churnveda <onboarding@resend.dev>').trim();
 
     let emailDispatched = false;
-    if (resendKey) {
+    const contactMailGate = checkStagingEmailRecipientAllowed(supportRecipient);
+    if (resendKey && contactMailGate.allowed) {
       try {
         const emailResp = await fetch('https://api.resend.com/emails', {
           method: 'POST',
@@ -1350,6 +1358,18 @@ function getFirebaseCtx(req: express.Request): FirebaseRequestContext | null {
   };
 }
 
+function normalizeExplicitCustomerPlan(raw: unknown): Customer['plan'] {
+  const lower = String(raw ?? '').trim().toLowerCase();
+  if (!lower || ['null', 'undefined', 'n/a', 'na', 'none', 'unknown', 'unassigned', 'tbd', '-', '--'].includes(lower)) {
+    return 'Unassigned';
+  }
+  if (/\b(starter|basic|tier\s*1)\b/.test(lower)) return 'Starter';
+  if (/\benterprise\b/.test(lower)) return 'Enterprise';
+  if (/\b(pro|professional|premium|tier\s*3)\b/.test(lower)) return 'Pro';
+  if (/\b(growth|standard|tier\s*2)\b/.test(lower)) return 'Growth';
+  return 'Unassigned';
+}
+
 const lastFirebaseCustomerHydration = new Map<string, number>();
 
 async function hydrateWorkspaceCustomersFromFirebase(ctx: FirebaseRequestContext | null): Promise<void> {
@@ -1368,7 +1388,12 @@ async function hydrateWorkspaceCustomersFromFirebase(ctx: FirebaseRequestContext
         c => (c.workspaceId || 'ws-default') === ctx.workspaceId && (c.id === rc.id || c.customerId === rc.id)
       );
       if (idx >= 0) {
-        customersDatabase[idx] = { ...customersDatabase[idx], ...rc };
+        const localCust = customersDatabase[idx];
+        const mergedPlan =
+          localCust.plan === 'Unassigned' && (!rc.updated_at || (localCust.lastAnalyzedAt && localCust.lastAnalyzedAt >= rc.updated_at))
+            ? 'Unassigned'
+            : rc.plan;
+        customersDatabase[idx] = { ...localCust, ...rc, plan: mergedPlan };
       } else {
         customersDatabase.push(rc);
       }
@@ -1767,7 +1792,7 @@ app.get('/api/customers', requireAuth, async (req, res) => {
 
   // Plan filter
   if (plan && plan !== 'all') {
-    filtered = filtered.filter(c => c.plan.toLowerCase() === plan.toLowerCase());
+    filtered = filtered.filter(c => (c.plan || 'Unassigned').toLowerCase() === plan.toLowerCase());
   }
 
   // Factor filter
@@ -2195,9 +2220,11 @@ Return a strictly valid JSON object matching this schema:
     const text = genResult.text;
     const parsed = JSON.parse(text);
 
-    // Map risk category using canonical thresholds
+    // Map risk category using canonical thresholds and clamp AI output bounds
     const prevScore = typeof customer.riskScore === 'number' ? Math.round(customer.riskScore) : 20;
-    const category: RiskCategory = getCategory(parsed.risk_score);
+    const rawScore = Number(parsed.risk_score);
+    const boundedScore = Number.isFinite(rawScore) ? Math.min(100, Math.max(0, Math.round(rawScore))) : prevScore;
+    const category: RiskCategory = getCategory(boundedScore);
 
     const factors = (parsed.top_factors || []).map((f: any) => ({
       factor: f.factor || 'Risk factor',
@@ -2206,15 +2233,22 @@ Return a strictly valid JSON object matching this schema:
       category: f.category || 'usage'
     }));
 
+    const clampProb = (val: unknown, fallback: number): number => {
+      const n = Number(val);
+      return Number.isFinite(n) ? Math.min(100, Math.max(0, Math.round(n))) : Math.min(100, Math.max(0, Math.round(fallback)));
+    };
+    const rawDay30 = clampProb(parsed.churn_probability?.day30, boundedScore * 0.9);
+    const rawDay60 = Math.max(rawDay30, clampProb(parsed.churn_probability?.day60, boundedScore * 0.95));
+    const rawDay90 = Math.max(rawDay60, clampProb(parsed.churn_probability?.day90, boundedScore));
     const churnProb = {
-      day30: parsed.churn_probability?.day30 ?? Math.round(parsed.risk_score * 0.9),
-      day60: parsed.churn_probability?.day60 ?? Math.round(parsed.risk_score * 0.95),
-      day90: parsed.churn_probability?.day90 ?? Math.round(parsed.risk_score)
+      day30: rawDay30,
+      day60: rawDay60,
+      day90: rawDay90
     };
 
     customer.previousRiskScore = prevScore;
-    customer.riskScore = parsed.risk_score;
-    customer.riskScoreDelta = Math.round(parsed.risk_score) - prevScore;
+    customer.riskScore = boundedScore;
+    customer.riskScoreDelta = boundedScore - prevScore;
     customer.riskCategory = category;
     customer.topFactors = factors.slice(0, 3);
     customer.churnProbability = churnProb;
@@ -3925,7 +3959,7 @@ app.post('/api/customers/manual', requireAuth, csvImportLimiter, async (req, res
     customerId,
     id,
     email,
-    plan = 'Growth',
+    plan,
     mrr,
     lastLoginDate,
     paymentStatus = 'Current',
@@ -4035,6 +4069,13 @@ app.post('/api/customers/manual', requireAuth, csvImportLimiter, async (req, res
 
   const cleanDomain = email && email.includes('@') ? email.split('@')[1] : `${actualName.toLowerCase().replace(/[^a-z0-9]/g, '')}.com`;
 
+  const existingIdx = customersDatabase.findIndex(c => (c.workspaceId || 'ws-default') === targetWorkspace && (c.customerId === actualId || c.id === actualId));
+  const rawManualPlan = plan === undefined || plan === null ? '' : String(plan).trim();
+  const resolvedManualPlan: Customer['plan'] =
+    rawManualPlan === '' && existingIdx >= 0
+      ? customersDatabase[existingIdx].plan || 'Unassigned'
+      : normalizeExplicitCustomerPlan(rawManualPlan);
+
   const newCustomer: Customer = {
     id: actualId,
     customerId: actualId,
@@ -4042,7 +4083,7 @@ app.post('/api/customers/manual', requireAuth, csvImportLimiter, async (req, res
     name: actualName,
     email: email ? email.trim() : `contact@${cleanDomain}`,
     companyDomain: cleanDomain,
-    plan: plan === 'Enterprise' ? 'Enterprise' : plan === 'Growth' ? 'Growth' : 'Starter',
+    plan: resolvedManualPlan,
     mrr: numMrr,
     ltv: numMrr * 12,
     customerSince: new Date().toISOString().split('T')[0],
@@ -4071,7 +4112,6 @@ app.post('/api/customers/manual', requireAuth, csvImportLimiter, async (req, res
   };
 
   // Upsert in customersDatabase by workspaceId + customerId
-  const existingIdx = customersDatabase.findIndex(c => (c.workspaceId || 'ws-default') === targetWorkspace && (c.customerId === actualId || c.id === actualId));
   if (existingIdx >= 0) {
     customersDatabase[existingIdx] = { ...customersDatabase[existingIdx], ...newCustomer };
   } else {
@@ -4163,39 +4203,45 @@ app.post('/api/customers/import', requireAuth, csvImportLimiter, async (req, res
     // Attempt Gemini 3.8 Flash Multimodal Document Understanding
     if (ai && cleanBase64) {
       try {
-        const prompt = `You are an expert SaaS customer data extraction and churn intelligence analyst for Churnveda.
-Extract all SaaS customer accounts, contracts, subscriptions, or company telemetry records contained in this PDF document.
-If the PDF contains customer accounts, tables, invoices, or churn audit summaries, extract each customer record.
+        const prompt = `You are a strict SaaS customer data extraction parser for Churnveda.
+Extract ONLY customer account data that is explicitly and unambiguously visible in the uploaded PDF document.
 
-For each customer, extract or synthesize:
-- customer_id (string, e.g. "cust_pdf_1", or real ID from doc)
-- customer_name (company or account name)
-- email (valid contact or billing email format, e.g. "billing@domain.com")
-- plan ("Starter" | "Growth" | "Pro")
-- mrr (monthly recurring revenue number >= 0)
-- signup_date (ISO date YYYY-MM-DD, e.g. "2025-04-12" or date from doc)
-- last_login (ISO date YYYY-MM-DD, recent date)
-- health_score (0-100 integer, or 50 if neutral)
-- support_tickets_30d (integer >= 0, default 0)
-- nps_score (0-10 integer or null)
+STRICT ANTI-FABRICATION RULES:
+- Extract ONLY values visibly written in the document.
+- Return null for ANY field that is missing, blank, unreadable, ambiguous, approximated, or not explicitly supported by the PDF text.
+- NEVER synthesize, guess, estimate, infer, or default any email, customer name, customer ID, plan, MRR, signup date, last login date, health score, support-ticket count, or NPS score.
+- Do NOT invent contact emails from company names or domains.
+- Do NOT convert vague labels (e.g. "TBD", "N/A", "around 1k", "healthy") into numbers; return null instead.
 
-Also provide an executive 1-3 sentence "document_summary" describing the document scope and critical churn risk indicators found.
+Fields to extract per customer record (use null when not explicitly present):
+- customer_id (string or null — only if an explicit ID is shown)
+- customer_name (string or null — only if explicitly shown)
+- email (string or null — only an exact email address visibly shown in the PDF)
+- plan (string or null — only if explicitly shown)
+- mrr (number >= 0 or null — only an explicit unambiguous numeric MRR value)
+- signup_date (ISO date YYYY-MM-DD or null — only if an unambiguous date is explicitly shown)
+- last_login (ISO date YYYY-MM-DD or null — only if an unambiguous date is explicitly shown)
+- health_score (integer 0-100 or null — only if explicitly shown)
+- support_tickets_30d (integer >= 0 or null — only if explicitly shown)
+- nps_score (integer 0-10 or null — only if explicitly shown)
+
+Also provide a brief factual 1-2 sentence "document_summary" stating what was found and whether fields were missing or unreadable.
 
 Return a strictly valid JSON object matching this schema:
 {
-  "document_summary": "Executive summary of the document and churn risk findings",
+  "document_summary": "Factual summary of what was explicitly visible in the PDF",
   "customers": [
     {
-      "customer_id": "cust-01",
-      "customer_name": "Company Name",
-      "email": "contact@company.com",
-      "plan": "Growth",
-      "mrr": 1200,
-      "signup_date": "2025-06-01",
-      "last_login": "2026-03-01",
-      "health_score": 65,
-      "support_tickets_30d": 1,
-      "nps_score": 7
+      "customer_id": null,
+      "customer_name": null,
+      "email": null,
+      "plan": null,
+      "mrr": null,
+      "signup_date": null,
+      "last_login": null,
+      "health_score": null,
+      "support_tickets_30d": null,
+      "nps_score": null
     }
   ]
 }`;
@@ -4244,24 +4290,19 @@ Return a strictly valid JSON object matching this schema:
         const uniqueEmails = Array.from(new Set(emailMatches));
 
         if (uniqueEmails.length > 0) {
-          documentSummary = `Extracted ${uniqueEmails.length} customer account(s) from PDF text streams.`;
-          pdfExtractedCustomers = uniqueEmails.map((email, idx) => {
-            const domain = email.split('@')[1] || 'company.com';
-            const rawName = domain.split('.')[0];
-            const custName = rawName.charAt(0).toUpperCase() + rawName.slice(1) + ' Inc';
-            return {
-              customer_id: `pdf-${idx + 101}`,
-              customer_name: custName,
-              email,
-              plan: idx % 3 === 0 ? 'Pro' : (idx % 2 === 0 ? 'Growth' : 'Starter'),
-              mrr: idx % 3 === 0 ? 2400 : (idx % 2 === 0 ? 950 : 250),
-              signup_date: '2025-05-10',
-              last_login: new Date(Date.now() - (idx * 3 + 2) * 86400000).toISOString().split('T')[0],
-              health_score: Math.max(30, 85 - (idx * 12)),
-              support_tickets_30d: idx % 2 === 0 ? 2 : 0,
-              nps_score: idx % 2 === 0 ? 5 : 9
-            };
-          });
+          documentSummary = `Extracted ${uniqueEmails.length} email address(es) from PDF text streams. Missing fields were left blank for review.`;
+          pdfExtractedCustomers = uniqueEmails.map((email, idx) => ({
+            customer_id: `pdf-${idx + 101}`,
+            customer_name: null,
+            email,
+            plan: null,
+            mrr: null,
+            signup_date: null,
+            last_login: null,
+            health_score: null,
+            support_tickets_30d: null,
+            nps_score: null
+          }));
         } else {
           documentSummary = `No valid customer emails or structured records were found in "${fileName}".`;
         }
@@ -4271,24 +4312,54 @@ Return a strictly valid JSON object matching this schema:
     }
 
     if (pdfExtractedCustomers.length > 0) {
-      records = pdfExtractedCustomers.map((c, idx) => {
-        const std: Record<string, string> = {};
-        const custName = String(c.customer_name || c.customerName || c.name || `Customer ${idx + 1}`).trim();
-        const cleanNameSlug = custName.toLowerCase().replace(/[^a-z0-9]/g, '');
-        const fallbackEmail = `contact@${cleanNameSlug || 'client'}.com`;
-        
-        std['customer_id'] = String(c.customer_id || c.customerId || c.id || `pdf-${idx + 101}`).trim();
-        std['customer_name'] = custName;
-        std['email'] = (c.email && c.email.includes('@')) ? String(c.email).trim() : fallbackEmail;
-        std['plan'] = String(c.plan || 'Growth').trim();
-        std['mrr'] = (c.mrr !== undefined && c.mrr !== null && String(c.mrr) !== 'null' && String(c.mrr) !== '') ? String(c.mrr).trim() : '750';
-        std['signup_date'] = String(c.signup_date || c.signupDate || c.start_date || c.customerSince || '2025-06-01').trim();
-        std['last_login'] = String(c.last_login || c.lastLogin || c.lastLoginDate || new Date().toISOString().split('T')[0]).trim();
-        std['health_score'] = (c.health_score !== undefined && c.health_score !== null && String(c.health_score) !== 'null') ? String(c.health_score).trim() : '65';
-        std['support_tickets_30d'] = (c.support_tickets_30d !== undefined && c.support_tickets_30d !== null && String(c.support_tickets_30d) !== 'null') ? String(c.support_tickets_30d).trim() : '1';
-        std['nps_score'] = (c.nps_score !== undefined && c.nps_score !== null && String(c.nps_score) !== 'null') ? String(c.nps_score).trim() : '';
-        return std;
-      });
+      const cleanField = (val: unknown): string => {
+        if (val === undefined || val === null) return '';
+        const str = String(val).trim();
+        const low = str.toLowerCase();
+        if (!str || low === 'null' || low === 'undefined' || low === 'n/a' || low === 'na' || low === 'tbd' || low === 'unknown' || low === '?') {
+          return '';
+        }
+        return str;
+      };
+      const cleanStrictNumber = (val: unknown, opts: { min: number; max?: number; integer?: boolean }): string => {
+        const raw = cleanField(val).replace(/[\$,€₹,\s]/g, '');
+        if (!raw || !/^-?\d+(\.\d+)?$/.test(raw)) return '';
+        const n = Number(raw);
+        if (!Number.isFinite(n) || n < opts.min) return '';
+        if (opts.max !== undefined && n > opts.max) return '';
+        if (opts.integer && !Number.isInteger(n)) return '';
+        return String(n);
+      };
+      const cleanIsoDate = (val: unknown): string => {
+        const raw = cleanField(val);
+        if (!raw || !/^\d{4}-\d{2}-\d{2}$/.test(raw) || isNaN(Date.parse(raw))) return '';
+        return raw;
+      };
+      records = pdfExtractedCustomers
+        .filter(c => {
+          const email = cleanField(c?.email);
+          return Boolean(email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email));
+        })
+        .map((c, idx) => {
+          const std: Record<string, string> = {};
+          std['customer_id'] = cleanField(c.customer_id || c.customerId || c.id) || `pdf-${idx + 101}`;
+          std['customer_name'] = cleanField(c.customer_name || c.customerName || c.name);
+          std['email'] = cleanField(c.email);
+          std['plan'] = cleanField(c.plan);
+          std['mrr'] = cleanStrictNumber(c.mrr, { min: 0 });
+          std['signup_date'] = cleanIsoDate(c.signup_date || c.signupDate || c.start_date || c.customerSince);
+          std['last_login'] = cleanIsoDate(c.last_login || c.lastLogin || c.lastLoginDate);
+          std['health_score'] = cleanStrictNumber(c.health_score, { min: 0, max: 100, integer: true });
+          std['support_tickets_30d'] = cleanStrictNumber(c.support_tickets_30d, { min: 0, integer: true });
+          std['nps_score'] = cleanStrictNumber(c.nps_score, { min: 0, max: 10, integer: true });
+          return std;
+        });
+      if (records.length === 0) {
+        return res.status(400).json({
+          success: false,
+          error: 'No customer records with valid email addresses were found in the uploaded PDF.'
+        });
+      }
     } else {
       return res.status(400).json({
         success: false,
@@ -4573,21 +4644,15 @@ Return a strictly valid JSON object matching this schema:
       return;
     }
 
-    // 5. Validate and map plan (Starter, Growth, Pro, Enterprise)
-    let mappedPlan: 'Starter' | 'Growth' | 'Pro' | 'Enterprise' = 'Growth';
-    if (['starter', 'basic', 'tier1'].some(s => planRaw.includes(s))) {
-      mappedPlan = 'Starter';
-    } else if (['enterprise'].some(s => planRaw.includes(s))) {
-      mappedPlan = 'Enterprise';
-    } else if (['pro', 'premium', 'tier3'].some(s => planRaw.includes(s))) {
-      mappedPlan = 'Pro';
-    } else if (['growth', 'standard', 'tier2'].some(s => planRaw.includes(s))) {
-      mappedPlan = 'Growth';
-    } else if (numMrr >= 1500) {
-      mappedPlan = 'Pro';
-    } else if (numMrr <= 400 && numMrr > 0) {
-      mappedPlan = 'Starter';
-    }
+    // 5. Map plan ONLY when explicitly provided (never infer or default missing/invalid plan to Growth)
+    const preExistingIndex = customersDatabase.findIndex(
+      c => (c.workspaceId || 'ws-default') === targetWorkspace &&
+        (c.customerId === custId || c.id === custId || c.email.toLowerCase() === email.toLowerCase())
+    );
+    const mappedPlan: Customer['plan'] =
+      planRaw === '' && preExistingIndex >= 0 && deduplicationMode === 'overwrite'
+        ? customersDatabase[preExistingIndex].plan || 'Unassigned'
+        : normalizeExplicitCustomerPlan(planRaw);
 
     // 6. Strictly validate signup_date when provided or in CSV import
     let signupDate = signupDateRaw;
@@ -4685,139 +4750,164 @@ Return a strictly valid JSON object matching this schema:
     }
 
     // Transparent Rule-Based Churn Risk Scoring (never fabricate missing behavioral signals)
-    let riskScore =
-      parsedExplicitRisk !== null
-        ? parsedExplicitRisk
-        : parsedHealthScore !== null
-        ? Math.max(5, Math.min(95, 100 - parsedHealthScore))
-        : 30;
+    const hasTelemetrySignal =
+      parsedExplicitRisk !== null ||
+      parsedHealthScore !== null ||
+      daysSinceLogin !== undefined ||
+      parsedTickets !== undefined ||
+      parsedNps !== null ||
+      mappedPaymentStatus !== 'Current' ||
+      renewalDaysLeft !== undefined ||
+      (usageScoreRaw !== '' && !isNaN(Number(usageScoreRaw)));
+
+    let riskScore = 0;
+    let riskCategory: RiskCategory = 'Insufficient Data';
+    let riskConfidence: 'High' | 'Medium' | 'Low' | 'Insufficient Data' = 'Insufficient Data';
+    let scoringSource: 'insufficient-data' | 'rule-based-fallback' = 'insufficient-data';
     const factors: Array<{ factor: string; points: number; description: string; category: any }> = [];
+    let recommendedAction = recActionRaw || 'Connect billing or product analytics to establish a usage baseline';
 
-    if (mappedPaymentStatus === 'Failed' || mappedPaymentStatus === 'Disputed') {
-      riskScore += 30;
+    if (!hasTelemetrySignal) {
       factors.push({
-        factor: `Billing status: ${mappedPaymentStatus}`,
-        points: 30,
-        description: `Imported billing status is ${mappedPaymentStatus.toLowerCase()}.`,
-        category: 'payment'
+        factor: 'Insufficient telemetry data',
+        points: 0,
+        description: 'Core billing fields imported without login, usage, support, NPS, renewal, or payment-failure telemetry. Connect an analytics or support source before scoring churn risk.',
+        category: 'usage'
       });
-    } else if (mappedPaymentStatus === 'Retried') {
-      riskScore += 15;
-      factors.push({
-        factor: 'Payment retry flagged',
-        points: 15,
-        description: 'Recurring invoice retry noted in billing data.',
-        category: 'payment'
-      });
-    }
+    } else {
+      scoringSource = 'rule-based-fallback';
+      const signalCount =
+        (daysSinceLogin !== undefined || (usageScoreRaw !== '' && !isNaN(Number(usageScoreRaw))) ? 1 : 0) +
+        (parsedTickets !== undefined ? 1 : 0) +
+        (parsedNps !== null || parsedHealthScore !== null || parsedExplicitRisk !== null ? 1 : 0) +
+        (mappedPaymentStatus !== 'Current' || renewalDaysLeft !== undefined ? 1 : 0);
+      riskConfidence = signalCount >= 3 ? 'High' : signalCount === 2 ? 'Medium' : 'Low';
 
-    if (parsedTickets !== undefined && parsedTickets >= 3) {
-      riskScore += 25;
-      factors.push({
-        factor: `${parsedTickets} open support tickets`,
-        points: 25,
-        description: 'Customer has multiple unresolved support issues.',
-        category: 'support'
-      });
-    } else if (parsedTickets !== undefined && parsedTickets >= 1) {
-      riskScore += 10;
-      factors.push({
-        factor: `${parsedTickets} open support inquiry`,
-        points: 10,
-        description: `${parsedTickets} support ticket(s) recorded.`,
-        category: 'support'
-      });
-    }
+      riskScore =
+        parsedExplicitRisk !== null
+          ? parsedExplicitRisk
+          : parsedHealthScore !== null
+          ? Math.max(5, Math.min(95, 100 - parsedHealthScore))
+          : 30;
 
-    if (parsedNps !== null && parsedNps <= 5) {
-      riskScore += 25;
-      factors.push({
-        factor: `Detractor NPS rating (${parsedNps}/10)`,
-        points: 25,
-        description: 'Customer expressed low satisfaction in recent NPS feedback.',
-        category: 'engagement'
-      });
-    } else if (parsedNps !== null && parsedNps >= 8) {
-      riskScore -= 15;
-      factors.push({
-        factor: `Promoter NPS rating (${parsedNps}/10)`,
-        points: -15,
-        description: 'Strong promoter sentiment recorded.',
-        category: 'engagement'
-      });
-    }
-
-    if (daysSinceLogin !== undefined) {
-      if (daysSinceLogin > 21) {
-        riskScore += 25;
+      if (mappedPaymentStatus === 'Failed' || mappedPaymentStatus === 'Disputed') {
+        riskScore += 30;
         factors.push({
-          factor: 'Severe login inactivity (>21 days)',
-          points: 25,
-          description: `Last recorded activity was ${daysSinceLogin} days ago.`,
-          category: 'usage'
+          factor: `Billing status: ${mappedPaymentStatus}`,
+          points: 30,
+          description: `Imported billing status is ${mappedPaymentStatus.toLowerCase()}.`,
+          category: 'payment'
         });
-      } else if (daysSinceLogin > 14) {
+      } else if (mappedPaymentStatus === 'Retried') {
         riskScore += 15;
         factors.push({
-          factor: 'Low login cadence (>14 days inactive)',
+          factor: 'Payment retry flagged',
           points: 15,
-          description: `Last recorded activity was ${daysSinceLogin} days ago.`,
-          category: 'usage'
+          description: 'Recurring invoice retry noted in billing data.',
+          category: 'payment'
         });
+      }
+
+      if (parsedTickets !== undefined && parsedTickets >= 3) {
+        riskScore += 25;
+        factors.push({
+          factor: `${parsedTickets} open support tickets`,
+          points: 25,
+          description: 'Customer has multiple unresolved support issues.',
+          category: 'support'
+        });
+      } else if (parsedTickets !== undefined && parsedTickets >= 1) {
+        riskScore += 10;
+        factors.push({
+          factor: `${parsedTickets} open support inquiry`,
+          points: 10,
+          description: `${parsedTickets} support ticket(s) recorded.`,
+          category: 'support'
+        });
+      }
+
+      if (parsedNps !== null && parsedNps <= 5) {
+        riskScore += 25;
+        factors.push({
+          factor: `Detractor NPS rating (${parsedNps}/10)`,
+          points: 25,
+          description: 'Customer expressed low satisfaction in recent NPS feedback.',
+          category: 'engagement'
+        });
+      } else if (parsedNps !== null && parsedNps >= 8) {
+        riskScore -= 15;
+        factors.push({
+          factor: `Promoter NPS rating (${parsedNps}/10)`,
+          points: -15,
+          description: 'Strong promoter sentiment recorded.',
+          category: 'engagement'
+        });
+      }
+
+      if (daysSinceLogin !== undefined) {
+        if (daysSinceLogin > 21) {
+          riskScore += 25;
+          factors.push({
+            factor: 'Severe login inactivity (>21 days)',
+            points: 25,
+            description: `Last recorded activity was ${daysSinceLogin} days ago.`,
+            category: 'usage'
+          });
+        } else if (daysSinceLogin > 14) {
+          riskScore += 15;
+          factors.push({
+            factor: 'Low login cadence (>14 days inactive)',
+            points: 15,
+            description: `Last recorded activity was ${daysSinceLogin} days ago.`,
+            category: 'usage'
+          });
+        }
+      }
+
+      if (renewalDaysLeft !== undefined && renewalDaysLeft <= 30) {
+        riskScore += 10;
+        factors.push({
+          factor: `Renewal in ${renewalDaysLeft} day(s)`,
+          points: 10,
+          description: 'Upcoming contract renewal increases urgency.',
+          category: 'payment'
+        });
+      }
+
+      if (factors.length === 0) {
+        if (riskReasonRaw) {
+          factors.push({
+            factor: riskReasonRaw,
+            points: Math.max(5, Math.round(riskScore * 0.4)),
+            description: riskReasonRaw,
+            category: 'usage'
+          });
+        } else {
+          factors.push({
+            factor: 'Healthy baseline telemetry',
+            points: 5,
+            description: 'Observed customer parameters are within healthy thresholds.',
+            category: 'usage'
+          });
+        }
+      }
+
+      riskScore = Math.max(5, Math.min(100, riskScore));
+      riskCategory = getCategory(riskScore);
+
+      if (!recActionRaw) {
+        recommendedAction = 'Monitor health signals and maintain proactive touchpoint';
+        if (riskScore >= CHURN_RISK_THRESHOLDS.CRITICAL_MIN) {
+          recommendedAction = 'Execute urgent founder/CS outreach & resolve blockers';
+        } else if (riskScore >= CHURN_RISK_THRESHOLDS.HIGH_MIN) {
+          recommendedAction = 'Schedule priority customer success review & check open issues';
+        } else if (riskScore >= CHURN_RISK_THRESHOLDS.MEDIUM_MIN) {
+          recommendedAction = 'Share tailored feature adoption guide & monitor activity';
+        }
       }
     }
 
-    if (renewalDaysLeft !== undefined && renewalDaysLeft <= 30) {
-      riskScore += 10;
-      factors.push({
-        factor: `Renewal in ${renewalDaysLeft} day(s)`,
-        points: 10,
-        description: 'Upcoming contract renewal increases urgency.',
-        category: 'payment'
-      });
-    }
-
-    if (factors.length === 0) {
-      if (daysSinceLogin === undefined && parsedTickets === undefined && parsedHealthScore === null && parsedExplicitRisk === null) {
-        factors.push({
-          factor: 'Partial CSV data (usage/support columns omitted)',
-          points: 0,
-          description: 'Core billing fields imported. Add login dates, support tickets, or connect Stripe/Mixpanel for multi-signal risk scoring.',
-          category: 'usage'
-        });
-      } else if (riskReasonRaw) {
-        factors.push({
-          factor: riskReasonRaw,
-          points: Math.max(5, Math.round(riskScore * 0.4)),
-          description: riskReasonRaw,
-          category: 'usage'
-        });
-      } else {
-        factors.push({
-          factor: 'Healthy baseline telemetry',
-          points: 5,
-          description: 'Observed customer parameters are within healthy thresholds.',
-          category: 'usage'
-        });
-      }
-    }
-
-    riskScore = Math.max(5, Math.min(99, riskScore));
-    const riskCategory = getCategory(riskScore);
     const domain = email.split('@')[1] || '';
-
-    // Recommended Retention Action
-    let recommendedAction = recActionRaw || 'Monitor health signals and maintain proactive touchpoint';
-    if (!recActionRaw) {
-      if (riskScore >= CHURN_RISK_THRESHOLDS.CRITICAL_MIN) {
-        recommendedAction = 'Execute urgent founder/CS outreach & resolve blockers';
-      } else if (riskScore >= CHURN_RISK_THRESHOLDS.HIGH_MIN) {
-        recommendedAction = 'Schedule priority customer success review & check open issues';
-      } else if (riskScore >= CHURN_RISK_THRESHOLDS.MEDIUM_MIN) {
-        recommendedAction = 'Share tailored feature adoption guide & monitor activity';
-      }
-    }
-
     const effectiveTickets = parsedTickets ?? 0;
     const effectiveLoginDays = daysSinceLogin ?? 0;
 
@@ -4864,16 +4954,19 @@ Return a strictly valid JSON object matching this schema:
       npsScore: parsedNps ?? undefined,
       riskScore,
       riskCategory,
+      riskConfidence,
       topFactors: factors,
-      churnProbability: {
-        day30: Math.round(riskScore * 0.8),
-        day60: Math.round(riskScore * 0.9),
-        day90: Math.round(riskScore)
-      },
+      churnProbability: hasTelemetrySignal
+        ? {
+            day30: Math.min(95, Math.round(riskScore * 0.72)),
+            day60: Math.min(97, Math.round(riskScore * 0.86)),
+            day90: Math.round(riskScore)
+          }
+        : { day30: 0, day60: 0, day90: 0 },
       recommendedAction,
       lastAnalyzedAt: new Date().toISOString(),
       isAiAnalyzed: false,
-      scoringSource: 'rule-based-fallback',
+      scoringSource,
       supportTickets: [],
       paymentHistory: [],
       loginHistory: [],
@@ -5231,7 +5324,7 @@ app.get('/api/export', requireAuth, async (req, res) => {
     sanitizeCsvValue(c.id),
     sanitizeCsvValue(c.name),
     sanitizeCsvValue(c.email),
-    sanitizeCsvValue(c.plan),
+    sanitizeCsvValue(c.plan || 'Unassigned'),
     c.mrr,
     c.ltv,
     c.riskScore,
@@ -5571,7 +5664,8 @@ app.post('/api/auth/delete-account', requireAuth, async (req, res) => {
   let confirmationEmailSent = false;
   const resendKey = (process.env.RESEND_API_KEY || '').trim();
   const resendFrom = (process.env.RESEND_FROM_EMAIL || 'Churnveda <onboarding@resend.dev>').trim();
-  if (resendKey && authUser.email) {
+  const delMailGate = checkStagingEmailRecipientAllowed(authUser.email);
+  if (resendKey && authUser.email && delMailGate.allowed) {
     try {
       const emailResp = await fetch('https://api.resend.com/emails', {
         method: 'POST',
@@ -6736,7 +6830,8 @@ app.post('/api/auth/forgot-password', authRateLimiter, async (req, res) => {
     const resendFrom = process.env.RESEND_FROM_EMAIL?.trim() || 'Churnveda <onboarding@resend.dev>';
     const appBase = (process.env.APP_URL || process.env.VITE_SITE_URL || 'https://churnveda.com').trim().replace(/\/+$/, '');
     const resetLink = `${appBase}/#reset-password?token=${encodeURIComponent(generatedToken)}`;
-    if (resendKey) {
+    const forgotMailGate = checkStagingEmailRecipientAllowed(cleanEmail);
+    if (resendKey && forgotMailGate.allowed) {
       fetch('https://api.resend.com/emails', {
         method: 'POST',
         headers: { Authorization: `Bearer ${resendKey}`, 'Content-Type': 'application/json' },
@@ -7053,7 +7148,7 @@ export let trialVerificationsDatabase: DbTrialVerification[] = [
     tier: 'growth',
     billing_cycle: 'monthly',
     billing_plan_id: 'plan_tier_growth_monthly',
-    razorpay_plan_id: process.env.RAZORPAY_GROWTH_MONTHLY_PLAN_ID || process.env.RAZORPAY_PLAN_GROWTH_MONTHLY || 'plan_U1vtzGKxsZRAT2',
+    razorpay_plan_id: process.env.RAZORPAY_GROWTH_MONTHLY_PLAN_ID || process.env.RAZORPAY_PLAN_GROWTH_MONTHLY || (isStagingRuntime() ? 'plan_test_staging_unconfigured' : 'plan_U1vtzGKxsZRAT2'),
     razorpay_order_id: 'order_test_init_001',
     amount_cents: 100,
     amount_paise: 100,
@@ -7075,7 +7170,7 @@ export let subscriptionsDatabase: DbSubscription[] = [
     tier: 'growth',
     billing_cycle: 'monthly',
     billing_plan_id: 'plan_tier_growth_monthly',
-    razorpay_plan_id: process.env.RAZORPAY_GROWTH_MONTHLY_PLAN_ID || process.env.RAZORPAY_PLAN_GROWTH_MONTHLY || 'plan_U1vtzGKxsZRAT2',
+    razorpay_plan_id: process.env.RAZORPAY_GROWTH_MONTHLY_PLAN_ID || process.env.RAZORPAY_PLAN_GROWTH_MONTHLY || (isStagingRuntime() ? 'plan_test_staging_unconfigured' : 'plan_U1vtzGKxsZRAT2'),
     status: 'trialing',
     trial_started_at: new Date(Date.now() - 2 * 86400000).toISOString(),
     trial_ends_at: new Date(Date.now() + 12 * 86400000).toISOString(),
@@ -12575,6 +12670,142 @@ app.post('/api/whatsapp/webhook', async (req, res) => {
   }
 });
 
+// 18B-1. Persist Explicit Human Approval for an Outbound Retention Message (Owner/Admin only; never auto-sends)
+app.post('/api/messages/:messageId/approve', requireWorkspaceAdmin, async (req, res) => {
+  try {
+    const authUser = (req as any).user as DbUser;
+    const workspaceId = (req as any).workspaceId as string;
+    const messageId = String(req.params.messageId || '').trim();
+    const { channel, customerId, recipientEmail, recipientPhone, subject, content } = req.body || {};
+
+    if (!messageId || messageId.length > 160) {
+      return res.status(400).json({ success: false, error: 'Valid messageId is required.' });
+    }
+    if (channel !== 'whatsapp' && channel !== 'email') {
+      return res.status(400).json({ success: false, error: 'Invalid channel. Allowed: "whatsapp" or "email".' });
+    }
+    if (!content || !String(content).trim()) {
+      return res.status(400).json({ success: false, error: 'Message content is required to record approval.' });
+    }
+
+    const recipient = channel === 'email' ? String(recipientEmail || '') : String(recipientPhone || '');
+    const result = await db.messageApprovals.approve({
+      workspaceId,
+      messageId,
+      customerId: customerId ? String(customerId) : undefined,
+      channel,
+      recipient,
+      subject: subject ? String(subject) : undefined,
+      content: String(content),
+      approvedByUserId: authUser.id,
+      approvedByEmail: authUser.email
+    });
+
+    if (!result.ok) {
+      const denied = result as { ok: false; statusCode: number; code: string; error: string };
+      return res.status(denied.statusCode).json({
+        success: false,
+        code: denied.code,
+        error: denied.error
+      });
+    }
+
+    return res.json({
+      success: true,
+      approval: {
+        messageId: result.approval.message_id,
+        workspaceId: result.approval.workspace_id,
+        channel: result.approval.channel,
+        status: result.approval.status,
+        approvedByEmail: result.approval.approved_by_email,
+        approvedAt: result.approval.approved_at,
+        expiresAt: result.approval.expires_at
+      }
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to record message approval.')
+    });
+  }
+});
+
+// 18B-2. Revoke Persisted Message Approval (Owner/Admin only)
+app.post('/api/messages/:messageId/revoke-approval', requireWorkspaceAdmin, async (req, res) => {
+  try {
+    const authUser = (req as any).user as DbUser;
+    const workspaceId = (req as any).workspaceId as string;
+    const messageId = String(req.params.messageId || '').trim();
+
+    if (!messageId) {
+      return res.status(400).json({ success: false, error: 'Valid messageId is required.' });
+    }
+
+    const result = await db.messageApprovals.revoke({
+      workspaceId,
+      messageId,
+      revokedByUserId: authUser.id,
+      revokedByEmail: authUser.email
+    });
+
+    if (!result.ok) {
+      const denied = result as { ok: false; statusCode: number; code: string; error: string };
+      return res.status(denied.statusCode).json({
+        success: false,
+        code: denied.code,
+        error: denied.error
+      });
+    }
+
+    return res.json({
+      success: true,
+      approval: {
+        messageId: result.approval.message_id,
+        workspaceId: result.approval.workspace_id,
+        status: result.approval.status,
+        revokedByEmail: result.approval.revoked_by_email,
+        revokedAt: result.approval.revoked_at
+      }
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to revoke message approval.')
+    });
+  }
+});
+
+// 18B-3. Read Persisted Message Approval Status (scoped to authenticated workspace)
+app.get('/api/messages/:messageId/approval', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const messageId = String(req.params.messageId || '').trim();
+    const approval = await db.messageApprovals.get(workspaceId, messageId);
+    if (!approval) {
+      return res.status(404).json({ success: false, status: 'unapproved', error: 'No approval record found for this message.' });
+    }
+    return res.json({
+      success: true,
+      approval: {
+        messageId: approval.message_id,
+        workspaceId: approval.workspace_id,
+        channel: approval.channel,
+        status: approval.status,
+        approvedByEmail: approval.approved_by_email,
+        approvedAt: approval.approved_at,
+        expiresAt: approval.expires_at,
+        revokedAt: approval.revoked_at,
+        sentAt: approval.sent_at
+      }
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to load approval status.')
+    });
+  }
+});
+
 // 18C. Send Message via Real WhatsApp Business Cloud API or Resend Email API (Consent, Dedup & Retry Hardened)
 app.post('/api/messages/send', requireAuth, messagingLimiter, async (req, res) => {
   try {
@@ -12586,8 +12817,7 @@ app.post('/api/messages/send', requireAuth, messagingLimiter, async (req, res) =
       subject,
       content,
       customerId,
-      customerName,
-      isApproved
+      customerName
     } = req.body;
 
     if (!messageId || !channel || !content) {
@@ -12618,295 +12848,343 @@ app.post('/api/messages/send', requireAuth, messagingLimiter, async (req, res) =
       });
     }
 
-    // 1. REQUIRE MESSAGE APPROVAL
-    if (!isApproved) {
-      return res.status(400).json({
-        success: false,
-        status: 'FAILED',
-        error: 'Message approval required. You must review and approve this message draft before dispatch.'
-      });
-    }
-
-    // 1A. Persistent Duplicate & Same-Day Customer Outreach Prevention
-    const dupCheck = await checkPersistentIdempotencyOrDailyDuplicate({
+    // 1. ATOMICALLY CLAIM PERSISTED SERVER-SIDE HUMAN APPROVAL (never trust req.body.isApproved)
+    const approvalRecipient = channel === 'email' ? String(recipientEmail || '') : String(recipientPhone || '');
+    const approvalClaim = await db.messageApprovals.claimForDispatch({
       workspaceId: targetWorkspace,
       messageId: String(messageId),
       channel,
-      customerId: customerId ? String(customerId) : undefined,
+      recipient: approvalRecipient,
+      subject: subject ? String(subject) : undefined,
       content: String(content)
     });
-    if (dupCheck.isDuplicate) {
-      return res.status(409).json({
+    if (!approvalClaim.allowed) {
+      const denied = approvalClaim as { allowed: false; statusCode: number; code: string; error: string };
+      return res.status(denied.statusCode).json({
         success: false,
-        status: 'DUPLICATE_SUPPRESSED',
-        duplicate: true,
-        providerMessageId: dupCheck.existingProviderId,
-        error: dupCheck.reason || 'Duplicate outbound message prevented.'
+        status: denied.statusCode === 409 ? 'DUPLICATE_SUPPRESSED' : 'FAILED',
+        code: denied.code,
+        error: denied.error
       });
     }
 
-    // 1B. Check customer consent / opt-out BEFORE deducting monthly quota or dispatching
-    if (channel === 'whatsapp') {
-      const waCfg = await getEffectiveWhatsAppConfig(targetWorkspace);
-      if (!waCfg.configured) {
-        return res.status(400).json({
+    const claimToken = approvalClaim.claimToken;
+    let finalizedSent = false;
+
+    try {
+      // 1A. Persistent Duplicate & Same-Day Customer Outreach Prevention
+      const dupCheck = await checkPersistentIdempotencyOrDailyDuplicate({
+        workspaceId: targetWorkspace,
+        messageId: String(messageId),
+        channel,
+        customerId: customerId ? String(customerId) : undefined,
+        content: String(content)
+      });
+      if (dupCheck.isDuplicate) {
+        if (dupCheck.existingProviderId) {
+          await db.messageApprovals.markSent(targetWorkspace, String(messageId), dupCheck.existingProviderId, claimToken).catch(() => {});
+          finalizedSent = true;
+        }
+        return res.status(409).json({
           success: false,
-          status: 'FAILED',
-          error: 'WhatsApp Business messaging is not connected yet for this workspace.'
+          status: 'DUPLICATE_SUPPRESSED',
+          duplicate: true,
+          providerMessageId: dupCheck.existingProviderId,
+          error: dupCheck.reason || 'Duplicate outbound message prevented.'
         });
       }
 
-      const phoneValidation = validateWhatsAppPhone(recipientPhone);
-      if (!phoneValidation.isValid || !phoneValidation.normalized) {
-        return res.status(400).json({
-          success: false,
-          status: 'FAILED',
-          error: phoneValidation.error || 'Invalid customer phone number.'
-        });
-      }
-
-      const optedOut =
-        isPhoneOptedOut(phoneValidation.normalized) ||
-        (await db.unsubscribes.has('whatsapp', phoneValidation.normalized).catch(() => false)) ||
-        (await db.unsubscribes.has('whatsapp', `+${phoneValidation.normalized}`).catch(() => false));
-      if (optedOut) {
-        markPhoneOptedOut(phoneValidation.normalized);
-        return res.status(403).json({
-          success: false,
-          status: 'OPTED_OUT',
-          code: 'RECIPIENT_OPTED_OUT',
-          error: 'Recipient has opted out of WhatsApp retention messages (STOP).'
-        });
-      }
-
-      const msgUsage = checkAndRecordMessageUsage(targetWorkspace, channel);
-      if (!msgUsage.allowed) {
-        return res.status(403).json({
-          success: false,
-          status: 'FAILED',
-          error: msgUsage.error,
-          code: 'MESSAGE_LIMIT_REACHED'
-        });
-      }
-
-      const waEndpoint = `https://graph.facebook.com/v18.0/${waCfg.phoneNumberId}/messages`;
-      let lastWaErr = 'WhatsApp connection failed';
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-          const waRes = await fetch(waEndpoint, {
-            method: 'POST',
-            signal: AbortSignal.timeout(10000),
-            headers: {
-              'Authorization': `Bearer ${waCfg.accessToken}`,
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-              messaging_product: 'whatsapp',
-              recipient_type: 'individual',
-              to: phoneValidation.normalized,
-              type: 'text',
-              text: {
-                preview_url: false,
-                body: content
-              }
-            })
+      // 1B. Check customer consent / opt-out BEFORE deducting monthly quota or dispatching
+      if (channel === 'whatsapp') {
+        const waCfg = await getEffectiveWhatsAppConfig(targetWorkspace);
+        if (!waCfg.configured) {
+          return res.status(400).json({
+            success: false,
+            status: 'FAILED',
+            error: 'WhatsApp Business messaging is not connected yet for this workspace.'
           });
-
-          const waData = await waRes.json().catch(() => ({}));
-          if (waRes.ok) {
-            const providerMessageId = waData?.messages?.[0]?.id || `wamid_${Date.now()}`;
-            await recordPersistentOutboundSend({
-              workspaceId: targetWorkspace,
-              messageId: String(messageId),
-              channel: 'whatsapp',
-              customerId: customerId ? String(customerId) : undefined,
-              recipient: phoneValidation.normalized,
-              content: String(content),
-              providerMessageId
-            });
-            const fbCtx = getFirebaseCtx(req);
-            if (fbCtx) {
-              await firebaseBackend.outboundMessages.upsert(fbCtx, {
-                id: messageId,
-                customerId,
-                customerName,
-                channel: 'whatsapp',
-                recipient: String(recipientPhone || ''),
-                content,
-                status: 'SENT',
-                providerMessageId
-              }).catch(() => {});
-            }
-            return res.json({
-              success: true,
-              status: 'SENT',
-              messageId,
-              channel: 'whatsapp',
-              providerMessageId,
-              sentAt: new Date().toISOString(),
-              message: `WhatsApp message successfully dispatched to ${recipientPhone}.`
-            });
-          }
-
-          const rawErr = waData?.error?.message || waData?.error?.error_user_msg || `Meta API HTTP ${waRes.status}`;
-          lastWaErr = sanitizeErrorMessage(rawErr);
-          if (waRes.status >= 400 && waRes.status < 500) {
-            return res.status(400).json({
-              success: false,
-              status: 'FAILED',
-              error: `WhatsApp delivery rejected: ${lastWaErr}`
-            });
-          }
-        } catch (networkErr: any) {
-          lastWaErr = sanitizeErrorMessage(networkErr?.message || 'Network error calling WhatsApp API');
         }
-        if (attempt < 3) {
-          await new Promise(resolve => setTimeout(resolve, 400 * Math.pow(2, attempt - 1)));
+
+        const phoneValidation = validateWhatsAppPhone(recipientPhone);
+        if (!phoneValidation.isValid || !phoneValidation.normalized) {
+          return res.status(400).json({
+            success: false,
+            status: 'FAILED',
+            error: phoneValidation.error || 'Invalid customer phone number.'
+          });
         }
-      }
 
-      return res.status(502).json({
-        success: false,
-        status: 'FAILED',
-        error: `WhatsApp connection failed after retries: ${lastWaErr}`
-      });
-    }
+        const optedOut =
+          isPhoneOptedOut(phoneValidation.normalized) ||
+          (await db.unsubscribes.has('whatsapp', phoneValidation.normalized).catch(() => false)) ||
+          (await db.unsubscribes.has('whatsapp', `+${phoneValidation.normalized}`).catch(() => false));
+        if (optedOut) {
+          markPhoneOptedOut(phoneValidation.normalized);
+          return res.status(403).json({
+            success: false,
+            status: 'OPTED_OUT',
+            code: 'RECIPIENT_OPTED_OUT',
+            error: 'Recipient has opted out of WhatsApp retention messages (STOP).'
+          });
+        }
 
-    // 3. DISPATCH THROUGH REAL RESEND EMAIL API
-    if (channel === 'email') {
-      const resendCfg = await getEffectiveResendConfig(targetWorkspace);
-      if (!resendCfg.configured) {
-        return res.status(400).json({
-          success: false,
-          status: 'FAILED',
-          error: 'Email delivery is not connected yet for this workspace.'
-        });
-      }
+        const stagingWaGate = checkStagingWhatsappRecipientAllowed(phoneValidation.normalized);
+        if (!stagingWaGate.allowed) {
+          return res.status(403).json({
+            success: false,
+            status: 'BLOCKED_STAGING_SANDBOX',
+            code: 'STAGING_OUTBOUND_BLOCKED',
+            error: stagingWaGate.reason || 'WhatsApp recipient blocked by staging sandbox guard.'
+          });
+        }
 
-      const emailValidation = validateCustomerEmail(recipientEmail);
-      if (!emailValidation.isValid) {
-        return res.status(400).json({
-          success: false,
-          status: 'FAILED',
-          error: emailValidation.error || 'Invalid customer email address.'
-        });
-      }
+        const msgUsage = checkAndRecordMessageUsage(targetWorkspace, channel);
+        if (!msgUsage.allowed) {
+          return res.status(403).json({
+            success: false,
+            status: 'FAILED',
+            error: msgUsage.error,
+            code: 'MESSAGE_LIMIT_REACHED'
+          });
+        }
 
-      const recipientEmailClean = String(recipientEmail).trim().toLowerCase();
-      const unsubscribed =
-        isEmailUnsubscribed(recipientEmailClean) ||
-        (await db.unsubscribes.has('email', recipientEmailClean).catch(() => false));
-      if (unsubscribed) {
-        markEmailUnsubscribed(recipientEmailClean);
-        return res.status(403).json({
-          success: false,
-          status: 'OPTED_OUT',
-          code: 'RECIPIENT_UNSUBSCRIBED',
-          error: 'Recipient has unsubscribed from outbound retention emails.'
-        });
-      }
-
-      const msgUsage = checkAndRecordMessageUsage(targetWorkspace, channel);
-      if (!msgUsage.allowed) {
-        return res.status(403).json({
-          success: false,
-          status: 'FAILED',
-          error: msgUsage.error,
-          code: 'MESSAGE_LIMIT_REACHED'
-        });
-      }
-
-      const emailSubject = subject || `Checking in regarding your ${customerName || 'workspace'} account`;
-      const siteBase = (process.env.APP_URL || process.env.VITE_SITE_URL || 'https://churnveda.com').trim().replace(/\/+$/, '');
-      const unsubscribeUrl = `${siteBase}/api/communications/unsubscribe?email=${encodeURIComponent(recipientEmailClean)}`;
-      const postalAddress = (process.env.POSTAL_ADDRESS || 'Churnveda Support · Business Postal Address').trim();
-      const textWithFooter = String(content).includes('/unsubscribe')
-        ? String(content)
-        : `${content}\n\n---\nUnsubscribe: ${unsubscribeUrl}\n${postalAddress}`;
-      const htmlBody = `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 14px; line-height: 1.6; color: #111827;"><div style="white-space: pre-wrap;">${escapeHtml(content)}</div><hr style="margin: 24px 0 12px; border: 0; border-top: 1px solid #e5e7eb;" /><div style="font-size: 12px; color: #6b7280; line-height: 1.5;"><p style="margin: 0 0 4px;"><a href="${unsubscribeUrl}" style="color: #1e3a8a; text-decoration: underline;">Unsubscribe from future emails</a></p><p style="margin: 0;">${escapeHtml(postalAddress)}</p></div></div>`;
-
-      let lastResendErr = 'Resend connection failed';
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-          const resendRes = await fetch('https://api.resend.com/emails', {
-            method: 'POST',
-            signal: AbortSignal.timeout(10000),
-            headers: {
-              'Authorization': `Bearer ${resendCfg.apiKey}`,
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-              from: resendCfg.fromEmail,
-              to: [recipientEmailClean],
-              subject: emailSubject,
+        const waEndpoint = `https://graph.facebook.com/v18.0/${waCfg.phoneNumberId}/messages`;
+        let lastWaErr = 'WhatsApp connection failed';
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            const waRes = await fetch(waEndpoint, {
+              method: 'POST',
+              signal: AbortSignal.timeout(10000),
               headers: {
-                'List-Unsubscribe': `<${unsubscribeUrl}>`,
-                'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click'
+                'Authorization': `Bearer ${waCfg.accessToken}`,
+                'Content-Type': 'application/json'
               },
-              text: textWithFooter,
-              html: htmlBody
-            })
-          });
-
-          const resendData = await resendRes.json().catch(() => ({}));
-          if (resendRes.ok) {
-            const providerMessageId = resendData?.id || `resend_${Date.now()}`;
-            await recordPersistentOutboundSend({
-              workspaceId: targetWorkspace,
-              messageId: String(messageId),
-              channel: 'email',
-              customerId: customerId ? String(customerId) : undefined,
-              recipient: recipientEmailClean,
-              content: String(content),
-              providerMessageId
+              body: JSON.stringify({
+                messaging_product: 'whatsapp',
+                recipient_type: 'individual',
+                to: phoneValidation.normalized,
+                type: 'text',
+                text: {
+                  preview_url: false,
+                  body: content
+                }
+              })
             });
-            const fbCtx = getFirebaseCtx(req);
-            if (fbCtx) {
-              await firebaseBackend.outboundMessages.upsert(fbCtx, {
-                id: messageId,
-                customerId,
-                customerName,
-                channel: 'email',
-                recipient: recipientEmailClean,
-                subject: emailSubject,
-                content,
-                status: 'SENT',
+
+            const waData = await waRes.json().catch(() => ({}));
+            if (waRes.ok) {
+              const providerMessageId = waData?.messages?.[0]?.id || `wamid_${Date.now()}`;
+              await db.messageApprovals.markSent(targetWorkspace, String(messageId), providerMessageId, claimToken).catch(() => {});
+              finalizedSent = true;
+              await recordPersistentOutboundSend({
+                workspaceId: targetWorkspace,
+                messageId: String(messageId),
+                channel: 'whatsapp',
+                customerId: customerId ? String(customerId) : undefined,
+                recipient: phoneValidation.normalized,
+                content: String(content),
                 providerMessageId
-              }).catch(() => {});
+              });
+              const fbCtx = getFirebaseCtx(req);
+              if (fbCtx) {
+                await firebaseBackend.outboundMessages.upsert(fbCtx, {
+                  id: messageId,
+                  customerId,
+                  customerName,
+                  channel: 'whatsapp',
+                  recipient: String(recipientPhone || ''),
+                  content,
+                  status: 'SENT',
+                  providerMessageId
+                }).catch(() => {});
+              }
+              return res.json({
+                success: true,
+                status: 'SENT',
+                messageId,
+                channel: 'whatsapp',
+                providerMessageId,
+                sentAt: new Date().toISOString(),
+                message: `WhatsApp message successfully dispatched to ${recipientPhone}.`
+              });
             }
-            return res.json({
-              success: true,
-              status: 'SENT',
-              messageId,
-              channel: 'email',
-              providerMessageId,
-              sentAt: new Date().toISOString(),
-              message: `Email successfully dispatched to ${recipientEmail} via Resend API.`
-            });
-          }
 
-          const rawErr = resendData?.message || resendData?.name || `Resend API HTTP ${resendRes.status}`;
-          lastResendErr = sanitizeErrorMessage(rawErr);
-          if (resendRes.status >= 400 && resendRes.status < 500) {
-            return res.status(400).json({
-              success: false,
-              status: 'FAILED',
-              error: `Resend API rejected email send: ${lastResendErr}`
-            });
+            const rawErr = waData?.error?.message || waData?.error?.error_user_msg || `Meta API HTTP ${waRes.status}`;
+            lastWaErr = sanitizeErrorMessage(rawErr);
+            if (waRes.status >= 400 && waRes.status < 500) {
+              return res.status(400).json({
+                success: false,
+                status: 'FAILED',
+                error: `WhatsApp delivery rejected: ${lastWaErr}`
+              });
+            }
+          } catch (networkErr: any) {
+            lastWaErr = sanitizeErrorMessage(networkErr?.message || 'Network error calling WhatsApp API');
           }
-        } catch (networkErr: any) {
-          lastResendErr = sanitizeErrorMessage(networkErr?.message || 'Network error calling Resend API');
+          if (attempt < 3) {
+            await new Promise(resolve => setTimeout(resolve, 400 * Math.pow(2, attempt - 1)));
+          }
         }
-        if (attempt < 3) {
-          await new Promise(resolve => setTimeout(resolve, 400 * Math.pow(2, attempt - 1)));
-        }
+
+        return res.status(502).json({
+          success: false,
+          status: 'FAILED',
+          error: `WhatsApp connection failed after retries: ${lastWaErr}`
+        });
       }
 
-      return res.status(502).json({
-        success: false,
-        status: 'FAILED',
-        error: `Resend connection failed after retries: ${lastResendErr}`
-      });
+      // 3. DISPATCH THROUGH REAL RESEND EMAIL API
+      if (channel === 'email') {
+        const resendCfg = await getEffectiveResendConfig(targetWorkspace);
+        if (!resendCfg.configured) {
+          return res.status(400).json({
+            success: false,
+            status: 'FAILED',
+            error: 'Email delivery is not connected yet for this workspace.'
+          });
+        }
+
+        const emailValidation = validateCustomerEmail(recipientEmail);
+        if (!emailValidation.isValid) {
+          return res.status(400).json({
+            success: false,
+            status: 'FAILED',
+            error: emailValidation.error || 'Invalid customer email address.'
+          });
+        }
+
+        const recipientEmailClean = String(recipientEmail).trim().toLowerCase();
+        const unsubscribed =
+          isEmailUnsubscribed(recipientEmailClean) ||
+          (await db.unsubscribes.has('email', recipientEmailClean).catch(() => false));
+        if (unsubscribed) {
+          markEmailUnsubscribed(recipientEmailClean);
+          return res.status(403).json({
+            success: false,
+            status: 'OPTED_OUT',
+            code: 'RECIPIENT_UNSUBSCRIBED',
+            error: 'Recipient has unsubscribed from outbound retention emails.'
+          });
+        }
+
+        const stagingEmailGate = checkStagingEmailRecipientAllowed(recipientEmailClean);
+        if (!stagingEmailGate.allowed) {
+          return res.status(403).json({
+            success: false,
+            status: 'BLOCKED_STAGING_SANDBOX',
+            code: 'STAGING_OUTBOUND_BLOCKED',
+            error: stagingEmailGate.reason || 'Email recipient blocked by staging sandbox guard.'
+          });
+        }
+
+        const msgUsage = checkAndRecordMessageUsage(targetWorkspace, channel);
+        if (!msgUsage.allowed) {
+          return res.status(403).json({
+            success: false,
+            status: 'FAILED',
+            error: msgUsage.error,
+            code: 'MESSAGE_LIMIT_REACHED'
+          });
+        }
+
+        const emailSubject = subject || `Checking in regarding your ${customerName || 'workspace'} account`;
+        const siteBase = (process.env.APP_URL || process.env.VITE_SITE_URL || 'https://churnveda.com').trim().replace(/\/+$/, '');
+        const unsubscribeUrl = `${siteBase}/api/communications/unsubscribe?email=${encodeURIComponent(recipientEmailClean)}`;
+        const postalAddress = (process.env.POSTAL_ADDRESS || 'Churnveda Support · Business Postal Address').trim();
+        const textWithFooter = String(content).includes('/unsubscribe')
+          ? String(content)
+          : `${content}\n\n---\nUnsubscribe: ${unsubscribeUrl}\n${postalAddress}`;
+        const htmlBody = `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 14px; line-height: 1.6; color: #111827;"><div style="white-space: pre-wrap;">${escapeHtml(content)}</div><hr style="margin: 24px 0 12px; border: 0; border-top: 1px solid #e5e7eb;" /><div style="font-size: 12px; color: #6b7280; line-height: 1.5;"><p style="margin: 0 0 4px;"><a href="${unsubscribeUrl}" style="color: #1e3a8a; text-decoration: underline;">Unsubscribe from future emails</a></p><p style="margin: 0;">${escapeHtml(postalAddress)}</p></div></div>`;
+
+        let lastResendErr = 'Resend connection failed';
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            const resendRes = await fetch('https://api.resend.com/emails', {
+              method: 'POST',
+              signal: AbortSignal.timeout(10000),
+              headers: {
+                'Authorization': `Bearer ${resendCfg.apiKey}`,
+                'Content-Type': 'application/json'
+              },
+              body: JSON.stringify({
+                from: resendCfg.fromEmail,
+                to: [recipientEmailClean],
+                subject: emailSubject,
+                headers: {
+                  'List-Unsubscribe': `<${unsubscribeUrl}>`,
+                  'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click'
+                },
+                text: textWithFooter,
+                html: htmlBody
+              })
+            });
+
+            const resendData = await resendRes.json().catch(() => ({}));
+            if (resendRes.ok) {
+              const providerMessageId = resendData?.id || `resend_${Date.now()}`;
+              await db.messageApprovals.markSent(targetWorkspace, String(messageId), providerMessageId, claimToken).catch(() => {});
+              finalizedSent = true;
+              await recordPersistentOutboundSend({
+                workspaceId: targetWorkspace,
+                messageId: String(messageId),
+                channel: 'email',
+                customerId: customerId ? String(customerId) : undefined,
+                recipient: recipientEmailClean,
+                content: String(content),
+                providerMessageId
+              });
+              const fbCtx = getFirebaseCtx(req);
+              if (fbCtx) {
+                await firebaseBackend.outboundMessages.upsert(fbCtx, {
+                  id: messageId,
+                  customerId,
+                  customerName,
+                  channel: 'email',
+                  recipient: recipientEmailClean,
+                  subject: emailSubject,
+                  content,
+                  status: 'SENT',
+                  providerMessageId
+                }).catch(() => {});
+              }
+              return res.json({
+                success: true,
+                status: 'SENT',
+                messageId,
+                channel: 'email',
+                providerMessageId,
+                sentAt: new Date().toISOString(),
+                message: `Email successfully dispatched to ${recipientEmail} via Resend API.`
+              });
+            }
+
+            const rawErr = resendData?.message || resendData?.name || `Resend API HTTP ${resendRes.status}`;
+            lastResendErr = sanitizeErrorMessage(rawErr);
+            if (resendRes.status >= 400 && resendRes.status < 500) {
+              return res.status(400).json({
+                success: false,
+                status: 'FAILED',
+                error: `Resend API rejected email send: ${lastResendErr}`
+              });
+            }
+          } catch (networkErr: any) {
+            lastResendErr = sanitizeErrorMessage(networkErr?.message || 'Network error calling Resend API');
+          }
+          if (attempt < 3) {
+            await new Promise(resolve => setTimeout(resolve, 400 * Math.pow(2, attempt - 1)));
+          }
+        }
+
+        return res.status(502).json({
+          success: false,
+          status: 'FAILED',
+          error: `Resend connection failed after retries: ${lastResendErr}`
+        });
+      }
+    } finally {
+      if (!finalizedSent) {
+        await db.messageApprovals.releaseClaim(targetWorkspace, String(messageId), claimToken).catch(() => {});
+      }
     }
   } catch (err: any) {
     res.status(500).json({
@@ -12924,7 +13202,6 @@ app.post('/api/messages/send', requireAuth, messagingLimiter, async (req, res) =
 // 19A. Enqueue Approved Retention Messages (Area 2, 4)
 app.post('/api/queue/enqueue', requireAuth, messagingLimiter, async (req, res) => {
   try {
-    const user = (req as any).user as DbUser;
     const workspaceId = (req as any).workspaceId as string;
 
     // Support single item or batch items
@@ -12937,6 +13214,7 @@ app.post('/api/queue/enqueue', requireAuth, messagingLimiter, async (req, res) =
     }
 
     const enqueuedItems: any[] = [];
+    let newlyEnqueuedCount = 0;
     let duplicatesBlocked = 0;
 
     for (const msg of rawMessages) {
@@ -12944,42 +13222,96 @@ app.post('/api/queue/enqueue', requireAuth, messagingLimiter, async (req, res) =
         continue;
       }
 
-      // Mandatory approval gate
-      if (!msg.isApproved) {
+      if (msg.channel !== 'whatsapp' && msg.channel !== 'email') {
         return res.status(400).json({
           success: false,
-          error: `Message ${msg.messageId} requires approval before enqueuing. AI drafts cannot be sent automatically without human approval.`
+          error: `Invalid channel "${msg.channel}" for message ${msg.messageId}.`
         });
       }
 
-      // Server-side monthly message quota check
-      const msgUsage = checkAndRecordMessageUsage(workspaceId, msg.channel);
-      if (!msgUsage.allowed) {
+      const recipient =
+        msg.channel === 'email'
+          ? String(msg.recipientEmail || msg.customerEmail || '')
+          : String(msg.recipientPhone || msg.customerPhone || '');
+
+      const outcome = await withEnqueueKeyLock(workspaceId, String(msg.messageId), async () => {
+        // Independent server-side persisted approval gate (never trust msg.isApproved)
+        const approvalCheck = await db.messageApprovals.verifyForDispatch({
+          workspaceId,
+          messageId: String(msg.messageId),
+          channel: msg.channel,
+          recipient,
+          subject: msg.subject ? String(msg.subject) : undefined,
+          content: String(msg.content)
+        });
+        if (!approvalCheck.allowed) {
+          const denied = approvalCheck as { allowed: false; statusCode: number; code: string; error: string };
+          if (denied.code === 'MESSAGE_ALREADY_SENT' || denied.code === 'MESSAGE_SEND_IN_PROGRESS') {
+            return { kind: 'duplicate' as const, queueItem: getQueueItem(String(msg.messageId), workspaceId) };
+          }
+          return { kind: 'denied' as const, denied };
+        }
+
+        // Prevent duplicate queue jobs OR quota double-charges across concurrent requests
+        const existingQueued = getQueueItem(String(msg.messageId), workspaceId);
+        if (existingQueued && (existingQueued.status === 'QUEUED' || existingQueued.status === 'SENDING' || existingQueued.status === 'SENT')) {
+          const dupResult = enqueueApprovedMessage({
+            messageId: msg.messageId,
+            workspaceId,
+            channel: msg.channel,
+            customerId: msg.customerId || 'cust-generic',
+            customerName: msg.customerName || 'Customer',
+            recipientPhone: msg.recipientPhone || msg.customerPhone,
+            recipientEmail: msg.recipientEmail || msg.customerEmail,
+            subject: msg.subject,
+            content: msg.content,
+            isApproved: true
+          });
+          return { kind: 'duplicate' as const, queueItem: dupResult.queueItem };
+        }
+
+        // Server-side monthly message quota check (only for new queue jobs)
+        const msgUsage = checkAndRecordMessageUsage(workspaceId, msg.channel);
+        if (!msgUsage.allowed) {
+          return { kind: 'quota_exceeded' as const, error: msgUsage.error };
+        }
+
+        const result = enqueueApprovedMessage({
+          messageId: msg.messageId,
+          workspaceId,
+          channel: msg.channel,
+          customerId: msg.customerId || 'cust-generic',
+          customerName: msg.customerName || 'Customer',
+          recipientPhone: msg.recipientPhone || msg.customerPhone,
+          recipientEmail: msg.recipientEmail || msg.customerEmail,
+          subject: msg.subject,
+          content: msg.content,
+          isApproved: true
+        });
+        return { kind: result.isDuplicate ? ('duplicate' as const) : ('enqueued' as const), queueItem: result.queueItem };
+      });
+
+      if (outcome.kind === 'denied') {
+        return res.status(outcome.denied.statusCode).json({
+          success: false,
+          code: outcome.denied.code,
+          error: outcome.denied.error
+        });
+      }
+      if (outcome.kind === 'quota_exceeded') {
         return res.status(403).json({
           success: false,
-          error: msgUsage.error,
+          error: outcome.error,
           code: 'MESSAGE_LIMIT_REACHED'
         });
       }
-
-      // Enforce multi-tenant workspace ownership
-      const result = enqueueApprovedMessage({
-        messageId: msg.messageId,
-        workspaceId,
-        channel: msg.channel,
-        customerId: msg.customerId || 'cust-generic',
-        customerName: msg.customerName || 'Customer',
-        recipientPhone: msg.recipientPhone || msg.customerPhone,
-        recipientEmail: msg.recipientEmail || msg.customerEmail,
-        subject: msg.subject,
-        content: msg.content,
-        isApproved: true
-      });
-
-      enqueuedItems.push(result.queueItem);
-      if (result.isDuplicate) {
+      if (outcome.queueItem) {
+        enqueuedItems.push(outcome.queueItem);
+      }
+      if (outcome.kind === 'duplicate') {
         duplicatesBlocked++;
       } else {
+        newlyEnqueuedCount++;
         const fbCtx = getFirebaseCtx(req);
         if (fbCtx) {
           await firebaseBackend.outboundMessages.upsert(fbCtx, {
@@ -13003,11 +13335,14 @@ app.post('/api/queue/enqueue', requireAuth, messagingLimiter, async (req, res) =
 
     res.json({
       success: true,
-      enqueuedCount: enqueuedItems.length,
+      enqueuedCount: newlyEnqueuedCount,
       duplicatesBlocked,
       items: enqueuedItems,
       queueStatus: queueStats,
-      message: `Enqueued ${enqueuedItems.length} approved message(s) for delivery. Processing in sending queue.`
+      message:
+        newlyEnqueuedCount > 0
+          ? `Enqueued ${newlyEnqueuedCount} approved message(s) for delivery. Processing in sending queue.`
+          : `Duplicate enqueue blocked (${duplicatesBlocked} already queued or sent).`
     });
   } catch (err: any) {
     res.status(500).json({
@@ -13163,7 +13498,7 @@ app.post('/api/cron/daily-scan', cronScanLimiter, async (req, res) => {
     const tier = getWorkspacePlanTier(workspaceId);
     const edition = getWorkspacePlanEdition(workspaceId);
     const planLimits = getPlanLimits(tier, edition);
-    const isCronTrigger = isCronTokenValid || Boolean(req.headers['x-cron-source']);
+    const isCronTrigger = isCronTokenValid;
     const isManualTrigger = !isCronTrigger;
 
     // Enforce daily scan count limit on manual / API calls
@@ -13381,6 +13716,14 @@ function signalOrphanedServerProcesses(targetPort: number): void {
 // SERVER START & VITE MIDDLEWARE
 // ----------------------------------------------------
 async function startServer() {
+  if (isStagingRuntime()) {
+    const isolationReport = validateStagingIsolationOrThrow();
+    console.log('[Staging Isolation] Verified staging isolation gates:', {
+      databaseTarget: isolationReport.databaseTarget,
+      sqliteAutoMigrationDisabled: isolationReport.sqliteAutoMigrationDisabled
+    });
+  }
+
   const server = http.createServer(app);
   server.keepAliveTimeout = 5000;
   server.headersTimeout = 10000;
@@ -13473,6 +13816,10 @@ async function startServer() {
   try {
     await Promise.all([
       syncDatabaseOnBoot().catch((err: any) => {
+        if (isStagingRuntime()) {
+          console.error('[NoChurn Database] Fatal staging boot database error:', err?.message || err);
+          process.exit(1);
+        }
         console.warn('[NoChurn Database] Boot sync warning:', err?.message || err);
       }),
       (async () => {

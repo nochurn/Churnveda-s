@@ -28,7 +28,8 @@ const ALLOWED_BILLING_STATUSES = [
   'halted'
 ] as const;
 
-const ALLOWED_CUSTOMER_PLANS = ['Starter', 'Growth', 'Enterprise', 'Pro'] as const;
+const FIRESTORE_RULE_ALLOWED_CUSTOMER_PLANS = ['Starter', 'Growth', 'Enterprise', 'Pro'] as const;
+const ALLOWED_CUSTOMER_PLANS = ['Starter', 'Growth', 'Enterprise', 'Pro', 'Unassigned'] as const;
 const ALLOWED_PAYMENT_STATUSES = ['Current', 'Retried', 'Failed', 'Disputed'] as const;
 const ALLOWED_CUSTOMER_STATUSES = ['active', 'saved', 'churned'] as const;
 const ALLOWED_IMPORT_SOURCES = ['CSV', 'PDF', 'Razorpay', 'Mixpanel', 'Intercom', 'Manual'] as const;
@@ -88,16 +89,16 @@ function normalizeBillingStatus(
     : 'trialing';
 }
 
-function normalizeCustomerPlan(raw: unknown): 'Starter' | 'Growth' | 'Enterprise' | 'Pro' {
-  const lower = String(raw || 'Growth').trim().toLowerCase();
-  if (lower === 'starter') return 'Starter';
-  if (lower === 'enterprise') return 'Enterprise';
-  if (lower === 'pro') return 'Pro';
-  return (ALLOWED_CUSTOMER_PLANS.find((p) => p.toLowerCase() === lower) || 'Growth') as
-    | 'Starter'
-    | 'Growth'
-    | 'Enterprise'
-    | 'Pro';
+function normalizeCustomerPlan(raw: unknown): 'Starter' | 'Growth' | 'Enterprise' | 'Pro' | 'Unassigned' {
+  const lower = String(raw ?? '').trim().toLowerCase();
+  if (!lower || ['null', 'undefined', 'n/a', 'na', 'none', 'unknown', 'unassigned', 'tbd', '-', '--'].includes(lower)) {
+    return 'Unassigned';
+  }
+  if (/\b(starter|basic|tier\s*1)\b/.test(lower)) return 'Starter';
+  if (/\benterprise\b/.test(lower)) return 'Enterprise';
+  if (/\b(pro|professional|premium|tier\s*3)\b/.test(lower)) return 'Pro';
+  if (/\b(growth|standard|tier\s*2)\b/.test(lower)) return 'Growth';
+  return 'Unassigned';
 }
 
 function normalizePaymentStatus(raw: unknown): 'Current' | 'Retried' | 'Failed' | 'Disputed' {
@@ -408,9 +409,12 @@ export async function syncUserAndWorkspaceToFirestore(
             });
           }
           if (
-            existing.selectedPlan !== selectedPlan ||
-            existing.billingCycle !== billingCycle ||
-            existing.billingStatus !== billingStatus
+            isBootstrapAdmin &&
+            (
+              existing.selectedPlan !== selectedPlan ||
+              existing.billingCycle !== billingCycle ||
+              existing.billingStatus !== billingStatus
+            )
           ) {
             await updateDoc(userRef, {
               selectedPlan,
@@ -466,12 +470,24 @@ export async function syncUserAndWorkspaceToFirestore(
               : typeof existingWs.ownerId === 'string' && existingWs.ownerId.trim().length > 0
                 ? sanitizeId(existingWs.ownerId, 'usr')
                 : uid;
+            const planToWrite =
+              !isBootstrapAdmin &&
+              typeof existingWs.plan === 'string' &&
+              (ALLOWED_PLANS as readonly string[]).includes(existingWs.plan)
+                ? existingWs.plan
+                : selectedPlan;
+            const billingStatusToWrite =
+              !isBootstrapAdmin &&
+              typeof existingWs.billingStatus === 'string' &&
+              (ALLOWED_BILLING_STATUSES as readonly string[]).includes(existingWs.billingStatus)
+                ? existingWs.billingStatus
+                : billingStatus;
             await setDoc(wsRef, {
               id: workspaceId,
               name: companyName,
               ownerId: ownerIdToWrite,
-              plan: selectedPlan,
-              billingStatus,
+              plan: planToWrite,
+              billingStatus: billingStatusToWrite,
               createdAt: isFirestoreTimestamp(existingWs.createdAt) ? existingWs.createdAt : serverTimestamp(),
               updatedAt: serverTimestamp()
             });
@@ -482,7 +498,10 @@ export async function syncUserAndWorkspaceToFirestore(
                 updatedAt: serverTimestamp()
               });
             }
-            if (existingWs.plan !== selectedPlan || existingWs.billingStatus !== billingStatus) {
+            if (
+              isBootstrapAdmin &&
+              (existingWs.plan !== selectedPlan || existingWs.billingStatus !== billingStatus)
+            ) {
               await updateDoc(wsRef, {
                 plan: selectedPlan,
                 billingStatus,
@@ -667,7 +686,7 @@ function isConformingCustomerDoc(
     typeof existing.email === 'string' &&
     typeof existing.companyDomain === 'string' &&
     existing.companyDomain.length >= 1 &&
-    (ALLOWED_CUSTOMER_PLANS as readonly string[]).includes(String(existing.plan)) &&
+    (FIRESTORE_RULE_ALLOWED_CUSTOMER_PLANS as readonly string[]).includes(String(existing.plan)) &&
     (ALLOWED_PAYMENT_STATUSES as readonly string[]).includes(String(existing.paymentStatus)) &&
     (ALLOWED_CUSTOMER_STATUSES as readonly string[]).includes(String(existing.status)) &&
     hasValidOptionalSavedNotes &&
@@ -812,6 +831,11 @@ export async function upsertCustomerToFirestore(
   customer: Partial<Customer>
 ): Promise<void> {
   if (!isFirebaseFirestoreReady() || !auth.currentUser) return;
+  if (!(FIRESTORE_RULE_ALLOWED_CUSTOMER_PLANS as readonly string[]).includes(normalizeCustomerPlan(customer.plan))) {
+    // Production firestore.rules currently restricts plan writes to Starter/Growth/Enterprise/Pro;
+    // do not coerce Unassigned -> Growth or fail writes silently.
+    return;
+  }
   const runGeneration = authSessionGeneration;
   const runRawUid = auth.currentUser.uid;
   const workspaceId = sanitizeId(workspaceIdRaw, 'ws');
@@ -1037,6 +1061,9 @@ export async function batchSyncCustomersToFirestore(
 
   for (const customer of customers) {
     if (!isSessionStillActive(runGeneration, runRawUid) || !auth.currentUser) return;
+    if (!(FIRESTORE_RULE_ALLOWED_CUSTOMER_PLANS as readonly string[]).includes(normalizeCustomerPlan(customer.plan))) {
+      continue;
+    }
 
     const customerId = sanitizeId(customer.id || customer.customerId || customer.customer_id, 'cust');
     const path = `workspaces/${workspaceId}/customers/${customerId}`;

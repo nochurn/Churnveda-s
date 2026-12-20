@@ -1,15 +1,28 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isStagingRuntime } from './stagingGuard.ts';
 
 let cachedFallbackSecret: string | null = null;
 
 function getEncryptionKeyBuffer(): Buffer {
+  const isStaging = isStagingRuntime();
   const explicitKey = (process.env.INTEGRATION_ENCRYPTION_KEY || '').trim();
-  const sessionSecret = (process.env.SESSION_SECRET || '').trim();
+  const sessionSecret = isStaging ? '' : (process.env.SESSION_SECRET || '').trim();
   let secretMaterial = explicitKey || sessionSecret;
 
   if (!secretMaterial) {
+    const isProd = process.env.NODE_ENV === 'production' && !process.env.AIS_DEV_ENVIRONMENT;
+    if (isStaging) {
+      throw new Error(
+        '[Staging Isolation] Missing dedicated INTEGRATION_ENCRYPTION_KEY in staging. Falling back to SESSION_SECRET or local disk key is forbidden.'
+      );
+    }
+    if (isProd) {
+      throw new Error(
+        'Missing INTEGRATION_ENCRYPTION_KEY (or SESSION_SECRET) in production environment. Configure a persistent server-side encryption key before encrypting or decrypting integration credentials.'
+      );
+    }
     if (!cachedFallbackSecret) {
       const dataDir = process.env.CHURNVEDA_DATA_DIR?.trim()
         ? path.resolve(process.env.CHURNVEDA_DATA_DIR.trim())
@@ -24,14 +37,6 @@ function getEncryptionKeyBuffer(): Buffer {
       }
       if (!cachedFallbackSecret) {
         cachedFallbackSecret = crypto.randomBytes(32).toString('hex');
-        try {
-          if (!fs.existsSync(dataDir)) {
-            fs.mkdirSync(dataDir, { recursive: true });
-          }
-          fs.writeFileSync(keyFile, cachedFallbackSecret, { mode: 0o600 });
-        } catch {
-          // ignore write error in read-only env
-        }
       }
     }
     secretMaterial = cachedFallbackSecret;

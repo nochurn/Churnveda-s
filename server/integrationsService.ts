@@ -592,9 +592,19 @@ export async function syncStripeWorkspaceCustomers(
 
     // Compute monthly MRR from active/trialing/past_due subscriptions
     let mrrUsd = 0;
-    let planName: Customer['plan'] = 'Starter';
+    let planName: Customer['plan'] = 'Unassigned';
     let subStatusRaw = 'active';
     let renewalDays = 30;
+
+    const matchExplicitPlan = (label?: unknown): Customer['plan'] | null => {
+      const s = String(label || '').trim().toLowerCase();
+      if (!s) return null;
+      if (/\b(starter|basic|tier\s*1)\b/.test(s)) return 'Starter';
+      if (/\benterprise\b/.test(s)) return 'Enterprise';
+      if (/\b(pro|professional|premium|tier\s*3)\b/.test(s)) return 'Pro';
+      if (/\b(growth|standard|tier\s*2)\b/.test(s)) return 'Growth';
+      return null;
+    };
 
     const primarySub = custSubs.find((s) => ['active', 'trialing', 'past_due', 'unpaid'].includes(s.status)) || custSubs[0];
     if (primarySub) {
@@ -606,6 +616,14 @@ export async function syncStripeWorkspaceCustomers(
       for (const item of items) {
         const price = item.price || item.plan;
         if (!price) continue;
+        if (planName === 'Unassigned') {
+          const explicitPlan =
+            matchExplicitPlan(price.nickname) ||
+            matchExplicitPlan(price.metadata?.plan) ||
+            matchExplicitPlan(typeof price.product === 'object' ? price.product?.name : undefined) ||
+            matchExplicitPlan(item.plan?.nickname);
+          if (explicitPlan) planName = explicitPlan;
+        }
         const unitAmount = Number(price.unit_amount ?? price.amount ?? 0) / 100;
         const qty = Number(item.quantity || 1);
         const interval = price.recurring?.interval || price.interval || 'month';
@@ -620,8 +638,6 @@ export async function syncStripeWorkspaceCustomers(
           mrrUsd += (unitAmount * qty) / intervalCount;
         }
       }
-      if (mrrUsd >= 1000) planName = 'Enterprise';
-      else if (mrrUsd >= 250) planName = 'Growth';
     }
 
     const failedInv = custInvs.find((i) => i.status === 'open' && (i.attempt_count || 0) > 0) ||
@@ -810,7 +826,17 @@ export async function syncRazorpayWorkspaceCustomers(
       usageTrendPercentage: isHaltedOrCancelled ? -55 : 0
     });
 
-    const planName: Customer['plan'] = mrr >= 1000 ? 'Enterprise' : mrr >= 250 ? 'Growth' : 'Starter';
+    const rawPlanHint = String(primarySub?.notes?.plan || rc?.notes?.plan || '').trim().toLowerCase();
+    const planName: Customer['plan'] =
+      /\b(starter|basic|tier\s*1)\b/.test(rawPlanHint)
+        ? 'Starter'
+        : /\benterprise\b/.test(rawPlanHint)
+        ? 'Enterprise'
+        : /\b(pro|professional|premium|tier\s*3)\b/.test(rawPlanHint)
+        ? 'Pro'
+        : /\b(growth|standard|tier\s*2)\b/.test(rawPlanHint)
+        ? 'Growth'
+        : 'Unassigned';
     const domain = email.includes('@') ? email.split('@')[1] : 'razorpay-customer.local';
 
     mappedCustomers.push({

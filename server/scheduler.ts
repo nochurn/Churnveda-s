@@ -12,6 +12,7 @@
 
 import { db } from './db.ts';
 import { isEmailConfigured, sanitizeOutboundError } from './outboundQueue.ts';
+import { checkStagingEmailRecipientAllowed } from './stagingGuard.ts';
 import { isAtRiskScore } from '../src/config/riskThresholds.ts';
 
 export interface DailySchedulerConfig {
@@ -229,6 +230,14 @@ async function sendOwnerBriefEmail(brief: OwnerRetentionBrief): Promise<{
     return {
       status: 'pending_credentials',
       message: 'Email integration is not configured yet. Brief prepared and stored in dashboard.'
+    };
+  }
+
+  const stagingEmailGate = checkStagingEmailRecipientAllowed(brief.ownerNotificationEmail);
+  if (!stagingEmailGate.allowed) {
+    return {
+      status: 'failed',
+      message: stagingEmailGate.reason || 'Owner brief email blocked by staging sandbox guard.'
     };
   }
 

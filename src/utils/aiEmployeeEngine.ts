@@ -19,8 +19,8 @@ export function calculatePriorityComponents(customer: Customer, maxMrr: number =
   riskScore: number;
 } {
   // 1. Risk Score (0-100)
-  const rawRisk = Number(customer.risk_score ?? customer.riskScore ?? 50);
-  const riskScore = Math.min(100, Math.max(0, isNaN(rawRisk) ? 50 : rawRisk));
+  const rawRisk = Number(customer.risk_score ?? customer.riskScore ?? 0);
+  const riskScore = Math.min(100, Math.max(0, isNaN(rawRisk) ? 0 : rawRisk));
 
   // 2. Revenue Importance (0-100)
   const mrr = Number(customer.mrr ?? 0);
@@ -278,11 +278,24 @@ export function generatePersonalizedDrafts(
   let emailDraft = '';
 
   switch (action) {
-    case 'Support Recovery':
-      whatsappDraft = `Hi ${firstName}, saw you recently had a support inquiry with our team. Wanted to make sure everything was taken care of for ${companyName}. How are things working for you right now?`;
-      emailSubject = `Following up on your recent support request`;
-      emailDraft = `Hi ${firstName},\n\nI noticed your team recently opened a support inquiry with us and wanted to personally follow up to make sure everything got resolved smoothly.\n\nWe want to ensure your setup${featureClause} runs without any friction. Are you still experiencing any hurdles, or is everything back on track?\n\nHappy to jump on a quick call if needed.\n\nBest regards,\n${senderName}`;
+    case 'Support Recovery': {
+      const hasFailedPayment = ['Failed', 'Retried', 'Disputed'].includes(customer.paymentStatus || '');
+      const openTickets = Number(customer.openTicketsCount ?? customer.open_support_tickets ?? 0);
+      if (hasFailedPayment && openTickets === 0) {
+        whatsappDraft = `Hi ${firstName}, quick heads-up—we noticed a recent billing issue on the ${companyName} account (${customer.paymentStatus}). Let me know if you need an updated payment link or any help resolving it so there's no interruption.`;
+        emailSubject = `Action needed: Recent payment issue for ${companyName}`;
+        emailDraft = `Hi ${firstName},\n\nI noticed a recent payment status update (${customer.paymentStatus}) on your ${companyName} account and wanted to reach out directly before it causes any interruption to your team's access.\n\nIf you need a fresh payment link, an invoice copy, or help updating your billing method, just reply here and I'll get that sorted right away.\n\nBest regards,\n${senderName}`;
+      } else if (hasFailedPayment && openTickets > 0) {
+        whatsappDraft = `Hi ${firstName}, saw ${companyName} has both a recent payment issue (${customer.paymentStatus}) and an open support request. Wanted to follow up personally to make sure both get resolved smoothly.`;
+        emailSubject = `Following up on your payment status and support request`;
+        emailDraft = `Hi ${firstName},\n\nI noticed your team recently opened a support inquiry and also has a recent payment status update (${customer.paymentStatus}) on the ${companyName} account.\n\nI wanted to follow up personally to make sure both are resolved smoothly so your team's setup${featureClause} runs without any interruption. Happy to share an updated payment link or jump on a quick call if helpful.\n\nBest regards,\n${senderName}`;
+      } else {
+        whatsappDraft = `Hi ${firstName}, saw you recently had a support inquiry with our team. Wanted to make sure everything was taken care of for ${companyName}. How are things working for you right now?`;
+        emailSubject = `Following up on your recent support request`;
+        emailDraft = `Hi ${firstName},\n\nI noticed your team recently opened a support inquiry with us and wanted to personally follow up to make sure everything got resolved smoothly.\n\nWe want to ensure your setup${featureClause} runs without any friction. Are you still experiencing any hurdles, or is everything back on track?\n\nHappy to jump on a quick call if needed.\n\nBest regards,\n${senderName}`;
+      }
       break;
+    }
 
     case 'VIP Outreach':
       whatsappDraft = `Hi ${firstName}, checking in on how ${companyName} is doing with the platform. As one of our key accounts, I'd love to make sure you have everything you need for the upcoming quarter.`;
@@ -402,9 +415,9 @@ export function identifyTop5Priorities(
 ): Top5CustomerPriority[] {
   if (!Array.isArray(customers) || customers.length === 0) return [];
 
-  // Filter out customers that are already saved or churned, unless needed
+  // Filter out customers that are already saved or churned
   const activePool = customers.filter(c => c.status !== 'saved' && c.status !== 'churned');
-  const pool = activePool.length > 0 ? activePool : customers;
+  const pool = activePool;
 
   const maxMrr = Math.max(...customers.map(c => Number(c.mrr || 0)), 2000);
 

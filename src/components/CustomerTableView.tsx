@@ -326,6 +326,7 @@ export const CustomerTableView: React.FC<CustomerTableViewProps> = ({
               <option value="Growth">Growth</option>
               <option value="Starter">Starter</option>
               <option value="Pro">Pro</option>
+              <option value="Unassigned">Unassigned</option>
             </select>
           </div>
 
@@ -502,7 +503,7 @@ export const CustomerTableView: React.FC<CustomerTableViewProps> = ({
                     {/* Plan */}
                     <td className="py-3 px-3 whitespace-nowrap">
                       <span className="text-[11px] font-medium text-gray-700 bg-gray-100 px-2 py-0.5 rounded">
-                        {cust.plan || 'Starter'}
+                        {cust.plan || 'Unassigned'}
                       </span>
                     </td>
 
@@ -702,7 +703,9 @@ export const CustomerTableView: React.FC<CustomerTableViewProps> = ({
                   <div className="flex items-center justify-between">
                     <span className="text-gray-600 font-medium">Risk Level:</span>
                     <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                      (targetCust.riskCategory === 'Critical' || String(targetCust.riskCategory || '').toLowerCase() === 'critical' || isCriticalRiskScore(targetCust.risk_score ?? targetCust.riskScore))
+                      (targetCust.riskCategory === 'Insufficient Data' || targetCust.riskConfidence === 'Insufficient Data')
+                        ? 'bg-gray-100 text-gray-700'
+                        : (targetCust.riskCategory === 'Critical' || String(targetCust.riskCategory || '').toLowerCase() === 'critical' || isCriticalRiskScore(targetCust.risk_score ?? targetCust.riskScore))
                         ? 'bg-red-100 text-red-800'
                         : (targetCust.riskCategory === 'High' || String(targetCust.riskCategory || '').toLowerCase() === 'high' || isAtRiskScore(targetCust.risk_score ?? targetCust.riskScore))
                         ? 'bg-orange-100 text-orange-800'
@@ -710,7 +713,11 @@ export const CustomerTableView: React.FC<CustomerTableViewProps> = ({
                         ? 'bg-amber-100 text-amber-800'
                         : 'bg-emerald-100 text-emerald-800'
                     }`}>
-                      {targetCust.riskCategory ? targetCust.riskCategory.toUpperCase() : `Score ${targetCust.riskScore ?? 0}`}
+                      {(targetCust.riskCategory === 'Insufficient Data' || targetCust.riskConfidence === 'Insufficient Data')
+                        ? 'INSUFFICIENT DATA'
+                        : targetCust.riskCategory
+                        ? targetCust.riskCategory.toUpperCase()
+                        : `Score ${targetCust.riskScore ?? 0}`}
                     </span>
                   </div>
                 </div>

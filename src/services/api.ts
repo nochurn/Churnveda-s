@@ -1898,7 +1898,7 @@ export interface SendMessagePayload {
   content: string;
   customerId?: string;
   customerName?: string;
-  isApproved: boolean;
+  isApproved?: boolean;
 }
 
 export interface SendMessageResponse {
@@ -1931,6 +1931,58 @@ export async function testOutboundConfig(channel: 'whatsapp' | 'email'): Promise
   return res.json();
 }
 
+export async function approveRetentionMessageOnServer(
+  messageId: string,
+  payload: {
+    channel: 'whatsapp' | 'email';
+    customerId?: string;
+    recipientEmail?: string;
+    recipientPhone?: string;
+    subject?: string;
+    content: string;
+  }
+): Promise<{
+  success: boolean;
+  code?: string;
+  error?: string;
+  approval?: {
+    messageId: string;
+    workspaceId: string;
+    channel: 'whatsapp' | 'email';
+    status: string;
+    approvedByEmail?: string | null;
+    approvedAt?: string | null;
+    expiresAt?: string | null;
+  };
+}> {
+  const res = await apiFetch(`/api/messages/${encodeURIComponent(messageId)}/approve`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  return res.json();
+}
+
+export async function revokeRetentionMessageApprovalOnServer(
+  messageId: string
+): Promise<{
+  success: boolean;
+  code?: string;
+  error?: string;
+  approval?: {
+    messageId: string;
+    workspaceId: string;
+    status: string;
+  };
+}> {
+  const res = await apiFetch(`/api/messages/${encodeURIComponent(messageId)}/revoke-approval`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({})
+  });
+  return res.json();
+}
+
 export async function sendRetentionMessage(payload: SendMessagePayload): Promise<SendMessageResponse> {
   const res = await apiFetch('/api/messages/send', {
     method: 'POST',
@@ -1949,6 +2001,8 @@ export async function enqueueRetentionMessages(messages: any[]): Promise<{
   items: any[];
   queueStatus: any;
   message: string;
+  code?: string;
+  error?: string;
 }> {
   const res = await apiFetch('/api/queue/enqueue', {
     method: 'POST',
@@ -2509,6 +2563,8 @@ export const apiService = {
   resolvePostLoginRedirect,
   fetchOutboundStatus,
   testOutboundConfig,
+  approveRetentionMessageOnServer,
+  revokeRetentionMessageApprovalOnServer,
   sendRetentionMessage,
   enqueueRetentionMessages,
   fetchQueueStatus,

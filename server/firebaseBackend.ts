@@ -16,8 +16,13 @@ export interface FirebaseRequestContext {
   billingStatus?: string;
 }
 
-const PROJECT_ID = process.env.FIREBASE_PROJECT_ID || process.env.GOOGLE_CLOUD_PROJECT || firebaseConfig.projectId;
-const DATABASE_ID = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || '(default)';
+const PROJECT_ID = (process.env.FIREBASE_PROJECT_ID || process.env.GOOGLE_CLOUD_PROJECT || firebaseConfig.projectId).trim();
+const DATABASE_ID = (
+  process.env.FIREBASE_DATABASE_ID ||
+  process.env.FIRESTORE_DATABASE_ID ||
+  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
+  '(default)'
+).trim();
 export const STORAGE_BUCKET = (process.env.FIREBASE_STORAGE_BUCKET || firebaseConfig.storageBucket || `${PROJECT_ID}.firebasestorage.app`).trim();
 const DOC_RESOURCE_PREFIX = `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents`;
 const REST_BASE_URL = `https://firestore.googleapis.com/v1/${DOC_RESOURCE_PREFIX}`;
@@ -115,12 +120,16 @@ function normBillingStatus(raw: unknown): 'trialing' | 'pending_payment' | 'acti
   return 'trialing';
 }
 
-function normCustomerPlan(raw: unknown): 'Starter' | 'Growth' | 'Enterprise' | 'Pro' {
-  const lower = String(raw || 'Growth').trim().toLowerCase();
-  if (lower === 'starter') return 'Starter';
-  if (lower === 'enterprise') return 'Enterprise';
-  if (lower === 'pro') return 'Pro';
-  return 'Growth';
+function normCustomerPlan(raw: unknown): 'Starter' | 'Growth' | 'Enterprise' | 'Pro' | 'Unassigned' {
+  const lower = String(raw ?? '').trim().toLowerCase();
+  if (!lower || ['null', 'undefined', 'n/a', 'na', 'none', 'unknown', 'unassigned', 'tbd', '-', '--'].includes(lower)) {
+    return 'Unassigned';
+  }
+  if (/\b(starter|basic|tier\s*1)\b/.test(lower)) return 'Starter';
+  if (/\benterprise\b/.test(lower)) return 'Enterprise';
+  if (/\b(pro|professional|premium|tier\s*3)\b/.test(lower)) return 'Pro';
+  if (/\b(growth|standard|tier\s*2)\b/.test(lower)) return 'Growth';
+  return 'Unassigned';
 }
 
 function normPaymentStatus(raw: unknown): 'Current' | 'Retried' | 'Failed' | 'Disputed' {
@@ -894,6 +903,11 @@ export const firebaseBackend = {
       await ensureFirestoreWorkspace(ctx);
 
       const { id, data } = buildCustomerData(customer, workspaceId, ownerId);
+      // Production firestore.rules currently restricts customer.plan to Starter/Growth/Enterprise/Pro;
+      // do not coerce Unassigned -> Growth or cause spurious REST 403s until rules are updated.
+      if (!hasFirebaseAdminCredentials() && data.plan === 'Unassigned') {
+        return;
+      }
       const relPath = `workspaces/${workspaceId}/customers/${id}`;
       const existing = await fsGetDoc(relPath, ctx).catch(() => null);
 
@@ -942,23 +956,28 @@ export const firebaseBackend = {
       }
 
       if (ctx.idToken) {
-        const writes = customers.map((cust) => {
-          const { id, data } = buildCustomerData(cust, workspaceId, ownerId);
-          const existing = existingById.get(id);
-          const tsFields = ['updatedAt'];
-          if (existing?.createdAt) {
-            data.createdAt = { __timestamp: String(existing.createdAt) };
-          } else {
-            tsFields.unshift('createdAt');
-          }
-          return {
-            type: 'set' as const,
-            relPath: `workspaces/${workspaceId}/customers/${id}`,
-            data,
-            serverTimestampFields: tsFields
-          };
-        });
-        await restCommitWrites(writes, ctx.idToken);
+        const writes = customers
+          .map((cust) => {
+            const { id, data } = buildCustomerData(cust, workspaceId, ownerId);
+            if (data.plan === 'Unassigned') return null;
+            const existing = existingById.get(id);
+            const tsFields = ['updatedAt'];
+            if (existing?.createdAt) {
+              data.createdAt = { __timestamp: String(existing.createdAt) };
+            } else {
+              tsFields.unshift('createdAt');
+            }
+            return {
+              type: 'set' as const,
+              relPath: `workspaces/${workspaceId}/customers/${id}`,
+              data,
+              serverTimestampFields: tsFields
+            };
+          })
+          .filter((w): w is NonNullable<typeof w> => w !== null);
+        if (writes.length > 0) {
+          await restCommitWrites(writes, ctx.idToken);
+        }
       }
     },
 

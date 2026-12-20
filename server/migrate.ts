@@ -5,14 +5,20 @@ import { Pool } from 'pg';
 import crypto from 'crypto';
 import { SAMPLE_CUSTOMERS } from '../src/data/sampleCustomers.ts';
 import { runPostgresMigrations, migrateSqliteFileToPostgres } from './db.ts';
+import {
+  isStagingRuntime,
+  isSqliteAutoMigrationDisabled,
+  resolveEffectiveDatabaseUrl,
+  assertStagingDatabaseSafe
+} from './stagingGuard.ts';
 
 async function migrate() {
-  const rawDbUrl = (
-    process.env.DATABASE_URL_UNPOOLED ||
-    process.env.DATABASE_URL ||
-    process.env.POSTGRES_URL ||
-    ''
-  ).trim();
+  const isStaging = isStagingRuntime();
+  const rawDbUrl = resolveEffectiveDatabaseUrl(process.env, true);
+  if (isStaging) {
+    assertStagingDatabaseSafe(rawDbUrl, process.env);
+  }
+
   const isPostgresUrl = rawDbUrl.startsWith('postgresql://') || rawDbUrl.startsWith('postgres://');
 
   if (!rawDbUrl || !isPostgresUrl) {
@@ -55,10 +61,14 @@ async function migrate() {
     await runPostgresMigrations(pool);
     console.log('✅ [Churnveda Migration] Schema DDL tables and constraints verified.');
 
-    // 1b. Migrate any existing local SQLite data before default/demo seeding
-    const sqliteMigration = await migrateSqliteFileToPostgres(pool);
-    if (sqliteMigration.migrated) {
-      console.log('✅ [Churnveda Migration] Local SQLite data migrated into PostgreSQL:', sqliteMigration.counts);
+    // 1b. Migrate any existing local SQLite data before default/demo seeding (never in staging)
+    if (!isSqliteAutoMigrationDisabled()) {
+      const sqliteMigration = await migrateSqliteFileToPostgres(pool);
+      if (sqliteMigration.migrated) {
+        console.log('✅ [Churnveda Migration] Local SQLite data migrated into PostgreSQL:', sqliteMigration.counts);
+      }
+    } else {
+      console.log('ℹ️ [Churnveda Migration] Local SQLite auto-migration disabled (staging safeguard active).');
     }
 
     // 2. Seed default workspace if absent

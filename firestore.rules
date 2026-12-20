@@ -387,6 +387,7 @@ service cloud.firestore {
         && isOwner(userId)
         && isValidUserProfile(incoming(), userId)
         && (incoming().role == 'Viewer' || isAdmin())
+        && (incoming().billingStatus in ['trialing', 'pending_payment'] || isAdmin())
         && incoming().email == request.auth.token.email
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
@@ -409,14 +410,16 @@ service cloud.firestore {
           (
             isOwner(userId)
             && (!('role' in existing()) ? incoming().role == 'Viewer' : incoming().role == existing().role)
+            && (!('selectedPlan' in existing()) || incoming().selectedPlan == existing().selectedPlan)
+            && (!('billingCycle' in existing()) || incoming().billingCycle == existing().billingCycle)
+            && (!('billingStatus' in existing()) || incoming().billingStatus == existing().billingStatus)
             && (
               !existing().keys().hasAll([
                 'id', 'email', 'fullName', 'companyName', 'role',
                 'workspaceId', 'selectedPlan', 'billingCycle', 'billingStatus',
                 'createdAt', 'updatedAt'
               ]) ||
-              incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'companyName', 'workspaceId', 'updatedAt']) ||
-              incoming().diff(existing()).affectedKeys().hasOnly(['selectedPlan', 'billingCycle', 'billingStatus', 'updatedAt'])
+              incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'companyName', 'workspaceId', 'updatedAt'])
             )
           )
         );
@@ -435,6 +438,7 @@ service cloud.firestore {
         && isValidId(workspaceId)
         && isValidWorkspace(incoming(), workspaceId)
         && incoming().ownerId == request.auth.uid
+        && (incoming().billingStatus in ['trialing', 'pending_payment'] || isAdmin())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isVerifiedUser()
@@ -455,10 +459,12 @@ service cloud.firestore {
         && (
           isAdmin() ||
           (
-            isWorkspaceAdminOrOwner(workspaceId) && (
+            isWorkspaceAdminOrOwner(workspaceId)
+            && (!('plan' in existing()) || incoming().plan == existing().plan)
+            && (!('billingStatus' in existing()) || incoming().billingStatus == existing().billingStatus)
+            && (
               !existing().keys().hasAll(['id', 'name', 'ownerId', 'plan', 'billingStatus', 'createdAt', 'updatedAt']) ||
-              incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']) ||
-              incoming().diff(existing()).affectedKeys().hasOnly(['plan', 'billingStatus', 'updatedAt'])
+              incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])
             )
           )
         );
@@ -708,33 +714,20 @@ service cloud.firestore {
         allow list: if isVerifiedUser()
           && resource.data.workspaceId == workspaceId
           && resource.data.ownerId == request.auth.uid;
-        allow create: if isVerifiedUser()
+        allow create: if isAdmin()
           && isValidId(workspaceId)
           && isValidId(subscriptionId)
           && isValidWorkspaceSubscription(incoming(), workspaceId, subscriptionId)
-          && (incoming().ownerId == request.auth.uid || isAdmin())
           && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
-          && (isWorkspaceAdminOrOwner(workspaceId) || isAdmin());
-        allow update: if isVerifiedUser()
+          && incoming().updatedAt == request.time;
+        allow update: if isAdmin()
           && isValidId(workspaceId)
           && isValidId(subscriptionId)
           && isValidWorkspaceSubscription(incoming(), workspaceId, subscriptionId)
           && incoming().id == existing().id
           && incoming().workspaceId == existing().workspaceId
-          && (isAdmin() || incoming().ownerId == existing().ownerId)
           && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
-          && (
-            isAdmin() ||
-            (
-              isWorkspaceAdminOrOwner(workspaceId)
-              && incoming().diff(existing()).affectedKeys().hasOnly([
-                'tier', 'billingCycle', 'status', 'paymentVerificationStatus',
-                'razorpaySubscriptionId', 'trialEndsAt', 'updatedAt'
-              ])
-            )
-          );
+          && incoming().updatedAt == request.time;
         allow delete: if false;
       }
 

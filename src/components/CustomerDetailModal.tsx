@@ -258,7 +258,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                 <span>·</span>
                 <span className="font-medium text-gray-700">{customer.companyDomain}</span>
                 <span>·</span>
-                <span className="text-blue-900 font-semibold">{customer.plan} Tier</span>
+                <span className="text-blue-900 font-semibold">{customer.plan && customer.plan !== 'Unassigned' ? `${customer.plan} Tier` : 'Plan Unassigned'}</span>
                 <span>·</span>
                 <span className="font-mono font-bold text-gray-900">{formatCurrency(customer.mrr)}/mo MRR</span>
               </p>

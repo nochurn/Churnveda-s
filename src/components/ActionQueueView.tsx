@@ -106,7 +106,7 @@ export const ActionQueueView: React.FC<ActionQueueViewProps> = ({
       if (activeTab === 'churned' && item.status !== 'churned') return false;
 
       // Plan filter
-      if (selectedPlan !== 'all' && item.customer.plan.toLowerCase() !== selectedPlan.toLowerCase()) {
+      if (selectedPlan !== 'all' && (item.customer.plan || 'Unassigned').toLowerCase() !== selectedPlan.toLowerCase()) {
         return false;
       }
 
@@ -333,6 +333,7 @@ export const ActionQueueView: React.FC<ActionQueueViewProps> = ({
             <option value="enterprise">Enterprise</option>
             <option value="growth">Growth</option>
             <option value="starter">Starter</option>
+            <option value="unassigned">Unassigned</option>
           </select>
 
           {/* Urgency Trigger */}
@@ -455,7 +456,7 @@ export const ActionQueueView: React.FC<ActionQueueViewProps> = ({
                               {formatCurrency(c.mrr)} <span className="text-[10px] text-gray-500 font-normal">/mo</span>
                             </div>
                             <span className="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold bg-gray-100 text-gray-700">
-                              {c.plan}
+                              {c.plan || 'Unassigned'}
                             </span>
                             {c.renewalDaysLeft && (
                               <div className="text-[10px] text-amber-700 font-medium">

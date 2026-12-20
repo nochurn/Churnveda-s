@@ -68,7 +68,28 @@ const dirtyDozenCases = [
   { name: '9. Orphaned subcollection creation', check: () => rulesText.includes('exists(/databases/$(database)/documents/workspaces/$(workspaceId))') },
   { name: '10. Cross-tenant list query scraping', check: () => rulesText.includes('resource.data.ownerId == request.auth.uid') },
   { name: '11. Terminal state overwrite (churned customer & SENT outbound message & immutable auditLogs)', check: () => rulesText.includes("existing().status != 'churned'") && rulesText.includes("existing().status != 'SENT'") && rulesText.includes('allow update, delete: if false;') },
-  { name: '12. PII blanket read / user list', check: () => rulesText.includes('match /users/{userId}') && rulesText.includes('allow list: if false;') }
+  { name: '12. PII blanket read / user list', check: () => rulesText.includes('match /users/{userId}') && rulesText.includes('allow list: if false;') },
+  {
+    name: '13. Non-admin billing self-upgrade blocked on users/workspaces/subscriptions',
+    check: () => {
+      const hasUserBillingSelfUpdate = rulesText.includes("affectedKeys().hasOnly(['selectedPlan', 'billingCycle', 'billingStatus', 'updatedAt'])");
+      const hasWsBillingSelfUpdate = rulesText.includes("affectedKeys().hasOnly(['plan', 'billingStatus', 'updatedAt'])");
+      const subBlockMatch = rulesText.match(/match \/subscriptions\/\{subscriptionId\}[\s\S]*?allow delete: if false;/);
+      const subBlock = subBlockMatch ? subBlockMatch[0] : '';
+      const hasSubClientPaymentVerify = subBlock.includes('paymentVerificationStatus') || subBlock.includes('isWorkspaceAdminOrOwner');
+      const createBillingGuards = (rulesText.match(/incoming\(\)\.billingStatus in \['trialing', 'pending_payment'\] \|\| isAdmin\(\)/g) || []).length;
+      return (
+        !hasUserBillingSelfUpdate &&
+        !hasWsBillingSelfUpdate &&
+        !hasSubClientPaymentVerify &&
+        createBillingGuards >= 2 &&
+        subBlock.includes('allow create: if isAdmin()') &&
+        subBlock.includes('allow update: if isAdmin()') &&
+        rulesText.includes("(!('selectedPlan' in existing()) || incoming().selectedPlan == existing().selectedPlan)") &&
+        rulesText.includes("(!('plan' in existing()) || incoming().plan == existing().plan)")
+      );
+    }
+  }
 ];
 
 for (const tc of dirtyDozenCases) {

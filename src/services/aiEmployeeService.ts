@@ -401,10 +401,25 @@ class AiEmployeeService {
     const idx = this.messages.findIndex(m => m.id === messageId);
     if (idx === -1) throw new Error('Message not found');
 
-    const now = new Date().toISOString();
+    const msg = this.messages[idx];
+
+    // Persist explicit human approval server-side BEFORE marking approved or enqueueing
+    const approvalRes = await apiService.approveRetentionMessageOnServer(msg.id, {
+      channel: msg.channel,
+      customerId: msg.customerId,
+      recipientPhone: msg.customerPhone,
+      recipientEmail: msg.customerEmail,
+      subject: msg.subject,
+      content: msg.content
+    });
+    if (!approvalRes?.success) {
+      throw new Error(approvalRes?.error || 'Server rejected message approval. Only workspace owners or admins can approve messages.');
+    }
+
+    const now = approvalRes.approval?.approvedAt || new Date().toISOString();
     this.messages[idx].status = 'approved';
     this.messages[idx].approvedAt = now;
-    this.messages[idx].approvedBy = approverEmail;
+    this.messages[idx].approvedBy = approvalRes.approval?.approvedByEmail || approverEmail;
     this.messages[idx].recipientConsentVerified = true;
     this.saveMessages();
     this.syncTop5DraftStatus(this.messages[idx].customerId);
@@ -420,9 +435,16 @@ class AiEmployeeService {
         recipientPhone: this.messages[idx].customerPhone,
         recipientEmail: this.messages[idx].customerEmail,
         subject: this.messages[idx].subject,
-        content: this.messages[idx].content,
-        isApproved: true
+        content: this.messages[idx].content
       }]);
+
+      if (!enqueueRes?.success) {
+        this.messages[idx].failureReason = enqueueRes?.error || 'Failed to enqueue approved message.';
+        this.saveMessages();
+        this.syncTop5DraftStatus(this.messages[idx].customerId);
+        this.notify();
+        return this.messages[idx];
+      }
 
       if (enqueueRes.items && enqueueRes.items.length > 0) {
         const item = enqueueRes.items[0];
@@ -466,7 +488,7 @@ class AiEmployeeService {
       customerEmail: customer.email,
       customerPhone: customer.phone,
       channel,
-      subject: channel === 'email' ? (subject || `Quick check-in from ${customer.plan || 'Customer'} Success`) : undefined,
+      subject: channel === 'email' ? (subject || `Quick check-in from ${customer.plan && customer.plan !== 'Unassigned' ? customer.plan : 'Customer'} Success`) : undefined,
       content,
       reason: customer.recommendedAction || `Churn risk score ${customer.riskScore}/100`,
       status: 'ready',
@@ -487,20 +509,45 @@ class AiEmployeeService {
     const readyMessages = this.messages.filter(m => m.status === 'ready' && (!channel || m.channel === channel));
     if (readyMessages.length === 0) return { approvedCount: 0 };
 
+    const approvedMessages: RetentionMessage[] = [];
     const now = new Date().toISOString();
-    readyMessages.forEach(m => {
-      m.status = 'approved';
-      m.approvedAt = now;
-      m.approvedBy = approverEmail;
-      m.recipientConsentVerified = true;
-    });
+    let lastError = '';
+
+    // Persist approval server-side for each ready message before changing local state or enqueueing
+    for (const m of readyMessages) {
+      try {
+        const approvalRes = await apiService.approveRetentionMessageOnServer(m.id, {
+          channel: m.channel,
+          customerId: m.customerId,
+          recipientPhone: m.customerPhone,
+          recipientEmail: m.customerEmail,
+          subject: m.subject,
+          content: m.content
+        });
+        if (approvalRes?.success) {
+          m.status = 'approved';
+          m.approvedAt = approvalRes.approval?.approvedAt || now;
+          m.approvedBy = approvalRes.approval?.approvedByEmail || approverEmail;
+          m.recipientConsentVerified = true;
+          approvedMessages.push(m);
+        } else {
+          lastError = approvalRes?.error || 'Server rejected message approval.';
+        }
+      } catch (err: any) {
+        lastError = err?.message || 'Failed to record server-side approval.';
+      }
+    }
+
+    if (approvedMessages.length === 0) {
+      throw new Error(lastError || 'No messages could be approved on the server.');
+    }
 
     this.saveMessages();
     this.notify();
 
-    // Enqueue in batch
+    // Enqueue only messages whose approval was persisted server-side
     try {
-      const enqueueRes = await apiService.enqueueRetentionMessages(readyMessages.map(m => ({
+      const enqueueRes = await apiService.enqueueRetentionMessages(approvedMessages.map(m => ({
         messageId: m.id,
         channel: m.channel,
         customerId: m.customerId,
@@ -508,8 +555,7 @@ class AiEmployeeService {
         recipientPhone: m.customerPhone,
         recipientEmail: m.customerEmail,
         subject: m.subject,
-        content: m.content,
-        isApproved: true
+        content: m.content
       })));
 
       if (enqueueRes.items) {
@@ -539,7 +585,7 @@ class AiEmployeeService {
       console.warn('[Batch enqueue error]:', err);
     }
 
-    return { approvedCount: readyMessages.length };
+    return { approvedCount: approvedMessages.length };
   }
 
   public async rejectMessage(messageId: string): Promise<RetentionMessage> {
@@ -672,8 +718,7 @@ class AiEmployeeService {
         subject: msg.subject,
         content: msg.content,
         customerId: msg.customerId,
-        customerName: msg.customerName,
-        isApproved: true
+        customerName: msg.customerName
       });
 
       if (sendRes.success && sendRes.status === 'SENT') {

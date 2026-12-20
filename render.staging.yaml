@@ -1,0 +1,120 @@
+# Render Staging Blueprint — Isolated Single-Instance Service
+# Do NOT point any secret or database URL here to production resources.
+services:
+  - type: web
+    name: churnveda-staging
+    runtime: node
+    plan: starter
+    numInstances: 1
+    healthCheckPath: /health
+    buildCommand: npm ci && npm run build
+    startCommand: npm run db:migrate && npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: CHURNVEDA_ENV
+        value: staging
+      - key: DISABLE_SQLITE_AUTO_MIGRATION
+        value: "true"
+      - key: WEB_CONCURRENCY
+        value: "1"
+      - key: INSTANCE_COUNT
+        value: "1"
+      - key: PORT
+        value: "3000"
+      - key: ENABLE_DOMESTIC_INR_PRICING
+        value: "true"
+      - key: RAZORPAY_INTERNATIONAL_ENABLED
+        value: "true"
+      - key: FOUNDING_MEMBER_LIMIT
+        value: "100"
+      - key: RESEND_FROM_EMAIL
+        value: "Churnveda Staging <onboarding@resend.dev>"
+      - key: APP_URL
+        sync: false
+      - key: VITE_SITE_URL
+        sync: false
+      - key: VITE_API_URL
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: DATABASE_URL_UNPOOLED
+        sync: false
+      - key: STAGING_DATABASE_URL
+        sync: false
+      - key: DISALLOWED_PROD_DB_HOSTS
+        sync: false
+      - key: SESSION_SECRET
+        sync: false
+      - key: INTEGRATION_ENCRYPTION_KEY
+        sync: false
+      - key: STORAGE_SIGNING_SECRET
+        sync: false
+      - key: CRON_SECRET
+        sync: false
+      - key: FIREBASE_PROJECT_ID
+        sync: false
+      - key: FIREBASE_DATABASE_ID
+        sync: false
+      - key: FIREBASE_STORAGE_BUCKET
+        sync: false
+      - key: GOOGLE_APPLICATION_CREDENTIALS
+        sync: false
+      - key: VITE_FIREBASE_API_KEY
+        sync: false
+      - key: VITE_FIREBASE_AUTH_DOMAIN
+        sync: false
+      - key: VITE_FIREBASE_PROJECT_ID
+        sync: false
+      - key: VITE_FIREBASE_STORAGE_BUCKET
+        sync: false
+      - key: VITE_FIREBASE_MESSAGING_SENDER_ID
+        sync: false
+      - key: VITE_FIREBASE_APP_ID
+        sync: false
+      - key: VITE_FIREBASE_DATABASE_ID
+        sync: false
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
+        sync: false
+      - key: VITE_RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_STARTER_MONTHLY_PLAN_ID
+        sync: false
+      - key: RAZORPAY_STARTER_ANNUAL_PLAN_ID
+        sync: false
+      - key: RAZORPAY_GROWTH_MONTHLY_PLAN_ID
+        sync: false
+      - key: RAZORPAY_GROWTH_ANNUAL_PLAN_ID
+        sync: false
+      - key: RAZORPAY_ENTERPRISE_MONTHLY_PLAN_ID
+        sync: false
+      - key: RAZORPAY_ENTERPRISE_ANNUAL_PLAN_ID
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: STAGING_EMAIL_ALLOWLIST
+        sync: false
+      - key: WHATSAPP_ACCESS_TOKEN
+        sync: false
+      - key: WHATSAPP_PHONE_NUMBER_ID
+        sync: false
+      - key: WHATSAPP_BUSINESS_ACCOUNT_ID
+        sync: false
+      - key: WHATSAPP_APP_SECRET
+        sync: false
+      - key: WHATSAPP_VERIFY_TOKEN
+        sync: false
+      - key: STAGING_WHATSAPP_ALLOWLIST
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: TURNSTILE_SECRET_KEY
+        sync: false
+      - key: VITE_TURNSTILE_SITE_KEY
+        sync: false

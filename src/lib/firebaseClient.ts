@@ -3,11 +3,25 @@ import { getAuth, GoogleAuthProvider, signInWithPopup, signOut as fbSignOut } fr
 import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-// Initialize Firebase App
-const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+const env = (import.meta as any).env || {};
+const effectiveFirebaseConfig = {
+  ...firebaseConfig,
+  ...(env.VITE_FIREBASE_API_KEY ? { apiKey: String(env.VITE_FIREBASE_API_KEY).trim() } : {}),
+  ...(env.VITE_FIREBASE_AUTH_DOMAIN ? { authDomain: String(env.VITE_FIREBASE_AUTH_DOMAIN).trim() } : {}),
+  ...(env.VITE_FIREBASE_PROJECT_ID ? { projectId: String(env.VITE_FIREBASE_PROJECT_ID).trim() } : {}),
+  ...(env.VITE_FIREBASE_STORAGE_BUCKET ? { storageBucket: String(env.VITE_FIREBASE_STORAGE_BUCKET).trim() } : {}),
+  ...(env.VITE_FIREBASE_MESSAGING_SENDER_ID ? { messagingSenderId: String(env.VITE_FIREBASE_MESSAGING_SENDER_ID).trim() } : {}),
+  ...(env.VITE_FIREBASE_APP_ID ? { appId: String(env.VITE_FIREBASE_APP_ID).trim() } : {}),
+};
 
-// Initialize Auth & Firestore with dedicated Database ID from config
-const databaseId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
+// Initialize Firebase App
+const app = getApps().length > 0 ? getApp() : initializeApp(effectiveFirebaseConfig);
+
+// Initialize Auth & Firestore with dedicated Database ID from env or config
+const rawDatabaseId =
+  (env.VITE_FIREBASE_DATABASE_ID && String(env.VITE_FIREBASE_DATABASE_ID).trim()) ||
+  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
+const databaseId = rawDatabaseId && rawDatabaseId !== '(default)' ? rawDatabaseId : undefined;
 export const auth = getAuth(app);
 export const db = databaseId ? getFirestore(app, databaseId) : getFirestore(app);
 export const googleProvider = new GoogleAuthProvider();

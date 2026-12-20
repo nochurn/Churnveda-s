@@ -13,6 +13,7 @@
 
 import { Pool, type PoolClient } from 'pg';
 import { DatabaseSync } from 'node:sqlite';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
@@ -21,6 +22,12 @@ import type {
   FeatureAdoptionStatus,
   AnalyticsSiteInsight
 } from '../src/types.ts';
+import {
+  isStagingRuntime,
+  isSqliteAutoMigrationDisabled,
+  resolveEffectiveDatabaseUrl,
+  assertStagingDatabaseSafe
+} from './stagingGuard.ts';
 
 export interface DbWorkspace {
   id: string;
@@ -238,6 +245,29 @@ export interface DbOutboundLog {
   created_at: string;
 }
 
+export interface DbMessageApproval {
+  id: string;
+  workspace_id: string;
+  message_id: string;
+  customer_id: string;
+  channel: 'whatsapp' | 'email';
+  recipient: string;
+  subject: string;
+  content_hash: string;
+  status: 'approved' | 'sending' | 'revoked' | 'sent';
+  approved_by_user_id: string;
+  approved_by_email: string;
+  approved_at: string;
+  expires_at: string;
+  claim_token?: string | null;
+  claimed_at?: string | null;
+  revoked_by_user_id?: string | null;
+  revoked_by_email?: string | null;
+  revoked_at?: string | null;
+  sent_at?: string | null;
+  provider_message_id?: string | null;
+}
+
 export interface DbWorkspaceIntegrationConnection {
   id: string;
   workspace_id: string;
@@ -359,6 +389,7 @@ export async function initDatabase(): Promise<{ isPostgres: boolean; target: str
   }
 
   initDatabasePromise = (async () => {
+    const isStaging = isStagingRuntime();
     const isProduction =
       process.env.NODE_ENV === 'production' ||
       Boolean(process.env.RAILWAY_ENVIRONMENT) ||
@@ -368,14 +399,17 @@ export async function initDatabase(): Promise<{ isPostgres: boolean; target: str
     // 1. Check for PostgreSQL credentials
     // A PostgreSQL connection string must start with postgresql:// or postgres://.
     // If an HTTP REST URL (e.g. Supabase REST endpoint) was passed into DATABASE_URL, ignore it for pg.Pool.
-    const rawDbUrl = (process.env.DATABASE_URL || process.env.POSTGRES_URL || '').trim();
+    const rawDbUrl = resolveEffectiveDatabaseUrl(process.env, false);
+    if (isStaging) {
+      assertStagingDatabaseSafe(rawDbUrl, process.env);
+    }
     const isPostgresUrl = rawDbUrl.startsWith('postgresql://') || rawDbUrl.startsWith('postgres://');
     if (rawDbUrl && !isPostgresUrl) {
       console.log('[Churnveda DB] Non-PostgreSQL URL detected in DATABASE_URL (expected postgresql:// or postgres://). Skipping pg.Pool.');
     }
 
     const dbUrl = isPostgresUrl ? rawDbUrl : undefined;
-    const pgHost = process.env.PGHOST;
+    const pgHost = isStaging ? undefined : process.env.PGHOST;
 
     if (dbUrl || pgHost) {
       let pool: Pool | null = null;
@@ -422,7 +456,11 @@ export async function initDatabase(): Promise<{ isPostgres: boolean; target: str
         isPostgresActive = true;
         console.log('[Churnveda DB] Successfully connected to PostgreSQL pool.');
         await runPostgresMigrations(pgPool);
-        await migrateSqliteFileToPostgres(pgPool);
+        if (!isSqliteAutoMigrationDisabled()) {
+          await migrateSqliteFileToPostgres(pgPool);
+        } else {
+          console.log('[Churnveda DB] Skipping local SQLite auto-migration (disabled in staging/configuration).');
+        }
         databaseInitialized = true;
         return { isPostgres: true, target: 'PostgreSQL' };
       } catch (err: any) {
@@ -431,14 +469,24 @@ export async function initDatabase(): Promise<{ isPostgres: boolean; target: str
         }
         pgPool = null;
         isPostgresActive = false;
+        if (isStaging) {
+          console.error('[Churnveda DB Error] Staging PostgreSQL connection failed (fail-closed):', err?.message || err);
+          throw new Error(`Staging PostgreSQL connection failed: ${err?.message || 'connection error'}`);
+        }
         if (isProduction && !isAiStudioSandbox) {
           console.error('[Churnveda DB Error] PostgreSQL connection failed in production:', err?.message || err);
           throw new Error(`PostgreSQL connection failed in production: ${err?.message || 'connection error'}`);
         }
         console.warn('[Churnveda DB Notice] PostgreSQL connection unreachable (' + (err?.message || 'timeout') + '). Using local SQLite storage for development.');
       }
+    } else if (isStaging) {
+      throw new Error('[Staging Isolation] Staging requires an isolated PostgreSQL DATABASE_URL. SQLite fallback is forbidden.');
     } else if (isProduction) {
       console.warn('[Churnveda DB Notice] DATABASE_URL not configured in production; falling back to SQLite WAL storage.');
+    }
+
+    if (isStaging) {
+      throw new Error('[Staging Isolation] SQLite fallback is forbidden in staging.');
     }
 
     // 2. Initialize persistent SQLite WAL storage fallback
@@ -484,6 +532,10 @@ export async function migrateSqliteFileToPostgres(pool: Pool): Promise<{
   counts: Record<string, number>;
 }> {
   const counts: Record<string, number> = {};
+  if (isSqliteAutoMigrationDisabled()) {
+    console.log('[Churnveda DB Migration] Skipping automatic SQLite import (disabled in staging/configuration).');
+    return { migrated: false, counts };
+  }
   const dbFilePath = path.join(dataDir, 'nochurn.db');
   if (!fs.existsSync(dbFilePath)) {
     return { migrated: false, counts };
@@ -3682,6 +3734,634 @@ export const db = {
         ) VALUES (?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT (idempotency_key) DO NOTHING`
       ).run(entry.idempotency_key, entry.workspace_id, entry.message_id, entry.channel, entry.customer_id, entry.recipient, entry.provider_message_id, entry.status, entry.sent_at, entry.created_at);
+    }
+  },
+
+  /**
+   * Persistent server-side outbound message approval registry.
+   * Reuses the existing `retention_actions` table (no DDL schema change required)
+   * with `action_type = 'outbound_message_approval'` and a workspace+message scoped ID.
+   */
+  messageApprovals: {
+    buildId(workspaceId: string, messageId: string): string {
+      const digest = crypto
+        .createHash('sha256')
+        .update(`${workspaceId}\0${messageId}`)
+        .digest('hex')
+        .slice(0, 40);
+      return `msgappr_${digest}`;
+    },
+
+    normalizeRecipient(channel: 'whatsapp' | 'email', recipient?: string | null): string {
+      const raw = String(recipient || '').trim();
+      if (!raw) return '';
+      if (channel === 'email') return raw.toLowerCase();
+      return raw.replace(/[^\d]/g, '');
+    },
+
+    computeContentHash(channel: 'whatsapp' | 'email', recipient: string, subject: string | undefined, content: string): string {
+      const normRec = this.normalizeRecipient(channel, recipient);
+      return crypto
+        .createHash('sha256')
+        .update(JSON.stringify({ channel, recipient: normRec, subject: String(subject || '').trim(), content: String(content) }))
+        .digest('hex');
+    },
+
+    parseRow(row: any): DbMessageApproval | null {
+      if (!row || row.action_type !== 'outbound_message_approval') return null;
+      try {
+        const meta = JSON.parse(String(row.notes || '{}'));
+        if (!meta || !meta.message_id || !meta.workspace_id) return null;
+        const status: DbMessageApproval['status'] =
+          row.status === 'sent' || row.status === 'revoked' || row.status === 'sending'
+            ? row.status
+            : 'approved';
+        return {
+          id: String(row.id),
+          workspace_id: String(row.workspace_id),
+          message_id: String(meta.message_id),
+          customer_id: String(row.customer_id || 'cust-generic'),
+          channel: meta.channel === 'whatsapp' ? 'whatsapp' : 'email',
+          recipient: String(meta.recipient || ''),
+          subject: String(meta.subject || ''),
+          content_hash: String(row.email_script || meta.content_hash || ''),
+          status,
+          approved_by_user_id: String(meta.approved_by_user_id || ''),
+          approved_by_email: String(meta.approved_by_email || ''),
+          approved_at: String(meta.approved_at || row.created_at),
+          expires_at: String(meta.expires_at || ''),
+          claim_token: meta.claim_token || null,
+          claimed_at: meta.claimed_at || null,
+          revoked_by_user_id: meta.revoked_by_user_id || null,
+          revoked_by_email: meta.revoked_by_email || null,
+          revoked_at: meta.revoked_at || null,
+          sent_at: meta.sent_at || null,
+          provider_message_id: meta.provider_message_id || null
+        };
+      } catch {
+        return null;
+      }
+    },
+
+    async get(workspaceId: string, messageId: string): Promise<DbMessageApproval | null> {
+      if (!databaseInitialized) await initDatabase();
+      const id = this.buildId(workspaceId, messageId);
+      let row: any = null;
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          'SELECT * FROM retention_actions WHERE id = $1 AND workspace_id = $2 AND action_type = $3 LIMIT 1',
+          [id, workspaceId, 'outbound_message_approval']
+        );
+        row = res.rows[0] || null;
+      } else {
+        row = sqliteDb!.prepare(
+          'SELECT * FROM retention_actions WHERE id = ? AND workspace_id = ? AND action_type = ? LIMIT 1'
+        ).get(id, workspaceId, 'outbound_message_approval') || null;
+      }
+      const parsed = this.parseRow(row);
+      if (!parsed || parsed.workspace_id !== workspaceId || parsed.message_id !== messageId) {
+        return null;
+      }
+      return parsed;
+    },
+
+    async approve(params: {
+      workspaceId: string;
+      messageId: string;
+      customerId?: string;
+      channel: 'whatsapp' | 'email';
+      recipient?: string;
+      subject?: string;
+      content: string;
+      approvedByUserId: string;
+      approvedByEmail: string;
+      expiresInDays?: number;
+    }): Promise<{ ok: true; approval: DbMessageApproval } | { ok: false; statusCode: number; code: string; error: string }> {
+      if (!databaseInitialized) await initDatabase();
+      const existing = await this.get(params.workspaceId, params.messageId);
+      if (existing && existing.status === 'sent') {
+        return {
+          ok: false,
+          statusCode: 409,
+          code: 'MESSAGE_ALREADY_SENT',
+          error: 'This message has already been sent and cannot be re-approved.'
+        };
+      }
+      if (existing && existing.status === 'sending') {
+        return {
+          ok: false,
+          statusCode: 409,
+          code: 'MESSAGE_SEND_IN_PROGRESS',
+          error: 'This message is currently being dispatched and cannot be re-approved.'
+        };
+      }
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const ttlDays = Math.max(1, Math.min(30, Number(params.expiresInDays ?? 7)));
+      const expiresAt = new Date(now.getTime() + ttlDays * 24 * 60 * 60 * 1000).toISOString();
+      const id = this.buildId(params.workspaceId, params.messageId);
+      const normRecipient = this.normalizeRecipient(params.channel, params.recipient);
+      const subjectClean = String(params.subject || '').trim();
+      const contentHash = this.computeContentHash(params.channel, normRecipient, subjectClean, params.content);
+      const customerId = String(params.customerId || 'cust-generic');
+      const approval: DbMessageApproval = {
+        id,
+        workspace_id: params.workspaceId,
+        message_id: params.messageId,
+        customer_id: customerId,
+        channel: params.channel,
+        recipient: normRecipient,
+        subject: subjectClean,
+        content_hash: contentHash,
+        status: 'approved',
+        approved_by_user_id: params.approvedByUserId,
+        approved_by_email: params.approvedByEmail,
+        approved_at: nowIso,
+        expires_at: expiresAt,
+        claim_token: null,
+        claimed_at: null,
+        revoked_by_user_id: null,
+        revoked_by_email: null,
+        revoked_at: null,
+        sent_at: null,
+        provider_message_id: null
+      };
+      const notesJson = JSON.stringify(approval);
+
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          `INSERT INTO retention_actions (
+            id, workspace_id, customer_id, action_type, status, recommended_action, email_script, notes, created_at, updated_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+          ON CONFLICT (id) DO UPDATE SET
+            customer_id = EXCLUDED.customer_id,
+            status = EXCLUDED.status,
+            recommended_action = EXCLUDED.recommended_action,
+            email_script = EXCLUDED.email_script,
+            notes = EXCLUDED.notes,
+            updated_at = EXCLUDED.updated_at
+          WHERE retention_actions.workspace_id = EXCLUDED.workspace_id
+            AND retention_actions.status NOT IN ('sent', 'sending')
+          RETURNING *`,
+          [id, params.workspaceId, customerId, 'outbound_message_approval', 'approved', params.channel, contentHash, notesJson, nowIso, nowIso]
+        );
+        if ((res.rowCount || 0) === 0) {
+          const latest = await this.get(params.workspaceId, params.messageId);
+          if (latest?.status === 'sending') {
+            return {
+              ok: false,
+              statusCode: 409,
+              code: 'MESSAGE_SEND_IN_PROGRESS',
+              error: 'This message is currently being dispatched and cannot be re-approved.'
+            };
+          }
+          return {
+            ok: false,
+            statusCode: 409,
+            code: 'MESSAGE_ALREADY_SENT',
+            error: 'This message has already been sent and cannot be re-approved.'
+          };
+        }
+      } else {
+        const info = sqliteDb!.prepare(
+          `INSERT INTO retention_actions (
+            id, workspace_id, customer_id, action_type, status, recommended_action, email_script, notes, created_at, updated_at
+          ) VALUES (?,?,?,?,?,?,?,?,?,?)
+          ON CONFLICT (id) DO UPDATE SET
+            customer_id = excluded.customer_id,
+            status = excluded.status,
+            recommended_action = excluded.recommended_action,
+            email_script = excluded.email_script,
+            notes = excluded.notes,
+            updated_at = excluded.updated_at
+          WHERE retention_actions.workspace_id = excluded.workspace_id
+            AND retention_actions.status NOT IN ('sent', 'sending')`
+        ).run(id, params.workspaceId, customerId, 'outbound_message_approval', 'approved', params.channel, contentHash, notesJson, nowIso, nowIso);
+        if (info.changes === 0) {
+          const latest = await this.get(params.workspaceId, params.messageId);
+          if (latest?.status === 'sending') {
+            return {
+              ok: false,
+              statusCode: 409,
+              code: 'MESSAGE_SEND_IN_PROGRESS',
+              error: 'This message is currently being dispatched and cannot be re-approved.'
+            };
+          }
+          return {
+            ok: false,
+            statusCode: 409,
+            code: 'MESSAGE_ALREADY_SENT',
+            error: 'This message has already been sent and cannot be re-approved.'
+          };
+        }
+      }
+      return { ok: true, approval };
+    },
+
+    async revoke(params: {
+      workspaceId: string;
+      messageId: string;
+      revokedByUserId: string;
+      revokedByEmail: string;
+    }): Promise<{ ok: true; approval: DbMessageApproval } | { ok: false; statusCode: number; code: string; error: string }> {
+      if (!databaseInitialized) await initDatabase();
+      const id = this.buildId(params.workspaceId, params.messageId);
+      const nowIso = new Date().toISOString();
+
+      if (isPostgresActive && pgPool) {
+        const client = await pgPool.connect();
+        try {
+          await client.query('BEGIN');
+          const res = await client.query(
+            'SELECT * FROM retention_actions WHERE id = $1 AND workspace_id = $2 AND action_type = $3 FOR UPDATE',
+            [id, params.workspaceId, 'outbound_message_approval']
+          );
+          const existing = this.parseRow(res.rows[0]);
+          if (!existing || existing.workspace_id !== params.workspaceId || existing.message_id !== params.messageId) {
+            await client.query('ROLLBACK');
+            return { ok: false, statusCode: 404, code: 'APPROVAL_NOT_FOUND', error: 'No approval record found for this message in this workspace.' };
+          }
+          if (existing.status === 'sent') {
+            await client.query('ROLLBACK');
+            return { ok: false, statusCode: 409, code: 'MESSAGE_ALREADY_SENT', error: 'Cannot revoke approval for a message that has already been sent.' };
+          }
+          if (existing.status === 'sending') {
+            await client.query('ROLLBACK');
+            return { ok: false, statusCode: 409, code: 'MESSAGE_SEND_IN_PROGRESS', error: 'Cannot revoke approval while this message is actively dispatching.' };
+          }
+          const updated: DbMessageApproval = {
+            ...existing,
+            status: 'revoked',
+            claim_token: null,
+            claimed_at: null,
+            revoked_by_user_id: params.revokedByUserId,
+            revoked_by_email: params.revokedByEmail,
+            revoked_at: nowIso
+          };
+          await client.query(
+            'UPDATE retention_actions SET status = $1, notes = $2, updated_at = $3 WHERE id = $4 AND workspace_id = $5 AND action_type = $6',
+            ['revoked', JSON.stringify(updated), nowIso, existing.id, params.workspaceId, 'outbound_message_approval']
+          );
+          await client.query('COMMIT');
+          return { ok: true, approval: updated };
+        } catch (err) {
+          await client.query('ROLLBACK').catch(() => {});
+          throw err;
+        } finally {
+          client.release();
+        }
+      }
+
+      const row = sqliteDb!.prepare(
+        'SELECT * FROM retention_actions WHERE id = ? AND workspace_id = ? AND action_type = ? LIMIT 1'
+      ).get(id, params.workspaceId, 'outbound_message_approval') || null;
+      const existing = this.parseRow(row);
+      if (!existing || existing.workspace_id !== params.workspaceId || existing.message_id !== params.messageId) {
+        return { ok: false, statusCode: 404, code: 'APPROVAL_NOT_FOUND', error: 'No approval record found for this message in this workspace.' };
+      }
+      if (existing.status === 'sent') {
+        return { ok: false, statusCode: 409, code: 'MESSAGE_ALREADY_SENT', error: 'Cannot revoke approval for a message that has already been sent.' };
+      }
+      if (existing.status === 'sending') {
+        return { ok: false, statusCode: 409, code: 'MESSAGE_SEND_IN_PROGRESS', error: 'Cannot revoke approval while this message is actively dispatching.' };
+      }
+      const updated: DbMessageApproval = {
+        ...existing,
+        status: 'revoked',
+        claim_token: null,
+        claimed_at: null,
+        revoked_by_user_id: params.revokedByUserId,
+        revoked_by_email: params.revokedByEmail,
+        revoked_at: nowIso
+      };
+      const info = sqliteDb!.prepare(
+        "UPDATE retention_actions SET status = ?, notes = ?, updated_at = ? WHERE id = ? AND workspace_id = ? AND action_type = ? AND status NOT IN ('sent', 'sending')"
+      ).run('revoked', JSON.stringify(updated), nowIso, existing.id, params.workspaceId, 'outbound_message_approval');
+      if (info.changes === 0) {
+        return { ok: false, statusCode: 409, code: 'MESSAGE_SEND_IN_PROGRESS', error: 'Cannot revoke approval because message state changed concurrently.' };
+      }
+      return { ok: true, approval: updated };
+    },
+
+    evaluateApprovalRecord(
+      approval: DbMessageApproval | null,
+      params: {
+        workspaceId: string;
+        messageId: string;
+        channel: 'whatsapp' | 'email';
+        recipient?: string;
+        subject?: string;
+        content: string;
+        leaseMs?: number;
+      }
+    ): { allowed: true; approval: DbMessageApproval } | { allowed: false; statusCode: number; code: string; error: string } {
+      if (!approval) {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'APPROVAL_REQUIRED',
+          error: 'Message approval required. No server-verified approval record exists for this message in this workspace.'
+        };
+      }
+      if (approval.workspace_id !== params.workspaceId || approval.message_id !== params.messageId) {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'APPROVAL_WORKSPACE_MISMATCH',
+          error: 'Approval does not belong to this workspace.'
+        };
+      }
+      if (approval.status === 'sent') {
+        return {
+          allowed: false,
+          statusCode: 409,
+          code: 'MESSAGE_ALREADY_SENT',
+          error: 'Duplicate send blocked: this approved message has already been dispatched.'
+        };
+      }
+      if (approval.status === 'sending') {
+        const leaseMs = Math.max(5000, params.leaseMs ?? 60_000);
+        const claimedAtMs = approval.claimed_at ? Date.parse(approval.claimed_at) : NaN;
+        const leaseStillActive = !Number.isFinite(claimedAtMs) || Date.now() - claimedAtMs < leaseMs;
+        if (leaseStillActive) {
+          return {
+            allowed: false,
+            statusCode: 409,
+            code: 'MESSAGE_SEND_IN_PROGRESS',
+            error: 'Duplicate send blocked: this approved message is currently being dispatched.'
+          };
+        }
+      }
+      if (approval.status === 'revoked') {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'APPROVAL_REVOKED',
+          error: 'Approval for this message has been revoked and cannot be sent.'
+        };
+      }
+      if (approval.status !== 'approved' && approval.status !== 'sending') {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'APPROVAL_REQUIRED',
+          error: 'Message is not in an approved state.'
+        };
+      }
+      if (approval.expires_at && Date.now() > Date.parse(approval.expires_at)) {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'APPROVAL_EXPIRED',
+          error: 'Approval for this message has expired. Please review and approve it again before sending.'
+        };
+      }
+      if (approval.channel !== params.channel) {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'APPROVAL_MISMATCH',
+          error: 'Message channel does not match the approved draft.'
+        };
+      }
+      const expectedHash = this.computeContentHash(params.channel, params.recipient || '', params.subject, params.content);
+      if (approval.content_hash !== expectedHash) {
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'APPROVAL_MISMATCH',
+          error: 'Message recipient, subject, or content has changed since approval. Please re-approve before sending.'
+        };
+      }
+      return { allowed: true, approval };
+    },
+
+    async claimForDispatch(params: {
+      workspaceId: string;
+      messageId: string;
+      channel: 'whatsapp' | 'email';
+      recipient?: string;
+      subject?: string;
+      content: string;
+      leaseMs?: number;
+    }): Promise<
+      | { allowed: true; approval: DbMessageApproval; claimToken: string }
+      | { allowed: false; statusCode: number; code: string; error: string }
+    > {
+      if (!databaseInitialized) await initDatabase();
+      const id = this.buildId(params.workspaceId, params.messageId);
+      const claimToken = crypto.randomUUID();
+      const nowIso = new Date().toISOString();
+
+      if (isPostgresActive && pgPool) {
+        const client = await pgPool.connect();
+        try {
+          await client.query('BEGIN');
+          const res = await client.query(
+            'SELECT * FROM retention_actions WHERE id = $1 AND workspace_id = $2 AND action_type = $3 FOR UPDATE',
+            [id, params.workspaceId, 'outbound_message_approval']
+          );
+          const existing = this.parseRow(res.rows[0]);
+          const check = this.evaluateApprovalRecord(existing, params);
+          if (!check.allowed) {
+            await client.query('ROLLBACK');
+            return check;
+          }
+          const updated: DbMessageApproval = {
+            ...check.approval,
+            status: 'sending',
+            claim_token: claimToken,
+            claimed_at: nowIso
+          };
+          await client.query(
+            'UPDATE retention_actions SET status = $1, notes = $2, updated_at = $3 WHERE id = $4 AND workspace_id = $5 AND action_type = $6',
+            ['sending', JSON.stringify(updated), nowIso, existing!.id, params.workspaceId, 'outbound_message_approval']
+          );
+          await client.query('COMMIT');
+          return { allowed: true, approval: updated, claimToken };
+        } catch (err) {
+          await client.query('ROLLBACK').catch(() => {});
+          throw err;
+        } finally {
+          client.release();
+        }
+      }
+
+      // SQLite synchronous critical section: ZERO awaits between SELECT and conditional UPDATE
+      const row = sqliteDb!.prepare(
+        'SELECT * FROM retention_actions WHERE id = ? AND workspace_id = ? AND action_type = ? LIMIT 1'
+      ).get(id, params.workspaceId, 'outbound_message_approval') || null;
+      const existing = this.parseRow(row);
+      const check = this.evaluateApprovalRecord(existing, params);
+      if (!check.allowed) {
+        return check;
+      }
+      const prevStatus = check.approval.status;
+      const updated: DbMessageApproval = {
+        ...check.approval,
+        status: 'sending',
+        claim_token: claimToken,
+        claimed_at: nowIso
+      };
+      const info = sqliteDb!.prepare(
+        'UPDATE retention_actions SET status = ?, notes = ?, updated_at = ? WHERE id = ? AND workspace_id = ? AND action_type = ? AND status = ? AND email_script = ?'
+      ).run(
+        'sending',
+        JSON.stringify(updated),
+        nowIso,
+        check.approval.id,
+        params.workspaceId,
+        'outbound_message_approval',
+        prevStatus,
+        check.approval.content_hash
+      );
+      if (info.changes !== 1) {
+        return {
+          allowed: false,
+          statusCode: 409,
+          code: 'MESSAGE_SEND_IN_PROGRESS',
+          error: 'Duplicate send blocked: this approved message is currently being dispatched.'
+        };
+      }
+      return { allowed: true, approval: updated, claimToken };
+    },
+
+    async releaseClaim(workspaceId: string, messageId: string, claimToken: string): Promise<void> {
+      if (!claimToken) return;
+      if (!databaseInitialized) await initDatabase();
+      const id = this.buildId(workspaceId, messageId);
+      const nowIso = new Date().toISOString();
+
+      if (isPostgresActive && pgPool) {
+        const client = await pgPool.connect();
+        try {
+          await client.query('BEGIN');
+          const res = await client.query(
+            'SELECT * FROM retention_actions WHERE id = $1 AND workspace_id = $2 AND action_type = $3 FOR UPDATE',
+            [id, workspaceId, 'outbound_message_approval']
+          );
+          const existing = this.parseRow(res.rows[0]);
+          if (existing && existing.status === 'sending' && existing.claim_token === claimToken) {
+            const restored: DbMessageApproval = {
+              ...existing,
+              status: 'approved',
+              claim_token: null,
+              claimed_at: null
+            };
+            await client.query(
+              'UPDATE retention_actions SET status = $1, notes = $2, updated_at = $3 WHERE id = $4 AND workspace_id = $5 AND action_type = $6',
+              ['approved', JSON.stringify(restored), nowIso, existing.id, workspaceId, 'outbound_message_approval']
+            );
+          }
+          await client.query('COMMIT');
+        } catch (err) {
+          await client.query('ROLLBACK').catch(() => {});
+          throw err;
+        } finally {
+          client.release();
+        }
+        return;
+      }
+
+      const row = sqliteDb!.prepare(
+        'SELECT * FROM retention_actions WHERE id = ? AND workspace_id = ? AND action_type = ? LIMIT 1'
+      ).get(id, workspaceId, 'outbound_message_approval') || null;
+      const existing = this.parseRow(row);
+      if (!existing || existing.status !== 'sending' || existing.claim_token !== claimToken) {
+        return;
+      }
+      const restored: DbMessageApproval = {
+        ...existing,
+        status: 'approved',
+        claim_token: null,
+        claimed_at: null
+      };
+      sqliteDb!.prepare(
+        "UPDATE retention_actions SET status = ?, notes = ?, updated_at = ? WHERE id = ? AND workspace_id = ? AND action_type = ? AND status = 'sending'"
+      ).run('approved', JSON.stringify(restored), nowIso, existing.id, workspaceId, 'outbound_message_approval');
+    },
+
+    async markSent(workspaceId: string, messageId: string, providerMessageId: string, claimToken?: string): Promise<boolean> {
+      if (!databaseInitialized) await initDatabase();
+      const id = this.buildId(workspaceId, messageId);
+      const nowIso = new Date().toISOString();
+
+      if (isPostgresActive && pgPool) {
+        const client = await pgPool.connect();
+        try {
+          await client.query('BEGIN');
+          const res = await client.query(
+            'SELECT * FROM retention_actions WHERE id = $1 AND workspace_id = $2 AND action_type = $3 FOR UPDATE',
+            [id, workspaceId, 'outbound_message_approval']
+          );
+          const existing = this.parseRow(res.rows[0]);
+          if (!existing || existing.status === 'sent' || existing.status === 'revoked') {
+            await client.query('ROLLBACK');
+            return false;
+          }
+          if (claimToken && existing.status === 'sending' && existing.claim_token !== claimToken) {
+            await client.query('ROLLBACK');
+            return false;
+          }
+          const updated: DbMessageApproval = {
+            ...existing,
+            status: 'sent',
+            claim_token: null,
+            claimed_at: null,
+            sent_at: nowIso,
+            provider_message_id: providerMessageId
+          };
+          await client.query(
+            'UPDATE retention_actions SET status = $1, notes = $2, updated_at = $3 WHERE id = $4 AND workspace_id = $5 AND action_type = $6',
+            ['sent', JSON.stringify(updated), nowIso, existing.id, workspaceId, 'outbound_message_approval']
+          );
+          await client.query('COMMIT');
+          return true;
+        } catch (err) {
+          await client.query('ROLLBACK').catch(() => {});
+          throw err;
+        } finally {
+          client.release();
+        }
+      }
+
+      const row = sqliteDb!.prepare(
+        'SELECT * FROM retention_actions WHERE id = ? AND workspace_id = ? AND action_type = ? LIMIT 1'
+      ).get(id, workspaceId, 'outbound_message_approval') || null;
+      const existing = this.parseRow(row);
+      if (!existing || existing.status === 'sent' || existing.status === 'revoked') {
+        return false;
+      }
+      if (claimToken && existing.status === 'sending' && existing.claim_token !== claimToken) {
+        return false;
+      }
+      const updated: DbMessageApproval = {
+        ...existing,
+        status: 'sent',
+        claim_token: null,
+        claimed_at: null,
+        sent_at: nowIso,
+        provider_message_id: providerMessageId
+      };
+      const info = sqliteDb!.prepare(
+        "UPDATE retention_actions SET status = ?, notes = ?, updated_at = ? WHERE id = ? AND workspace_id = ? AND action_type = ? AND status IN ('sending', 'approved')"
+      ).run('sent', JSON.stringify(updated), nowIso, existing.id, workspaceId, 'outbound_message_approval');
+      return info.changes === 1;
+    },
+
+    async verifyForDispatch(params: {
+      workspaceId: string;
+      messageId: string;
+      channel: 'whatsapp' | 'email';
+      recipient?: string;
+      subject?: string;
+      content: string;
+    }): Promise<
+      | { allowed: true; approval: DbMessageApproval }
+      | { allowed: false; statusCode: number; code: string; error: string }
+    > {
+      const approval = await this.get(params.workspaceId, params.messageId);
+      return this.evaluateApprovalRecord(approval, params);
     }
   },
 

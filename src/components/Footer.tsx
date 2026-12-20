@@ -123,7 +123,7 @@ export const Footer: React.FC<FooterProps> = ({ onNavigate }) => {
             </span>
             <span className="block">
               Mobile:{' '}
-              <a href="tel:+919620262041" className="text-blue-900 hover:underline">
+              <a href="tel:+919620262041" className="text-blue-900 hover:underline whitespace-nowrap">
                 +91 96202 62041
               </a>
               {' · '}
@@ -131,7 +131,7 @@ export const Footer: React.FC<FooterProps> = ({ onNavigate }) => {
                 href="https://wa.me/919620262041?text=Hi%20Churnveda%20team%2C%20I%20have%20a%20question%20about%20Churnveda."
                 target="_blank"
                 rel="noopener noreferrer"
-                className="text-emerald-700 font-semibold hover:underline"
+                className="text-emerald-700 font-semibold hover:underline whitespace-nowrap"
               >
                 Chat on WhatsApp
               </a>

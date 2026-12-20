@@ -238,14 +238,10 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
       return;
     }
 
-    // Require message approval
+    // Require explicit human approval before dispatching any outbound message
     if (msg.status !== 'approved') {
-      try {
-        await aiEmployeeService.approveMessage(msg.id);
-      } catch {
-        onShowToast('Message must be approved before sending.', 'error');
-        return;
-      }
+      onShowToast('Please review and approve this draft before sending.', 'error');
+      return;
     }
 
     setIsProcessing(msg.id);

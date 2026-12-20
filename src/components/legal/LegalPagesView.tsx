@@ -341,10 +341,10 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({ page, initialEma
 
             <div className="space-y-6 text-xs text-gray-700 leading-relaxed">
               <p>
-                Churnveda uses minimal, privacy-first session cookies to provide secure authentication, CSRF mitigation, and user interface preferences. We do not load any optional or non-essential cookies prior to explicit consent.
+                Churnveda uses minimal browser storage and session cookie support for authentication, interface preferences, and consent choices. We do not load any optional or non-essential cookies prior to explicit consent.
               </p>
 
-              <div className="border border-gray-200 rounded-xl overflow-hidden">
+              <div className="border border-gray-200 rounded-xl overflow-x-auto">
                 <table className="w-full text-left">
                   <thead className="bg-gray-50 text-gray-700 font-semibold border-b border-gray-200">
                     <tr>
@@ -356,15 +356,21 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({ page, initialEma
                   </thead>
                   <tbody className="divide-y divide-gray-200 text-gray-600">
                     <tr>
-                      <td className="p-3 font-mono font-bold text-gray-900">nochurn_session (churnveda_session)</td>
-                      <td className="p-3">HTTP-only encrypted user authentication session token</td>
-                      <td className="p-3">Session or 30 days</td>
+                      <td className="p-3 font-mono font-bold text-gray-900">churnveda_session / nochurn_session (cookie, if present)</td>
+                      <td className="p-3">Optional session cookie recognized by backend auth middleware when sent by a client</td>
+                      <td className="p-3">Session (when present)</td>
                       <td className="p-3 text-blue-900 font-semibold">Strictly Necessary</td>
                     </tr>
                     <tr>
-                      <td className="p-3 font-mono font-bold text-gray-900">nochurn_csrf</td>
-                      <td className="p-3">Cross-Site Request Forgery security mitigation</td>
-                      <td className="p-3">Session</td>
+                      <td className="p-3 font-mono font-bold text-gray-900">cs_auth_token (legacy: churnveda_auth_token, churnshield_auth_token) (localStorage)</td>
+                      <td className="p-3">Stores your active authentication token for API requests</td>
+                      <td className="p-3">Until sign-out or token expiry</td>
+                      <td className="p-3 text-blue-900 font-semibold">Strictly Necessary</td>
+                    </tr>
+                    <tr>
+                      <td className="p-3 font-mono font-bold text-gray-900">churnshield_auth_current_user (localStorage)</td>
+                      <td className="p-3">Caches basic signed-in account metadata for session continuity</td>
+                      <td className="p-3">Until sign-out or cleared</td>
                       <td className="p-3 text-blue-900 font-semibold">Strictly Necessary</td>
                     </tr>
                     <tr>
@@ -374,9 +380,15 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({ page, initialEma
                       <td className="p-3 text-emerald-700 font-semibold">Strictly Necessary</td>
                     </tr>
                     <tr>
+                      <td className="p-3 font-mono font-bold text-gray-900">churnveda_billing_currency, churnveda_selected_plan, nochurn_selected_plan (localStorage)</td>
+                      <td className="p-3">Remembers your chosen display currency (USD/INR) and selected plan during pricing and signup</td>
+                      <td className="p-3">Persistent until cleared</td>
+                      <td className="p-3 text-gray-700 font-semibold">Functional Preferences</td>
+                    </tr>
+                    <tr>
                       <td className="p-3 font-mono font-bold text-gray-900">_ga, _ga_* (Google Analytics 4)</td>
                       <td className="p-3">Aggregated traffic &amp; page-view telemetry (anonymize_ip enabled). Blocked strictly until you click Accept.</td>
-                      <td className="p-3">Up to 13 months (purged immediately on Reject/Withdraw)</td>
+                      <td className="p-3">Up to 13 months (cleared along with _gid / _gat* on Reject/Withdraw)</td>
                       <td className="p-3 text-amber-800 font-semibold">Optional Analytics (Consent Gated)</td>
                     </tr>
                   </tbody>
@@ -675,7 +687,7 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({ page, initialEma
                     <Phone className="w-4 h-4 text-blue-900 shrink-0 mt-0.5" aria-hidden="true" />
                     <div>
                       <strong className="block text-gray-900">Direct Support Phone</strong>
-                      <a href="tel:+919620262041" className="text-blue-900 underline block">+91 96202 62041</a>
+                      <a href="tel:+919620262041" className="text-blue-900 underline block whitespace-nowrap">+91 96202 62041</a>
                     </div>
                   </div>
 
@@ -683,16 +695,18 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({ page, initialEma
                     href="https://wa.me/919620262041?text=Hi%20Churnveda%20team%2C%20I%20would%20like%20help%20with%20my%20account."
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="flex items-center justify-between gap-3 p-3.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl shadow-xs transition-colors"
+                    className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 p-3.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl shadow-xs transition-colors"
                   >
-                    <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
                       <MessageCircle className="w-5 h-5 shrink-0" aria-hidden="true" />
-                      <div>
+                      <div className="min-w-0">
                         <strong className="block text-xs font-bold">Chat on WhatsApp</strong>
-                        <span className="text-[11px] text-emerald-100 block">Instant founder support (+91 96202 62041)</span>
+                        <span className="text-[11px] text-emerald-100 block">
+                          Instant founder support (<span className="whitespace-nowrap">+91 96202 62041</span>)
+                        </span>
                       </div>
                     </div>
-                    <span className="text-xs font-bold bg-white/15 px-2.5 py-1 rounded-lg">Open WhatsApp</span>
+                    <span className="text-xs font-bold bg-white/15 px-2.5 py-1 rounded-lg whitespace-nowrap shrink-0">Open WhatsApp</span>
                   </a>
                 </div>
               </div>

@@ -561,7 +561,7 @@ describe('Churnveda End-to-End QA, Security, Billing & Feature Audit Suite', () 
   });
 
   test('Section H: Messages approval gate, queue processing without faking delivery, and duplicate suppression', async () => {
-    // 1. Unapproved draft MUST be rejected
+    // 1. Unapproved draft MUST be rejected (even when client sends forged isApproved: true)
     const unapprovedEnqueue = await apiJson('/api/queue/enqueue', {
       method: 'POST',
       token: tokenA,
@@ -579,9 +579,42 @@ describe('Churnveda End-to-End QA, Security, Billing & Feature Audit Suite', () 
         ]
       }
     });
-    assert.equal(unapprovedEnqueue.status, 400);
+    assert.equal(unapprovedEnqueue.status, 403);
 
-    // 2. Approved draft enters queue and does NOT fake SENT when Resend/WhatsApp credentials are absent
+    const forgedEnqueue = await apiJson('/api/queue/enqueue', {
+      method: 'POST',
+      token: tokenA,
+      body: {
+        messages: [
+          {
+            messageId: 'msg-unapproved-forged',
+            channel: 'email',
+            customerId: 'a_01',
+            customerName: 'Acme',
+            recipientEmail: 'ops@acme-valid.com',
+            content: 'Forged approval attempt',
+            isApproved: true
+          }
+        ]
+      }
+    });
+    assert.equal(forgedEnqueue.status, 403);
+
+    // 2. Persist server-side approval first, then enqueue; does NOT fake SENT when Resend/WhatsApp credentials are absent
+    const approve1 = await apiJson('/api/messages/msg-approved-1/approve', {
+      method: 'POST',
+      token: tokenA,
+      body: {
+        channel: 'email',
+        customerId: 'a_01',
+        recipientEmail: 'ops@acme-valid.com',
+        subject: 'Checking in',
+        content: 'Would love to schedule a quick call.'
+      }
+    });
+    assert.equal(approve1.status, 200);
+    assert.equal(approve1.data.success, true);
+
     const approvedEnqueue = await apiJson('/api/queue/enqueue', {
       method: 'POST',
       token: tokenA,
@@ -594,8 +627,7 @@ describe('Churnveda End-to-End QA, Security, Billing & Feature Audit Suite', () 
             customerName: 'Acme',
             recipientEmail: 'ops@acme-valid.com',
             subject: 'Checking in',
-            content: 'Would love to schedule a quick call.',
-            isApproved: true
+            content: 'Would love to schedule a quick call.'
           }
         ]
       }
@@ -617,8 +649,7 @@ describe('Churnveda End-to-End QA, Security, Billing & Feature Audit Suite', () 
             customerName: 'Acme',
             recipientEmail: 'ops@acme-valid.com',
             subject: 'Checking in',
-            content: 'Would love to schedule a quick call.',
-            isApproved: true
+            content: 'Would love to schedule a quick call.'
           }
         ]
       }
@@ -626,7 +657,19 @@ describe('Churnveda End-to-End QA, Security, Billing & Feature Audit Suite', () 
     assert.equal(dupEnqueue.status, 200);
     assert.equal(dupEnqueue.data.duplicatesBlocked, 1);
 
-    // 4. Direct /api/messages/send refuses to fake send when providers are unconfigured
+    // 4. Direct /api/messages/send refuses to fake send when providers are unconfigured (after server-side approval)
+    const approveDirect = await apiJson('/api/messages/msg-direct-unconfigured/approve', {
+      method: 'POST',
+      token: tokenA,
+      body: {
+        channel: 'whatsapp',
+        customerId: 'a_01',
+        recipientPhone: '+14155551234',
+        content: 'Test outreach'
+      }
+    });
+    assert.equal(approveDirect.status, 200);
+
     const directSend = await apiJson('/api/messages/send', {
       method: 'POST',
       token: tokenA,
@@ -635,8 +678,7 @@ describe('Churnveda End-to-End QA, Security, Billing & Feature Audit Suite', () 
         channel: 'whatsapp',
         customerId: 'a_01',
         recipientPhone: '+14155551234',
-        content: 'Test outreach',
-        isApproved: true
+        content: 'Test outreach'
       }
     });
     assert.equal(directSend.status, 400);
@@ -1017,9 +1059,16 @@ describe('Churnveda End-to-End QA, Security, Billing & Feature Audit Suite', () 
       recipientPhone: '+14155550100',
       recipientEmail: `cust${idx}@starter.test`,
       subject: 'Check in',
-      content: 'Hello from Starter Standard',
-      isApproved: true
+      content: 'Hello from Starter Standard'
     }));
+    for (const msg of batchMessages) {
+      const appr = await apiJson(`/api/messages/${encodeURIComponent(msg.messageId)}/approve`, {
+        method: 'POST',
+        token: starterToken,
+        body: msg
+      });
+      assert.equal(appr.status, 200);
+    }
     const enqueue150 = await apiJson('/api/queue/enqueue', {
       method: 'POST',
       token: starterToken,
@@ -1028,23 +1077,26 @@ describe('Churnveda End-to-End QA, Security, Billing & Feature Audit Suite', () 
     assert.equal(enqueue150.status, 200);
     assert.equal(enqueue150.data.enqueuedCount, 150);
 
+    const overflowMsg = {
+      messageId: 'starter-msg-150-overflow',
+      channel: 'email',
+      customerId: 'cust_s_150',
+      customerName: 'Cust 150',
+      recipientEmail: 'cust150@starter.test',
+      subject: 'Check in',
+      content: 'Should exceed 150 combined cap'
+    };
+    const approveOverflow = await apiJson(`/api/messages/${encodeURIComponent(overflowMsg.messageId)}/approve`, {
+      method: 'POST',
+      token: starterToken,
+      body: overflowMsg
+    });
+    assert.equal(approveOverflow.status, 200);
+
     const enqueue151 = await apiJson('/api/queue/enqueue', {
       method: 'POST',
       token: starterToken,
-      body: {
-        messages: [
-          {
-            messageId: 'starter-msg-150-overflow',
-            channel: 'email',
-            customerId: 'cust_s_150',
-            customerName: 'Cust 150',
-            recipientEmail: 'cust150@starter.test',
-            subject: 'Check in',
-            content: 'Should exceed 150 combined cap',
-            isApproved: true
-          }
-        ]
-      }
+      body: { messages: [overflowMsg] }
     });
     assert.equal(enqueue151.status, 403);
 

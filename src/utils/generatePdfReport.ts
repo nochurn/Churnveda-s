@@ -184,7 +184,7 @@ export function generateRoiPdfReport(options: PdfReportOptions): void {
     savedCustomers.forEach((c) => {
       tableData.push([
         c.name,
-        c.plan,
+        c.plan || 'Unassigned',
         formatCurrency(c.mrr) + ' / mo',
         c.savedNotes || 'Personalized AI Playbook & Founder Check-in',
         'Retained'

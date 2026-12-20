@@ -132,7 +132,7 @@ export const RetentionPlaybooksView: React.FC<RetentionPlaybooksViewProps> = ({
                         )}
                       </div>
                       <p className="text-[11px] text-gray-700 mt-0.5">
-                        {cust.companyDomain} • {formatCurrency(cust.mrr)} MRR • {cust.plan} Plan
+                        {cust.companyDomain} • {formatCurrency(cust.mrr)} MRR • {cust.plan && cust.plan !== 'Unassigned' ? `${cust.plan} Plan` : 'Plan Unassigned'}
                       </p>
                     </div>
 

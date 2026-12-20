@@ -15,6 +15,7 @@
 import crypto from 'crypto';
 import { db } from './db.ts';
 import { getEffectiveWhatsAppConfig, getEffectiveResendConfig } from './integrationsService.ts';
+import { checkStagingEmailRecipientAllowed, checkStagingWhatsappRecipientAllowed } from './stagingGuard.ts';
 
 export interface OutboundQueueItem {
   id: string; // Internal queue ID
@@ -54,8 +55,38 @@ export interface QueueProcessingResult {
 const queueItems: Map<string, OutboundQueueItem> = new Map();
 // Idempotency cache: idempotencyKey -> { providerMessageId, sentAt, channel }
 const completedIdempotencyMap: Map<string, { providerMessageId: string; sentAt: string; channel: string }> = new Map();
+// Per-(workspaceId, messageId) async mutex so concurrent enqueue requests serialize cleanly
+const enqueueKeyLocks: Map<string, Promise<void>> = new Map();
 let duplicateSuppressedCount = 0;
 let isProcessingQueue = false;
+
+export function makeQueueKey(workspaceId: string, messageId: string): string {
+  return `${workspaceId}\0${messageId}`;
+}
+
+export async function withEnqueueKeyLock<T>(
+  workspaceId: string,
+  messageId: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  const key = makeQueueKey(workspaceId, messageId);
+  const previous = enqueueKeyLocks.get(key) || Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = previous.then(() => current);
+  enqueueKeyLocks.set(key, chained);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (enqueueKeyLocks.get(key) === chained) {
+      enqueueKeyLocks.delete(key);
+    }
+  }
+}
 
 // Opt-out suppression lists (hydrated from DB + live API opt-outs)
 const unsubscribedEmails = new Set<string>();
@@ -316,8 +347,9 @@ export function enqueueApprovedMessage(payload: {
     };
   }
 
-  // 2. Check if already queued or in-flight
-  const existingQueued = queueItems.get(payload.messageId);
+  // 2. Check if already queued or in-flight within this workspace
+  const queueKey = makeQueueKey(payload.workspaceId, payload.messageId);
+  const existingQueued = queueItems.get(queueKey);
   if (existingQueued) {
     if (existingQueued.status === 'SENT') {
       duplicateSuppressedCount++;
@@ -353,6 +385,12 @@ export function enqueueApprovedMessage(payload: {
     existingQueued.updatedAt = now;
     existingQueued.queuedAt = now;
     existingQueued.lockedAt = null;
+    existingQueued.channel = payload.channel;
+    existingQueued.recipientPhone = payload.recipientPhone;
+    existingQueued.recipientEmail = payload.recipientEmail;
+    existingQueued.subject = payload.subject;
+    existingQueued.content = payload.content;
+    existingQueued.idempotencyKey = idempotencyKey;
     return {
       success: true,
       queueItem: existingQueued,
@@ -383,7 +421,7 @@ export function enqueueApprovedMessage(payload: {
     lockedAt: null
   };
 
-  queueItems.set(payload.messageId, newItem);
+  queueItems.set(queueKey, newItem);
 
   return {
     success: true,
@@ -423,6 +461,15 @@ async function dispatchQueueItem(item: OutboundQueueItem): Promise<{ success: bo
       return {
         success: false,
         error: 'Recipient has opted out of WhatsApp retention messages (STOP).',
+        isPermanentError: true
+      };
+    }
+
+    const stagingWaGate = checkStagingWhatsappRecipientAllowed(phoneValidation.normalized);
+    if (!stagingWaGate.allowed) {
+      return {
+        success: false,
+        error: stagingWaGate.reason || 'WhatsApp recipient blocked by staging sandbox guard.',
         isPermanentError: true
       };
     }
@@ -504,6 +551,15 @@ async function dispatchQueueItem(item: OutboundQueueItem): Promise<{ success: bo
       return {
         success: false,
         error: 'Recipient has unsubscribed from outbound emails.',
+        isPermanentError: true
+      };
+    }
+
+    const stagingEmailGate = checkStagingEmailRecipientAllowed(recipientEmailClean);
+    if (!stagingEmailGate.allowed) {
+      return {
+        success: false,
+        error: stagingEmailGate.reason || 'Email recipient blocked by staging sandbox guard.',
         isPermanentError: true
       };
     }
@@ -602,7 +658,7 @@ export async function processOutboundQueue(): Promise<QueueProcessingResult> {
   const nowIso = new Date(nowMs).toISOString();
 
   try {
-    for (const [messageId, item] of queueItems.entries()) {
+    for (const [, item] of queueItems.entries()) {
       // Only process items in QUEUED state
       if (item.status !== 'QUEUED') {
         continue;
@@ -615,6 +671,40 @@ export async function processOutboundQueue(): Promise<QueueProcessingResult> {
 
       // Check lock (avoid race conditions across concurrent runners; 45s lock timeout)
       if (item.lockedAt && nowMs - item.lockedAt < 45000) {
+        continue;
+      }
+
+      // Re-verify persisted server-side approval BEFORE checking credentials or sending
+      // so revoked, expired, tampered, or already-sent items never dispatch.
+      const approvalRecipient =
+        item.channel === 'email' ? String(item.recipientEmail || '') : String(item.recipientPhone || '');
+      const approvalPrecheck = await db.messageApprovals.verifyForDispatch({
+        workspaceId: item.workspaceId,
+        messageId: item.messageId,
+        channel: item.channel,
+        recipient: approvalRecipient,
+        subject: item.subject,
+        content: item.content
+      });
+      if (!approvalPrecheck.allowed) {
+        const denied = approvalPrecheck as { allowed: false; statusCode: number; code: string; error: string };
+        if (denied.code === 'MESSAGE_SEND_IN_PROGRESS') {
+          continue;
+        }
+        if (denied.code === 'MESSAGE_ALREADY_SENT') {
+          duplicateSuppressedCount++;
+          result.duplicatesBlocked++;
+          item.status = 'SENT';
+          item.sentAt = item.sentAt || nowIso;
+          item.updatedAt = nowIso;
+          continue;
+        }
+        item.status = 'FAILED';
+        item.failedAt = nowIso;
+        item.error = denied.error;
+        item.lockedAt = null;
+        item.updatedAt = nowIso;
+        result.failed++;
         continue;
       }
 
@@ -656,6 +746,37 @@ export async function processOutboundQueue(): Promise<QueueProcessingResult> {
         continue;
       }
 
+      // Atomically claim the server approval record before calling external provider
+      const claim = await db.messageApprovals.claimForDispatch({
+        workspaceId: item.workspaceId,
+        messageId: item.messageId,
+        channel: item.channel,
+        recipient: approvalRecipient,
+        subject: item.subject,
+        content: item.content
+      });
+      if (!claim.allowed) {
+        const denied = claim as { allowed: false; statusCode: number; code: string; error: string };
+        if (denied.code === 'MESSAGE_SEND_IN_PROGRESS') {
+          continue;
+        }
+        if (denied.code === 'MESSAGE_ALREADY_SENT') {
+          duplicateSuppressedCount++;
+          result.duplicatesBlocked++;
+          item.status = 'SENT';
+          item.sentAt = item.sentAt || nowIso;
+          item.updatedAt = nowIso;
+          continue;
+        }
+        item.status = 'FAILED';
+        item.failedAt = nowIso;
+        item.error = denied.error;
+        item.lockedAt = null;
+        item.updatedAt = nowIso;
+        result.failed++;
+        continue;
+      }
+
       // Acquire lock and transition to SENDING state
       item.status = 'SENDING';
       item.lockedAt = nowMs;
@@ -663,52 +784,62 @@ export async function processOutboundQueue(): Promise<QueueProcessingResult> {
       item.updatedAt = nowIso;
       result.processed++;
 
-      // Dispatch to real provider
-      const dispatchResult = await dispatchQueueItem(item);
+      let finalizedSent = false;
+      try {
+        // Dispatch to real provider
+        const dispatchResult = await dispatchQueueItem(item);
 
-      if (dispatchResult.success && dispatchResult.providerMessageId) {
-        // Success: Transition to SENT
-        item.status = 'SENT';
-        item.providerMessageId = dispatchResult.providerMessageId;
-        item.sentAt = new Date().toISOString();
-        item.error = undefined;
-        item.lockedAt = null;
-        item.nextAttemptAt = undefined;
-        item.updatedAt = item.sentAt;
-
-        // Save in memory + persistent DB idempotency log
-        await recordPersistentOutboundSend({
-          workspaceId: item.workspaceId,
-          messageId: item.messageId,
-          channel: item.channel,
-          customerId: item.customerId,
-          recipient: item.recipientEmail || item.recipientPhone || 'recipient',
-          content: item.content,
-          providerMessageId: dispatchResult.providerMessageId
-        });
-
-        result.succeeded++;
-      } else {
-        // Failed
-        const isPermanent = Boolean(dispatchResult.isPermanentError);
-        const reachedMaxAttempts = item.attempts >= item.maxAttempts;
-
-        if (isPermanent || reachedMaxAttempts) {
-          // Permanent failure
-          item.status = 'FAILED';
-          item.failedAt = new Date().toISOString();
-          item.error = dispatchResult.error || 'Outbound send request rejected by provider.';
+        if (dispatchResult.success && dispatchResult.providerMessageId) {
+          // Success: Transition to SENT
+          item.status = 'SENT';
+          item.providerMessageId = dispatchResult.providerMessageId;
+          item.sentAt = new Date().toISOString();
+          item.error = undefined;
           item.lockedAt = null;
           item.nextAttemptAt = undefined;
-          item.updatedAt = item.failedAt;
-          result.failed++;
+          item.updatedAt = item.sentAt;
+
+          await db.messageApprovals.markSent(item.workspaceId, item.messageId, dispatchResult.providerMessageId, claim.claimToken).catch(() => {});
+          finalizedSent = true;
+
+          // Save in memory + persistent DB idempotency log
+          await recordPersistentOutboundSend({
+            workspaceId: item.workspaceId,
+            messageId: item.messageId,
+            channel: item.channel,
+            customerId: item.customerId,
+            recipient: item.recipientEmail || item.recipientPhone || 'recipient',
+            content: item.content,
+            providerMessageId: dispatchResult.providerMessageId
+          });
+
+          result.succeeded++;
         } else {
-          // Transient error: Re-queue with exponential backoff (5s, 15s, ...)
-          item.status = 'QUEUED';
-          item.error = `Temporary failure (Attempt ${item.attempts}/${item.maxAttempts}): ${dispatchResult.error || 'Retrying soon'}`;
-          item.lockedAt = null;
-          item.nextAttemptAt = Date.now() + 5000 * Math.pow(3, Math.max(0, item.attempts - 1));
-          item.updatedAt = new Date().toISOString();
+          // Failed
+          const isPermanent = Boolean(dispatchResult.isPermanentError);
+          const reachedMaxAttempts = item.attempts >= item.maxAttempts;
+
+          if (isPermanent || reachedMaxAttempts) {
+            // Permanent failure
+            item.status = 'FAILED';
+            item.failedAt = new Date().toISOString();
+            item.error = dispatchResult.error || 'Outbound send request rejected by provider.';
+            item.lockedAt = null;
+            item.nextAttemptAt = undefined;
+            item.updatedAt = item.failedAt;
+            result.failed++;
+          } else {
+            // Transient error: Re-queue with exponential backoff (5s, 15s, ...)
+            item.status = 'QUEUED';
+            item.error = `Temporary failure (Attempt ${item.attempts}/${item.maxAttempts}): ${dispatchResult.error || 'Retrying soon'}`;
+            item.lockedAt = null;
+            item.nextAttemptAt = Date.now() + 5000 * Math.pow(3, Math.max(0, item.attempts - 1));
+            item.updatedAt = new Date().toISOString();
+          }
+        }
+      } finally {
+        if (!finalizedSent) {
+          await db.messageApprovals.releaseClaim(item.workspaceId, item.messageId, claim.claimToken).catch(() => {});
         }
       }
     }
@@ -760,10 +891,16 @@ export function getOutboundQueueStatus(workspaceId?: string): {
 }
 
 /**
- * Gets a specific queue item by message ID.
+ * Gets a specific queue item by message ID (optionally scoped to workspace).
  */
-export function getQueueItem(messageId: string): OutboundQueueItem | null {
-  return queueItems.get(messageId) || null;
+export function getQueueItem(messageId: string, workspaceId?: string): OutboundQueueItem | null {
+  if (workspaceId) {
+    return queueItems.get(makeQueueKey(workspaceId, messageId)) || null;
+  }
+  for (const item of queueItems.values()) {
+    if (item.messageId === messageId) return item;
+  }
+  return null;
 }
 
 /**

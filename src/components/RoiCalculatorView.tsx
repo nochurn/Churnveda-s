@@ -430,7 +430,7 @@ export const RoiCalculatorView: React.FC<RoiCalculatorViewProps> = ({
                     {actualSaved.map((c) => (
                       <tr key={c.id} className="hover:bg-gray-50">
                         <td className="py-2.5 px-3 font-semibold text-gray-900">{c.company_name || c.name}</td>
-                        <td className="py-2.5 px-3 text-gray-600">{c.plan}</td>
+                        <td className="py-2.5 px-3 text-gray-600">{c.plan || 'Unassigned'}</td>
                         <td className="py-2.5 px-3 font-mono tabular-nums font-bold text-emerald-700">
                           {formatCurrency(c.mrrProtected ?? c.mrr)}
                         </td>

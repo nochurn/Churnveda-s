@@ -48,6 +48,15 @@ export function getRiskColorClass(category: RiskCategory): {
         dot: 'bg-amber-500',
         lightBg: 'bg-amber-50/70'
       };
+    case 'Insufficient Data':
+      return {
+        bg: 'bg-gray-400',
+        text: 'text-gray-700',
+        border: 'border-gray-200',
+        badge: 'bg-gray-100 text-gray-700 border border-gray-200',
+        dot: 'bg-gray-400',
+        lightBg: 'bg-gray-50'
+      };
     case 'Healthy':
     case 'Low': // Green #10B981
     default:

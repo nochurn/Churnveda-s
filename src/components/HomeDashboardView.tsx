@@ -444,7 +444,7 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
                       <span className="text-gray-400">·</span>
                       <span className="text-gray-600 font-medium">{cust.email}</span>
                       <span className="text-gray-400">·</span>
-                      <span className="text-gray-500">{cust.plan || 'Growth'} Tier</span>
+                      <span className="text-gray-500">{cust.plan && cust.plan !== 'Unassigned' ? `${cust.plan} Tier` : 'Plan Unassigned'}</span>
                     </div>
 
                     {/* Plain English Main Risk Reason */}

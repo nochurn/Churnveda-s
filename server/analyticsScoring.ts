@@ -62,7 +62,7 @@ export function evaluateCustomerSignalCoverage(
     typeof customer.last_login_days_ago === 'number' ||
     (Array.isArray(customer.loginHistory) && customer.loginHistory.length > 0) ||
     Boolean(customer.isDemo || customer.is_demo_data) ||
-    (typeof customer.lastLoginDays === 'number' && customer.lastLoginDays > 0 && customer.usageTrendPercentage !== undefined);
+    (typeof customer.lastLoginDays === 'number' && customer.lastLoginDays >= 0 && customer.usageTrendPercentage !== undefined);
   if (hasLoginSignal && !hasAnalyticsSignal) sources.push('Product Login');
 
   const hasSupportSignal =
@@ -149,7 +149,7 @@ export function computeAnalyticsAwareRiskScore(
       riskScore: score,
       previousRiskScore,
       riskScoreDelta: score - previousRiskScore,
-      riskCategory: getCanonicalRiskCategory(score),
+      riskCategory: 'Insufficient Data',
       riskConfidence: 'Insufficient Data',
       scoringSource: 'insufficient-data',
       riskDataSource: coverage.sources.join(' + ') || 'Profile Only (Insufficient Telemetry)',
@@ -257,23 +257,24 @@ export function computeAnalyticsAwareRiskScore(
     typeof customer.usageTrendPercentage === 'number' &&
     customer.usageTrendPercentage !== 0
   ) {
-    if (customer.usageTrendPercentage <= -50) {
+    const clampedTrend = Math.max(-100, customer.usageTrendPercentage);
+    if (clampedTrend <= -50) {
       usagePillarPoints += 24;
       factors.push({
-        factor: `Severe usage contraction (${customer.usageTrendPercentage}%)`,
+        factor: `Severe usage contraction (${clampedTrend}%)`,
         points: 24,
         description: 'Core product usage dropped over 50% compared to prior baseline.',
         category: 'usage'
       });
-    } else if (customer.usageTrendPercentage <= -20) {
+    } else if (clampedTrend <= -20) {
       usagePillarPoints += 14;
       factors.push({
-        factor: `Usage decline (${customer.usageTrendPercentage}%)`,
+        factor: `Usage decline (${clampedTrend}%)`,
         points: 14,
         description: 'Product engagement contracted compared to prior period.',
         category: 'usage'
       });
-    } else if (customer.usageTrendPercentage > 15) {
+    } else if (clampedTrend > 15) {
       usagePillarPoints -= 6;
     }
   }
@@ -394,7 +395,7 @@ export function computeAnalyticsAwareRiskScore(
     });
   }
 
-  const finalScore = Math.min(99, Math.max(5, Math.round(score)));
+  const finalScore = Math.min(100, Math.max(5, Math.round(score)));
   const riskCategory = getCanonicalRiskCategory(finalScore);
   const topFactors: RiskFactor[] =
     factors.length > 0

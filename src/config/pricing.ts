@@ -599,9 +599,9 @@ export const EDITION_PRICING: Record<PlanEdition, Record<'starter' | 'growth' | 
         monthlyEquivalentUsd: 291,
         monthlyEquivalentInr: 27641,
         formatted: '$3,490/year',
-        formattedInr: '₹331,690/year',
+        formattedInr: '₹3,31,690/year',
         checkoutLabel: '$3,490 USD / year (2 months free)',
-        checkoutLabelInr: '₹331,690 INR / year (2 months free)',
+        checkoutLabelInr: '₹3,31,690 INR / year (2 months free)',
         savingsBadge: '2 months free (Save $698/yr)',
         savingsBadgeInr: '2 months free (Save ₹66,338/yr)'
       }
@@ -695,9 +695,9 @@ export const EDITION_PRICING: Record<PlanEdition, Record<'starter' | 'growth' | 
         monthlyEquivalentUsd: 291,
         monthlyEquivalentInr: 27641,
         formatted: '$3,490/year',
-        formattedInr: '₹331,690/year',
+        formattedInr: '₹3,31,690/year',
         checkoutLabel: '$3,490 USD / year (2 months free)',
-        checkoutLabelInr: '₹331,690 INR / year (2 months free)',
+        checkoutLabelInr: '₹3,31,690 INR / year (2 months free)',
         savingsBadge: '2 months free (Save $698/yr)',
         savingsBadgeInr: '2 months free (Save ₹66,338/yr)'
       }

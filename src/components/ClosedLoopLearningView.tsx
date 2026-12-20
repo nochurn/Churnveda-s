@@ -94,7 +94,7 @@ export const ClosedLoopLearningView: React.FC<ClosedLoopLearningViewProps> = ({
   const handleExportOutcomes = () => {
     const header = 'customer_id,account_name,email,plan,mrr,outcome_status,churn_reason,rescue_playbook,mrr_protected\n';
     const rows = [...rescuedCustomers, ...churnedCustomers].map(c =>
-      `"${c.id}","${c.company_name || c.name}","${c.email}","${c.plan}",${c.mrr},"${c.outcomeStatus || c.status}","${c.churnReason || ''}","${c.rescuePlaybookUsed || ''}",${c.mrrProtected || 0}`
+      `"${c.id}","${c.company_name || c.name}","${c.email}","${c.plan || 'Unassigned'}",${c.mrr},"${c.outcomeStatus || c.status}","${c.churnReason || ''}","${c.rescuePlaybookUsed || ''}",${c.mrrProtected || 0}`
     ).join('\n');
 
     const blob = new Blob([header + rows], { type: 'text/csv;charset=utf-8;' });
@@ -278,7 +278,7 @@ export const ClosedLoopLearningView: React.FC<ClosedLoopLearningViewProps> = ({
                         {c.company_name || c.name}
                         <div className="text-[11px] font-mono text-gray-500 font-normal">{c.email}</div>
                       </td>
-                      <td className="py-3 px-3 text-gray-600">{c.plan}</td>
+                      <td className="py-3 px-3 text-gray-600">{c.plan || 'Unassigned'}</td>
                       <td className="py-3 px-3">
                         <span
                           className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${

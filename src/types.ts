@@ -1,6 +1,6 @@
 import { CENTRAL_PRICING } from './config/pricing';
 
-export type RiskCategory = 'Low' | 'Medium' | 'High' | 'Critical' | 'Healthy' | 'Watch' | 'High Risk';
+export type RiskCategory = 'Low' | 'Medium' | 'High' | 'Critical' | 'Healthy' | 'Watch' | 'High Risk' | 'Insufficient Data';
 
 export interface RiskFactor {
   factor: string;
@@ -60,7 +60,7 @@ export interface Customer {
   email: string;
   companyDomain: string;
   avatarUrl?: string;
-  plan: 'Starter' | 'Growth' | 'Enterprise' | 'Pro';
+  plan: 'Starter' | 'Growth' | 'Enterprise' | 'Pro' | 'Unassigned';
   mrr: number;
   ltv: number;
   customerSince: string;

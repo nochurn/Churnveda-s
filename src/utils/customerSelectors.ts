@@ -61,6 +61,7 @@ export function getSafeRiskScore(customer: Partial<Customer>): number | null {
     }
   }
   const level = String(customer.risk_level || customer.riskCategory || '').toLowerCase();
+  if (level === 'insufficient data') return null;
   if (level === 'critical') return 90;
   if (level === 'high') return 80;
   if (level === 'medium') return 60;
@@ -300,7 +301,7 @@ export function getPlanDistribution(customers: Customer[]): { plan: string; coun
   const map = new Map<string, { count: number; mrr: number }>();
   
   customers.forEach(c => {
-    const plan = c.plan || 'Starter';
+    const plan = c.plan || 'Unassigned';
     const entry = map.get(plan) || { count: 0, mrr: 0 };
     entry.count += 1;
     entry.mrr += getSafeMrr(c);

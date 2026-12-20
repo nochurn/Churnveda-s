@@ -48,6 +48,9 @@ export const ONE_TIME_PAYMENT_DISCLOSURE =
 export const INR_FIXED_PAYMENT_DISCLOSURE =
   'Fixed published INR pricing via Razorpay (UPI, Cards, Netbanking, Wallets). No USD exchange-rate calculation or automatic USD recurring mandate is created.';
 
+export const INR_MONTHLY_PAYMENT_DISCLOSURE =
+  'Fixed published INR monthly pricing via Razorpay (UPI, Cards, Netbanking, Wallets). No USD exchange-rate calculation applies, and no payment or recurring mandate is authorized until you give explicit consent in Razorpay Checkout.';
+
 export const USD_RECURRING_CARD_DISCLOSURE =
   'USD recurring billing authorizes a Razorpay Subscription mandate on Visa, Mastercard, or Amex cards only after your explicit consent (UPI AutoPay is not supported for USD recurring billing).';
 

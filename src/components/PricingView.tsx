@@ -24,8 +24,9 @@ import { apiService } from '../services/api';
 import { TrialVerificationModal } from './TrialVerificationModal';
 import {
   INR_FIXED_PAYMENT_DISCLOSURE,
+  INR_MONTHLY_PAYMENT_DISCLOSURE,
   ONE_TIME_PAYMENT_DISCLOSURE,
-  RECURRING_MANDATE_DISCLOSURE,
+  USD_RECURRING_CARD_DISCLOSURE,
   buildRazorpayOneTimeOptions,
   buildRazorpaySubscriptionOptions,
   getAuthoritativePlan
@@ -179,14 +180,26 @@ export const PricingView: React.FC<PricingViewProps> = ({
         }
       }
     }).catch(() => {});
+    apiService.getAuthConfig().then((authCfg) => {
+      if (authCfg?.siteUrl) {
+        setCanonicalSiteUrl(authCfg.siteUrl.replace(/\/+$/, ''));
+      }
+    }).catch(() => {});
   }, []);
+
+  // Canonical site URL for referral links (matches backend APP_URL / VITE_SITE_URL config)
+  const [canonicalSiteUrl, setCanonicalSiteUrl] = useState<string>(() => {
+    const envUrl = ((import.meta as any).env?.VITE_SITE_URL || '').trim().replace(/\/+$/, '');
+    if (envUrl && envUrl.startsWith('http')) return envUrl;
+    return typeof window !== 'undefined' ? window.location.origin.replace(/\/+$/, '') : '';
+  });
 
   // Referral link state
   const [copiedReferral, setCopiedReferral] = useState(false);
   const currentUserProfile = authService.getCurrentUser();
   const referralLink = currentUserProfile?.referralCode
-    ? `https://churnveda.com/ref/${currentUserProfile.referralCode}`
-    : 'https://churnveda.com/signup';
+    ? `${canonicalSiteUrl}/signup?ref=${encodeURIComponent(currentUserProfile.referralCode)}`
+    : `${canonicalSiteUrl}/signup`;
 
   const signupFormRef = useRef<HTMLDivElement>(null);
 
@@ -941,7 +954,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
                 <div className="text-[10px] text-center text-gray-500 mt-1">
                   {isAnnual
                     ? (currency === 'INR' ? INR_FIXED_PAYMENT_DISCLOSURE : ONE_TIME_PAYMENT_DISCLOSURE)
-                    : RECURRING_MANDATE_DISCLOSURE}
+                    : (currency === 'INR' ? INR_MONTHLY_PAYMENT_DISCLOSURE : USD_RECURRING_CARD_DISCLOSURE)}
                 </div>
               </div>
             </div>
@@ -1087,8 +1100,8 @@ export const PricingView: React.FC<PricingViewProps> = ({
               </div>
               <div className="text-[10px] text-blue-900/80">
                 {currency === 'INR'
-                  ? INR_FIXED_PAYMENT_DISCLOSURE
-                  : 'Fixed published USD rates. Recurring billing is activated only with your explicit card mandate authorization.'}
+                  ? (isAnnual ? INR_FIXED_PAYMENT_DISCLOSURE : INR_MONTHLY_PAYMENT_DISCLOSURE)
+                  : (isAnnual ? ONE_TIME_PAYMENT_DISCLOSURE : USD_RECURRING_CARD_DISCLOSURE)}
               </div>
             </div>
           </div>
@@ -1456,8 +1469,8 @@ export const PricingView: React.FC<PricingViewProps> = ({
 
               {/* Supported Payment Disclosures */}
               <div className="pt-2 text-[11px] text-gray-600 bg-gray-50 border border-gray-200 rounded-lg p-2.5 space-y-1">
-                {isAnnual ? (
-                  <div className="flex items-center gap-3 text-gray-700 font-semibold text-xs">
+                {isAnnual || currency === 'INR' ? (
+                  <div className="flex flex-wrap items-center gap-3 text-gray-700 font-semibold text-xs">
                     <span className="flex items-center gap-1"><Smartphone className="w-3.5 h-3.5 text-emerald-600" /> UPI</span>
                     <span className="flex items-center gap-1"><CreditCard className="w-3.5 h-3.5 text-blue-600" /> Cards</span>
                     <span className="flex items-center gap-1"><Building2 className="w-3.5 h-3.5 text-indigo-600" /> Netbanking</span>
@@ -1472,7 +1485,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
                 <p>
                   {isAnnual
                     ? (currency === 'INR' ? INR_FIXED_PAYMENT_DISCLOSURE : ONE_TIME_PAYMENT_DISCLOSURE)
-                    : RECURRING_MANDATE_DISCLOSURE}
+                    : (currency === 'INR' ? INR_MONTHLY_PAYMENT_DISCLOSURE : USD_RECURRING_CARD_DISCLOSURE)}
                 </p>
               </div>
             </form>
@@ -1618,7 +1631,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
           <div className="p-3.5 bg-gray-50 rounded-xl space-y-1 border border-gray-100">
             <span className="font-bold text-gray-900">How accurate is the AI churn score?</span>
             <p className="text-gray-600 leading-relaxed">
-              Churnveda AI analyzes multi-dimensional telemetry (login dropoff, ticket sentiment, payment failure patterns) yielding an 89% early detection accuracy 30-60 days before account churn.
+              Churnveda evaluates multiple signals together—including login drop-off, feature usage shifts, support ticket activity, and payment failures—and displays the underlying risk factors and a confidence level for each score so your team can review accounts with full context.
             </p>
           </div>
 
@@ -1654,7 +1667,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
             </a>
             <a
               href="tel:+919620262041"
-              className="px-3 py-1.5 bg-white hover:bg-blue-50 border border-blue-200 text-[#1E3A8A] font-semibold rounded-lg transition-colors"
+              className="px-3 py-1.5 bg-white hover:bg-blue-50 border border-blue-200 text-[#1E3A8A] font-semibold rounded-lg transition-colors whitespace-nowrap"
             >
               Call +91 96202 62041
             </a>

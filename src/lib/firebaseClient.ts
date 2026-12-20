@@ -2,28 +2,31 @@ import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut as fbSignOut } from 'firebase/auth';
 import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { resolveFrontendFirebaseSettings } from './firebaseConfigResolver';
 
-const env = (import.meta as any).env || {};
-const effectiveFirebaseConfig = {
-  ...firebaseConfig,
-  ...(env.VITE_FIREBASE_API_KEY ? { apiKey: String(env.VITE_FIREBASE_API_KEY).trim() } : {}),
-  ...(env.VITE_FIREBASE_AUTH_DOMAIN ? { authDomain: String(env.VITE_FIREBASE_AUTH_DOMAIN).trim() } : {}),
-  ...(env.VITE_FIREBASE_PROJECT_ID ? { projectId: String(env.VITE_FIREBASE_PROJECT_ID).trim() } : {}),
-  ...(env.VITE_FIREBASE_STORAGE_BUCKET ? { storageBucket: String(env.VITE_FIREBASE_STORAGE_BUCKET).trim() } : {}),
-  ...(env.VITE_FIREBASE_MESSAGING_SENDER_ID ? { messagingSenderId: String(env.VITE_FIREBASE_MESSAGING_SENDER_ID).trim() } : {}),
-  ...(env.VITE_FIREBASE_APP_ID ? { appId: String(env.VITE_FIREBASE_APP_ID).trim() } : {}),
-};
+let frontendEnv: Record<string, unknown> = {};
+try {
+  frontendEnv = {
+    VITE_CHURNVEDA_ENV: (import.meta as any).env.VITE_CHURNVEDA_ENV,
+    VITE_FIREBASE_API_KEY: (import.meta as any).env.VITE_FIREBASE_API_KEY,
+    VITE_FIREBASE_AUTH_DOMAIN: (import.meta as any).env.VITE_FIREBASE_AUTH_DOMAIN,
+    VITE_FIREBASE_PROJECT_ID: (import.meta as any).env.VITE_FIREBASE_PROJECT_ID,
+    VITE_FIREBASE_STORAGE_BUCKET: (import.meta as any).env.VITE_FIREBASE_STORAGE_BUCKET,
+    VITE_FIREBASE_MESSAGING_SENDER_ID: (import.meta as any).env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+    VITE_FIREBASE_APP_ID: (import.meta as any).env.VITE_FIREBASE_APP_ID,
+    VITE_FIREBASE_DATABASE_ID: (import.meta as any).env.VITE_FIREBASE_DATABASE_ID,
+  };
+} catch {
+  frontendEnv = {};
+}
+const resolved = resolveFrontendFirebaseSettings(firebaseConfig, frontendEnv);
 
 // Initialize Firebase App
-const app = getApps().length > 0 ? getApp() : initializeApp(effectiveFirebaseConfig);
+const app = getApps().length > 0 ? getApp() : initializeApp(resolved.firebaseConfig);
 
-// Initialize Auth & Firestore with dedicated Database ID from env or config
-const rawDatabaseId =
-  (env.VITE_FIREBASE_DATABASE_ID && String(env.VITE_FIREBASE_DATABASE_ID).trim()) ||
-  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
-const databaseId = rawDatabaseId && rawDatabaseId !== '(default)' ? rawDatabaseId : undefined;
+// Initialize Auth & Firestore (named DB in production, explicit VITE_FIREBASE_DATABASE_ID in staging)
 export const auth = getAuth(app);
-export const db = databaseId ? getFirestore(app, databaseId) : getFirestore(app);
+export const db = resolved.databaseId ? getFirestore(app, resolved.databaseId) : getFirestore(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 

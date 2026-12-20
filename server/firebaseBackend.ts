@@ -2,6 +2,7 @@ import { initializeApp as initFirebaseAdmin, getApps as getFirebaseAdminApps, ge
 import { getFirestore as getFirebaseAdminFirestore, FieldValue } from 'firebase-admin/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 import type { Customer, DailyAlert, ImportHistoryRecord, IntegrationStatus } from '../src/types';
+import { assertStagingFirebaseSafe, isStagingRuntime } from './stagingGuard.ts';
 
 export interface FirebaseRequestContext {
   uid: string;
@@ -16,14 +17,65 @@ export interface FirebaseRequestContext {
   billingStatus?: string;
 }
 
-const PROJECT_ID = (process.env.FIREBASE_PROJECT_ID || process.env.GOOGLE_CLOUD_PROJECT || firebaseConfig.projectId).trim();
-const DATABASE_ID = (
-  process.env.FIREBASE_DATABASE_ID ||
-  process.env.FIRESTORE_DATABASE_ID ||
-  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
-  '(default)'
-).trim();
-export const STORAGE_BUCKET = (process.env.FIREBASE_STORAGE_BUCKET || firebaseConfig.storageBucket || `${PROJECT_ID}.firebasestorage.app`).trim();
+export interface ResolvedBackendFirebaseConfig {
+  isStaging: boolean;
+  projectId: string;
+  databaseId: string;
+  storageBucket: string;
+  authDomain: string;
+}
+
+export function resolveBackendFirebaseConfig(
+  env: NodeJS.ProcessEnv = process.env
+): ResolvedBackendFirebaseConfig {
+  if (!isStagingRuntime(env)) {
+    const projectId = String(firebaseConfig.projectId || '').trim();
+    const databaseId = String(
+      (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || '(default)'
+    ).trim();
+    const storageBucket = String(
+      firebaseConfig.storageBucket || `${projectId}.firebasestorage.app`
+    ).trim();
+    const authDomain = String(firebaseConfig.authDomain || `${projectId}.firebaseapp.com`).trim();
+    return {
+      isStaging: false,
+      projectId,
+      databaseId,
+      storageBucket,
+      authDomain,
+    };
+  }
+
+  // Staging runtime: validate strictly and never fall back to production firebase-applet-config.json
+  assertStagingFirebaseSafe(env);
+
+  const projectId = (env.FIREBASE_PROJECT_ID || '').trim();
+  const databaseId = (env.FIREBASE_DATABASE_ID || env.FIRESTORE_DATABASE_ID || '').trim();
+  const storageBucket = (
+    env.FIREBASE_STORAGE_BUCKET ||
+    env.VITE_FIREBASE_STORAGE_BUCKET ||
+    `${projectId}.firebasestorage.app`
+  ).trim();
+  const authDomain = (
+    env.FIREBASE_AUTH_DOMAIN ||
+    env.VITE_FIREBASE_AUTH_DOMAIN ||
+    `${projectId}.firebaseapp.com`
+  ).trim();
+
+  return {
+    isStaging: true,
+    projectId,
+    databaseId,
+    storageBucket,
+    authDomain,
+  };
+}
+
+const resolvedBackendFirebase = resolveBackendFirebaseConfig(process.env);
+const PROJECT_ID = resolvedBackendFirebase.projectId;
+const DATABASE_ID = resolvedBackendFirebase.databaseId;
+const AUTH_DOMAIN = resolvedBackendFirebase.authDomain;
+export const STORAGE_BUCKET = resolvedBackendFirebase.storageBucket;
 const DOC_RESOURCE_PREFIX = `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents`;
 const REST_BASE_URL = `https://firestore.googleapis.com/v1/${DOC_RESOURCE_PREFIX}`;
 
@@ -848,7 +900,7 @@ export const firebaseBackend = {
     return {
       projectId: PROJECT_ID,
       databaseId: DATABASE_ID,
-      authDomain: firebaseConfig.authDomain,
+      authDomain: AUTH_DOMAIN,
       activeMode: probeResult?.mode || (hasAdminIam ? 'admin-sdk' : hasVerifiedToken ? 'authenticated-rest' : 'unauthenticated-rules-check'),
       steps: [
         {
@@ -881,7 +933,7 @@ export const firebaseBackend = {
           id: 'authorized-domains',
           label: '5. Firebase Console Authorized Domains (Manual Check)',
           status: 'action_required',
-          details: `Verify preview & shared .run.app domains are added under Firebase Console > Authentication > Settings > Authorized domains (Auth Domain: ${firebaseConfig.authDomain})`
+          details: `Verify preview & shared .run.app domains are added under Firebase Console > Authentication > Settings > Authorized domains (Auth Domain: ${AUTH_DOMAIN})`
         }
       ]
     };

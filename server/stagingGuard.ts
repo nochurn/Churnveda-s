@@ -251,39 +251,69 @@ export function assertStagingRazorpaySafe(env: NodeJS.ProcessEnv = process.env):
 
 export function assertStagingFirebaseSafe(env: NodeJS.ProcessEnv = process.env): void {
   const emulatorHost = (env.FIRESTORE_EMULATOR_HOST || '').trim();
+  const projectId = (env.FIREBASE_PROJECT_ID || '').trim();
+  const databaseId = (env.FIREBASE_DATABASE_ID || env.FIRESTORE_DATABASE_ID || '').trim();
+  const authDomain = (env.FIREBASE_AUTH_DOMAIN || '').trim();
+  const viteProjectId = (env.VITE_FIREBASE_PROJECT_ID || '').trim();
+  const viteDatabaseId = (env.VITE_FIREBASE_DATABASE_ID || '').trim();
+  const viteAuthDomain = (env.VITE_FIREBASE_AUTH_DOMAIN || '').trim();
+  const allowSharedProject = (env.STAGING_ALLOW_SHARED_FIREBASE_PROJECT || '').trim().toLowerCase() === 'true';
+
   if (emulatorHost) {
+    if (projectId === PROD_FIREBASE_PROJECT_ID && !allowSharedProject) {
+      throw new Error(
+        `[Staging Isolation] FIREBASE_PROJECT_ID cannot match production project "${PROD_FIREBASE_PROJECT_ID}" even in emulator mode.`
+      );
+    }
+    if (databaseId === PROD_FIREBASE_DATABASE_ID) {
+      throw new Error('[Staging Isolation] Production Firestore database ID is forbidden in staging.');
+    }
     return;
   }
 
-  const projectId = (env.FIREBASE_PROJECT_ID || env.GOOGLE_CLOUD_PROJECT || '').trim();
-  const databaseId = (env.FIREBASE_DATABASE_ID || env.FIRESTORE_DATABASE_ID || '').trim();
-  const viteProjectId = (env.VITE_FIREBASE_PROJECT_ID || '').trim();
-  const viteDatabaseId = (env.VITE_FIREBASE_DATABASE_ID || '').trim();
-  const allowSharedProject = (env.STAGING_ALLOW_SHARED_FIREBASE_PROJECT || '').trim().toLowerCase() === 'true';
-
-  if (!projectId) {
+  if (!projectId || isPlaceholderSecret(projectId)) {
     throw new Error(
       '[Staging Isolation] FIREBASE_PROJECT_ID must be explicitly configured for staging so staging cannot default to the production Firebase project.'
     );
   }
 
+  if (!databaseId || isPlaceholderSecret(databaseId)) {
+    throw new Error(
+      '[Staging Isolation] FIREBASE_DATABASE_ID must be explicitly configured in staging (e.g. FIREBASE_DATABASE_ID=(default)). Refusing to infer or inherit production database ID.'
+    );
+  }
+
   if (databaseId === PROD_FIREBASE_DATABASE_ID || viteDatabaseId === PROD_FIREBASE_DATABASE_ID) {
     throw new Error(
-      '[Staging Isolation] Production Firestore database ID is forbidden in staging. Configure a separate staging FIREBASE_DATABASE_ID or Firebase project.'
+      '[Staging Isolation] Production Firestore database ID is forbidden in staging. Configure FIREBASE_DATABASE_ID=(default) and VITE_FIREBASE_DATABASE_ID=(default).'
     );
   }
 
   if (projectId === PROD_FIREBASE_PROJECT_ID) {
-    if (!allowSharedProject || !databaseId || databaseId === PROD_FIREBASE_DATABASE_ID) {
+    if (!allowSharedProject || databaseId === PROD_FIREBASE_DATABASE_ID) {
       throw new Error(
         `[Staging Isolation] FIREBASE_PROJECT_ID matches production project "${PROD_FIREBASE_PROJECT_ID}". Use a separate staging Firebase project (or set STAGING_ALLOW_SHARED_FIREBASE_PROJECT=true with an isolated FIREBASE_DATABASE_ID).`
       );
     }
   }
 
-  if (viteProjectId && viteProjectId === PROD_FIREBASE_PROJECT_ID && !allowSharedProject) {
+  if (viteProjectId) {
+    if (viteProjectId === PROD_FIREBASE_PROJECT_ID && !allowSharedProject) {
+      throw new Error(
+        `[Staging Isolation] VITE_FIREBASE_PROJECT_ID matches production project "${PROD_FIREBASE_PROJECT_ID}".`
+      );
+    }
+    if (!viteDatabaseId) {
+      throw new Error(
+        '[Staging Isolation] VITE_FIREBASE_DATABASE_ID must be explicitly set (e.g. (default)) whenever VITE_FIREBASE_PROJECT_ID is configured in staging.'
+      );
+    }
+  }
+
+  const prodAuthDomain = `${PROD_FIREBASE_PROJECT_ID}.firebaseapp.com`;
+  if (!allowSharedProject && (authDomain === prodAuthDomain || viteAuthDomain === prodAuthDomain)) {
     throw new Error(
-      `[Staging Isolation] VITE_FIREBASE_PROJECT_ID matches production project "${PROD_FIREBASE_PROJECT_ID}".`
+      `[Staging Isolation] Staging Firebase authDomain must not use production authDomain "${prodAuthDomain}".`
     );
   }
 

@@ -264,6 +264,10 @@ globalThis.fetch = async (input, init) => {
       RAZORPAY_KEY_ID: TEST_RZP_KEY_ID,
       RAZORPAY_KEY_SECRET: TEST_RZP_SECRET,
       RAZORPAY_WEBHOOK_SECRET: TEST_RZP_WEBHOOK_SECRET,
+      RAZORPAY_STARTER_MONTHLY_PLAN_ID: 'plan_test_std_starter_99m',
+      RAZORPAY_STARTER_ANNUAL_PLAN_ID: 'plan_test_std_starter_999y',
+      RAZORPAY_GROWTH_MONTHLY_PLAN_ID: 'plan_test_std_growth_199m',
+      RAZORPAY_GROWTH_ANNUAL_PLAN_ID: 'plan_test_std_growth_1999y',
       RAZORPAY_FOUNDING_STARTER_MONTHLY_PLAN_ID: 'plan_test_founding_starter_19m',
       RAZORPAY_FOUNDING_STARTER_ANNUAL_PLAN_ID: 'plan_test_founding_starter_190y',
       RAZORPAY_FOUNDING_GROWTH_MONTHLY_PLAN_ID: 'plan_test_founding_growth_59m',
@@ -313,104 +317,60 @@ globalThis.fetch = async (input, init) => {
     }
   });
 
-  test('1 & 2 & 12: Enforces Founding ($19/$59) vs Standard ($29/$79 Regular Default), preserves Standard Razorpay Plan IDs, and differentiates entitlements', async () => {
-    // Verify published pricing: Standard regular ($29/$290, $79/$790, $349/$3,490) vs Founding ($19/$190, $59/$590, Enterprise unchanged)
-    assert.equal(CENTRAL_PRICING.starter.monthly.amountUsd, 29);
-    assert.equal(CENTRAL_PRICING.starter.annual.totalAmountUsd, 290);
-    assert.equal(CENTRAL_PRICING.growth.monthly.amountUsd, 79);
-    assert.equal(CENTRAL_PRICING.growth.annual.totalAmountUsd, 790);
+  test('1 & 2 & 12: Enforces Standard pricing ($99/$999, $199/$1,999, $349/$3,490), removes Founding Member exclusive pricing, keeps Enterprise Razorpay Plan IDs, and verifies limits', async () => {
+    // Verify published Standard pricing ($99/$999, $199/$1,999, $349/$3,490)
+    assert.equal(CENTRAL_PRICING.starter.monthly.amountUsd, 99);
+    assert.equal(CENTRAL_PRICING.starter.annual.totalAmountUsd, 999);
+    assert.equal(CENTRAL_PRICING.growth.monthly.amountUsd, 199);
+    assert.equal(CENTRAL_PRICING.growth.annual.totalAmountUsd, 1999);
     assert.equal(CENTRAL_PRICING.pro.monthly.amountUsd, 349);
     assert.equal(CENTRAL_PRICING.pro.annual.totalAmountUsd, 3490);
 
-    assert.equal(EDITION_PRICING.founding.starter.monthly.amountUsd, 19);
-    assert.equal(EDITION_PRICING.founding.starter.annual.totalAmountUsd, 190);
-    assert.equal(EDITION_PRICING.founding.growth.monthly.amountUsd, 59);
-    assert.equal(EDITION_PRICING.founding.growth.annual.totalAmountUsd, 590);
-    assert.equal(EDITION_PRICING.founding.pro.monthly.amountUsd, 349);
-    assert.equal(EDITION_PRICING.founding.pro.annual.totalAmountUsd, 3490);
-
-    assert.equal(getExpectedPlanAmount('starter', 'monthly', 'founding').amountUsd, 19);
-    assert.equal(getExpectedPlanAmount('starter', 'annual', 'founding').amountUsd, 190);
-    assert.equal(getExpectedPlanAmount('growth', 'monthly', 'founding').amountUsd, 59);
-    assert.equal(getExpectedPlanAmount('growth', 'annual', 'founding').amountUsd, 590);
-    assert.equal(getPlanPricing('starter').monthly.amountUsd, 29);
+    assert.equal(getPlanPricing('starter').monthly.amountUsd, 99);
     assert.equal(normalizePlanEdition(undefined), 'standard');
-    assert.equal(getEditionLabel('founding'), 'Founding Member Edition');
-    assert.equal(EDITION_MARKETING.founding.badge, 'Exclusive Early Customer Pricing');
-    assert.equal(EDITION_MARKETING.standard.badge, 'Regular Pricing');
+    assert.equal(EDITION_MARKETING.standard.badge, 'Standard Pricing');
+    assert.equal(EDITION_MARKETING.founding.badge, 'Standard Pricing');
 
     const cfgRes = await apiJson('/api/razorpay/config');
     assert.equal(cfgRes.status, 200);
     assert.equal(cfgRes.data.defaultEdition, 'standard');
-    assert.equal(cfgRes.data.foundingEligibility.eligible, true);
-    assert.equal(cfgRes.data.plans.starter.monthly, 29);
-    assert.equal(cfgRes.data.plans.starter.annual, 290);
-    assert.equal(cfgRes.data.plans.growth.monthly, 79);
-    assert.equal(cfgRes.data.plans.growth.annual, 790);
+    assert.equal(cfgRes.data.foundingEligibility.eligible, false);
+    assert.equal(cfgRes.data.foundingEligibility.enabled, false);
+    assert.equal(cfgRes.data.foundingEligibility.isExistingFounding, false);
+    assert.equal(cfgRes.data.foundingPlans, undefined);
+    assert.equal(cfgRes.data.foundingOffers, undefined);
+    assert.equal(cfgRes.data.plans.starter.monthly, 99);
+    assert.equal(cfgRes.data.plans.starter.annual, 999);
+    assert.equal(cfgRes.data.plans.growth.monthly, 199);
+    assert.equal(cfgRes.data.plans.growth.annual, 1999);
     assert.equal(cfgRes.data.plans.enterprise.monthly, 349);
     assert.equal(cfgRes.data.plans.enterprise.annual, 3490);
-    assert.equal(cfgRes.data.foundingPlans.starter.monthly, 19);
-    assert.equal(cfgRes.data.foundingPlans.starter.annual, 190);
-    assert.equal(cfgRes.data.foundingPlans.growth.monthly, 59);
-    assert.equal(cfgRes.data.foundingPlans.growth.annual, 590);
 
-    // Starter Foundation vs Standard differentiation
-    assert.equal(normalizePlanEdition('founding'), 'founding');
-    assert.equal(normalizePlanEdition('standard'), 'standard');
-    const starterFounding = getPlanLimits('starter', 'founding');
+    // Standard Starter limits
     const starterStandard = getPlanLimits('starter', 'standard');
-    assert.equal(starterFounding.customers, 100);
     assert.equal(starterStandard.customers, 250);
-    assert.equal(starterFounding.aiScansPerDay, 1);
     assert.equal(starterStandard.aiScansPerDay, 2);
-    assert.equal(starterFounding.topAtRiskCustomers, 5);
     assert.equal(starterStandard.topAtRiskCustomers, 10);
-    assert.equal(starterFounding.aiRetentionMessagesPerMonth, 50);
     assert.equal(starterStandard.aiRetentionMessagesPerMonth, 150);
-    assert.equal(starterFounding.csvImportsPerMonth, 10);
     assert.equal(starterStandard.csvImportsPerMonth, 25);
-    assert.equal(starterFounding.pdfImportsPerMonth, 5);
     assert.equal(starterStandard.pdfImportsPerMonth, 10);
-    assert.equal(starterFounding.customerHistoryDays, 90);
     assert.equal(starterStandard.customerHistoryDays, 180);
-    assert.equal(starterFounding.teamMembers, 1);
     assert.equal(starterStandard.teamMembers, 2);
-    assert.equal(starterFounding.customIntegrations, 0);
     assert.equal(starterStandard.customIntegrations, 1);
-    assert.equal(starterFounding.advancedAutomation, false);
     assert.equal(starterStandard.advancedAutomation, true);
-    assert.equal(starterFounding.apiAccess, false);
     assert.equal(starterStandard.apiAccess, true);
 
-    // Growth Foundation vs Standard differentiation
-    const growthFounding = EDITION_PLAN_LIMITS.founding.growth;
+    // Standard Growth limits
     const growthStandard = EDITION_PLAN_LIMITS.standard.growth;
-    assert.equal(growthFounding.customers, 1000);
     assert.equal(growthStandard.customers, 2500);
-    assert.equal(growthFounding.aiScansPerDay, 3);
     assert.equal(growthStandard.aiScansPerDay, 5);
-    assert.equal(growthFounding.topAtRiskCustomers, 10);
     assert.equal(growthStandard.topAtRiskCustomers, 15);
-    assert.equal(growthFounding.aiRetentionMessagesPerMonth, 500);
     assert.equal(growthStandard.aiRetentionMessagesPerMonth, 1000);
-    assert.equal(growthFounding.teamMembers, 5);
     assert.equal(growthStandard.teamMembers, 10);
-    assert.equal(growthFounding.customIntegrations, 2);
     assert.equal(growthStandard.customIntegrations, 5);
-    assert.equal(growthFounding.customRiskRules, 'limited');
     assert.equal(growthStandard.customRiskRules, 'full');
 
-    // Comparison matrix & feature strings reflect real differences
-    const starterRows = getFoundationVsStandardComparison('starter');
-    assert.ok(starterRows.some((r) => r.foundation.includes('100 customers') && r.standard.includes('250 customers')));
-    assert.ok(starterRows.some((r) => r.foundation.includes('Manual scan only') && r.standard.includes('Automated daily schedule')));
-    const foundingFeatures = getEditionPlanFeatures('starter', 'founding');
-    const standardFeatures = getEditionPlanFeatures('starter', 'standard');
-    assert.ok(foundingFeatures.some((f) => f.includes('100 customers')));
-    assert.ok(standardFeatures.some((f) => f.includes('250 customers')));
-    assert.ok(standardFeatures.includes('API access & Razorpay webhooks'));
-
-    // New signup WITHOUT explicit planEdition defaults to Standard Regular Pricing (Slot count stays untouched)
+    // New signup WITHOUT explicit planEdition defaults to Standard Pricing
     const defaultSignup = await apiJson('/api/auth/signup', {
       method: 'POST',
       headers: { 'x-forwarded-for': '10.20.0.10' },
@@ -427,9 +387,9 @@ globalThis.fetch = async (input, init) => {
     });
     assert.equal(defaultSignup.status, 201);
     assert.equal(defaultSignup.data.user.planEdition, 'standard');
-    assert.equal(defaultSignup.data.user.planPrice, 29);
+    assert.equal(defaultSignup.data.user.planPrice, 99);
 
-    // Backend enforcement comparison: Founding slot 1 of 3
+    // Founding Member Edition signup is unconditionally rejected with 403
     const fSignup = await apiJson('/api/auth/signup', {
       method: 'POST',
       headers: { 'x-forwarded-for': '10.20.0.1' },
@@ -445,43 +405,8 @@ globalThis.fetch = async (input, init) => {
         billingCycle: 'monthly'
       }
     });
-    assert.equal(fSignup.status, 201);
-    assert.equal(fSignup.data.user.planEdition, 'founding');
-    assert.equal(fSignup.data.user.planEditionLabel, 'Founding Member Edition');
-    assert.equal(fSignup.data.user.planPrice, 19);
-
-    // Confirm authoritative Razorpay Plan IDs on backend subscription plans catalog (Standard preserved + Founding separate)
-    const fDetails = await apiJson('/api/billing/subscription-details', { token: fSignup.data.token });
-    assert.equal(fDetails.status, 200);
-    assert.equal(fDetails.data.agreedPriceUsd, 19);
-    const catalogPlans: Array<any> = fDetails.data.plans || [];
-    const findPlanId = (tier: string, cycle: string, edition: string) =>
-      catalogPlans.find((p) => p.tier === tier && p.billing_cycle === cycle && p.plan_edition === edition)?.razorpay_plan_id;
-    assert.equal(findPlanId('starter', 'monthly', 'standard'), 'plan_U1vm4YhuBfkHU6');
-    assert.equal(findPlanId('starter', 'annual', 'standard'), 'plan_U1vpfqbMX7PrvO');
-    assert.equal(findPlanId('growth', 'monthly', 'standard'), 'plan_U1vtzGKxsZRAT2');
-    assert.equal(findPlanId('growth', 'annual', 'standard'), 'plan_U1vvXZFmhM3XK2');
-    assert.equal(findPlanId('pro', 'monthly', 'standard'), 'plan_U1vwty43aSFOmP');
-    assert.equal(findPlanId('pro', 'annual', 'standard'), 'plan_U1w0VddfSIKKQG');
-
-    assert.equal(findPlanId('starter', 'monthly', 'founding'), 'plan_test_founding_starter_19m');
-    assert.equal(findPlanId('starter', 'annual', 'founding'), 'plan_test_founding_starter_190y');
-    assert.equal(findPlanId('growth', 'monthly', 'founding'), 'plan_test_founding_growth_59m');
-    assert.equal(findPlanId('growth', 'annual', 'founding'), 'plan_test_founding_growth_590y');
-
-    const fLimits = await apiJson('/api/billing/limits', { token: fSignup.data.token });
-    assert.equal(fLimits.status, 200);
-    assert.equal(fLimits.data.edition, 'founding');
-    assert.equal(fLimits.data.usage.customersLimit, 100);
-    assert.equal(fLimits.data.usage.advancedAutomation, false);
-
-    // Foundation Starter cannot enable automated daily scheduler (403)
-    const fSched = await apiJson('/api/scheduler/update', {
-      method: 'POST',
-      token: fSignup.data.token,
-      body: { enabled: true, scanTime: '09:00' }
-    });
-    assert.equal(fSched.status, 403);
+    assert.equal(fSignup.status, 403);
+    assert.equal(fSignup.data.code, 'FOUNDING_ELIGIBILITY_UNAVAILABLE');
 
     const sSignup = await apiJson('/api/auth/signup', {
       method: 'POST',
@@ -501,7 +426,24 @@ globalThis.fetch = async (input, init) => {
     assert.equal(sSignup.status, 201);
     assert.equal(sSignup.data.user.planEdition, 'standard');
     assert.equal(sSignup.data.user.planEditionLabel, 'Standard');
-    assert.equal(sSignup.data.user.planPrice, 29);
+    assert.equal(sSignup.data.user.planPrice, 99);
+
+    // Confirm authoritative Razorpay Plan IDs on backend subscription plans catalog (only active Standard/Enterprise plans)
+    const sDetails = await apiJson('/api/billing/subscription-details', { token: sSignup.data.token });
+    assert.equal(sDetails.status, 200);
+    assert.equal(sDetails.data.agreedPriceUsd, 99);
+    assert.equal(sDetails.data.foundingEligibility.eligible, false);
+    assert.equal(sDetails.data.foundingEligibility.enabled, false);
+    const catalogPlans: Array<any> = sDetails.data.plans || [];
+    assert.equal(catalogPlans.some((p) => p.plan_edition === 'founding'), false, 'Inactive founding plans must not be exposed in catalog');
+    const findPlanId = (tier: string, cycle: string, edition: string) =>
+      catalogPlans.find((p) => p.tier === tier && p.billing_cycle === cycle && p.plan_edition === edition)?.razorpay_plan_id;
+    assert.equal(findPlanId('starter', 'monthly', 'standard'), 'plan_test_std_starter_99m');
+    assert.equal(findPlanId('starter', 'annual', 'standard'), 'plan_test_std_starter_999y');
+    assert.equal(findPlanId('growth', 'monthly', 'standard'), 'plan_test_std_growth_199m');
+    assert.equal(findPlanId('growth', 'annual', 'standard'), 'plan_test_std_growth_1999y');
+    assert.equal(findPlanId('pro', 'monthly', 'standard'), 'plan_U1vwty43aSFOmP');
+    assert.equal(findPlanId('pro', 'annual', 'standard'), 'plan_U1w0VddfSIKKQG');
 
     const sLimits = await apiJson('/api/billing/limits', { token: sSignup.data.token });
     assert.equal(sLimits.status, 200);
@@ -520,18 +462,11 @@ globalThis.fetch = async (input, init) => {
     });
     assert.equal(sSched.status, 200);
 
-    // Team member cap check: Foundation (limit 1) blocks adding 2nd member; Standard (limit 2) allows adding 2nd member
-    const fAddMember = await apiJson('/api/admin/members', {
-      method: 'POST',
-      token: fSignup.data.token,
-      body: { email: 'standard.starter@example.com', role: 'member' }
-    });
-    assert.equal(fAddMember.status, 403);
-
+    // Standard Starter allows adding a 2nd team member (limit 2)
     const sAddMember = await apiJson('/api/admin/members', {
       method: 'POST',
       token: sSignup.data.token,
-      body: { email: 'foundation.starter@example.com', role: 'member' }
+      body: { email: 'default.standard@example.com', role: 'member' }
     });
     assert.equal(sAddMember.status, 201);
   });
@@ -548,7 +483,7 @@ globalThis.fetch = async (input, init) => {
         confirmPassword: 'StrongPassword!3',
         agreedToTerms: true,
         selectedPlan: 'starter',
-        planEdition: 'founding',
+        planEdition: 'standard',
         billingCycle: 'monthly'
       }
     });
@@ -561,7 +496,7 @@ globalThis.fetch = async (input, init) => {
       token,
       body: {
         tier: 'starter',
-        plan_edition: 'founding',
+        plan_edition: 'standard',
         billing_cycle: 'monthly',
         currency: 'USD',
         consentAccepted: false
@@ -576,7 +511,7 @@ globalThis.fetch = async (input, init) => {
       token,
       body: {
         tier: 'starter',
-        plan_edition: 'founding',
+        plan_edition: 'standard',
         billing_cycle: 'monthly',
         currency: 'USD',
         consentAccepted: true
@@ -589,15 +524,15 @@ globalThis.fetch = async (input, init) => {
     assert.equal(trialInit.data.amountUsd, 1);
     assert.equal(trialInit.data.currency, 'USD');
     assert.equal(trialInit.data.formatted_amount, '$1.00');
-    assert.equal(trialInit.data.future_plan_price, 19);
-    assert.equal(trialInit.data.planId, 'plan_test_founding_starter_19m');
+    assert.equal(trialInit.data.future_plan_price, 99);
+    assert.equal(trialInit.data.planId, 'plan_test_std_starter_99m');
     assert.deepEqual(trialInit.data.allowed_methods, ['card']);
     assert.ok(String(trialInit.data.subscriptionId).startsWith('sub_rzpmock_'));
 
     // Verify exact Razorpay /v1/subscriptions payload sent
     assert.equal(mockRzpState.createdSubscriptions.length, prevCreatedCount + 1);
     const lastRzpReq = mockRzpState.createdSubscriptions[mockRzpState.createdSubscriptions.length - 1];
-    assert.equal(lastRzpReq.body.plan_id, 'plan_test_founding_starter_19m');
+    assert.equal(lastRzpReq.body.plan_id, 'plan_test_std_starter_99m');
     assert.equal(lastRzpReq.body.addons?.[0]?.item?.amount, 100);
     assert.equal(lastRzpReq.body.addons?.[0]?.item?.currency, 'USD');
     const nowSec = Math.floor(Date.now() / 1000);
@@ -634,7 +569,7 @@ globalThis.fetch = async (input, init) => {
         confirmPassword: 'StrongPassword!4',
         agreedToTerms: true,
         selectedPlan: 'growth',
-        planEdition: 'founding',
+        planEdition: 'standard',
         billingCycle: 'monthly'
       }
     });
@@ -647,7 +582,7 @@ globalThis.fetch = async (input, init) => {
       token,
       body: {
         tier: 'growth',
-        plan_edition: 'founding',
+        plan_edition: 'standard',
         billing_cycle: 'monthly',
         currency: 'USD',
         consentAccepted: true
@@ -668,7 +603,7 @@ globalThis.fetch = async (input, init) => {
     });
     mockRzpState.subscriptions.set(subId1, {
       id: subId1,
-      plan_id: 'plan_test_founding_growth_59m',
+      plan_id: 'plan_test_std_growth_199m',
       status: 'created'
     });
 
@@ -730,7 +665,7 @@ globalThis.fetch = async (input, init) => {
     const retryOk = await apiJson('/api/billing/retry-mandate', {
       method: 'POST',
       token,
-      body: { tier: 'growth', plan_edition: 'founding', billing_cycle: 'monthly', consentAccepted: true }
+      body: { tier: 'growth', plan_edition: 'standard', billing_cycle: 'monthly', consentAccepted: true }
     });
     assert.equal(retryOk.status, 200);
     assert.equal(retryOk.data.verification_fee_waived, true);
@@ -754,7 +689,7 @@ globalThis.fetch = async (input, init) => {
     });
     mockRzpState.subscriptions.set(subId2, {
       id: subId2,
-      plan_id: 'plan_test_founding_growth_59m',
+      plan_id: 'plan_test_std_growth_199m',
       status: 'authenticated',
       token_id: 'token_card_live_888',
       mandate_id: 'mandate_card_live_999',
@@ -780,15 +715,14 @@ globalThis.fetch = async (input, init) => {
     assert.equal(retryVerify.data.trial_ends_at, originalTrialEndsAt, 'Retrying Autopay must NOT extend 14-day trial window');
   });
 
-  test('7 & 10 & 11: Founding limit enforcement + Standard Annual Autopay & Webhook idempotency', async () => {
-    // Note: At this point 3 Founding Member accounts exist (slots 1, 2, 3 = FOUNDING_MEMBER_LIMIT 3).
-    // Verify a 4th new user requesting Founding Member Edition is rejected cleanly with 403, while an existing Founding user stays eligible.
+  test('7 & 10 & 11: Founding Member Edition blocked across all endpoints + Standard Annual Autopay & Webhook idempotency', async () => {
     const cfgAtCap = await apiJson('/api/razorpay/config');
     assert.equal(cfgAtCap.status, 200);
     assert.equal(cfgAtCap.data.foundingEligibility.eligible, false);
+    assert.equal(cfgAtCap.data.foundingEligibility.enabled, false);
     assert.equal(cfgAtCap.data.foundingEligibility.isExistingFounding, false);
 
-    const blocked4thFoundingSignup = await apiJson('/api/auth/signup', {
+    const blockedFoundingSignup = await apiJson('/api/auth/signup', {
       method: 'POST',
       headers: { 'x-forwarded-for': '10.20.0.55' },
       body: {
@@ -803,10 +737,10 @@ globalThis.fetch = async (input, init) => {
         billingCycle: 'monthly'
       }
     });
-    assert.equal(blocked4thFoundingSignup.status, 403);
-    assert.equal(blocked4thFoundingSignup.data.code, 'FOUNDING_ELIGIBILITY_UNAVAILABLE');
+    assert.equal(blockedFoundingSignup.status, 403);
+    assert.equal(blockedFoundingSignup.data.code, 'FOUNDING_ELIGIBILITY_UNAVAILABLE');
 
-    // Standard signup still works seamlessly (and now a Standard user checks Founding upgrade -> also blocked by cap!)
+    // Standard signup still works seamlessly
     const lateStandardSignup = await apiJson('/api/auth/signup', {
       method: 'POST',
       headers: { 'x-forwarded-for': '10.20.0.5' },
@@ -826,8 +760,7 @@ globalThis.fetch = async (input, init) => {
     const token = lateStandardSignup.data.token;
     const workspaceId = lateStandardSignup.data.user.workspaceId;
 
-    // Wait: let's test BOTH scenarios! Free up 1 slot temporarily OR test a Founding account from slot 1/3 upgrading vs creating a fresh verified Founding test
-    // First confirm lateStandardSignup CANNOT request Founding trial checkout while at limit (403)
+    // Founding trial order, retry-mandate, create-order, and upgrade-edition are all rejected with 403
     const blockedFoundingOrder = await apiJson('/api/billing/trial-verification-order', {
       method: 'POST',
       token,
@@ -840,6 +773,23 @@ globalThis.fetch = async (input, init) => {
       }
     });
     assert.equal(blockedFoundingOrder.status, 403);
+    assert.equal(blockedFoundingOrder.data.code, 'FOUNDING_ELIGIBILITY_UNAVAILABLE');
+
+    const blockedFoundingRetry = await apiJson('/api/billing/retry-mandate', {
+      method: 'POST',
+      token,
+      body: { tier: 'starter', plan_edition: 'founding', billing_cycle: 'annual', consentAccepted: true }
+    });
+    assert.equal(blockedFoundingRetry.status, 403);
+    assert.equal(blockedFoundingRetry.data.code, 'FOUNDING_ELIGIBILITY_UNAVAILABLE');
+
+    const blockedFoundingCreateOrder = await apiJson('/api/razorpay/create-order', {
+      method: 'POST',
+      token,
+      body: { tier: 'starter', plan_edition: 'founding', billingCycle: 'monthly', currency: 'USD' }
+    });
+    assert.equal(blockedFoundingCreateOrder.status, 403);
+    assert.equal(blockedFoundingCreateOrder.data.code, 'FOUNDING_ELIGIBILITY_UNAVAILABLE');
 
     // 1. Standard unverified edition upgrade before verification returns 402
     const unverifiedUpgrade = await apiJson('/api/billing/upgrade-edition', {
@@ -849,7 +799,7 @@ globalThis.fetch = async (input, init) => {
     });
     assert.equal(unverifiedUpgrade.status, 402);
 
-    // 2. Annual subscription checkout verifies Standard annual Razorpay plan ID (plan_U1vpfqbMX7PrvO) for Standard user
+    // 2. Annual subscription checkout verifies Standard annual Razorpay plan ID (plan_test_std_starter_999y) for Standard user
     const annualTrial = await apiJson('/api/billing/trial-verification-order', {
       method: 'POST',
       token,
@@ -862,8 +812,8 @@ globalThis.fetch = async (input, init) => {
       }
     });
     assert.equal(annualTrial.status, 200);
-    assert.equal(annualTrial.data.planId, 'plan_U1vpfqbMX7PrvO');
-    assert.equal(annualTrial.data.future_plan_price, 290);
+    assert.equal(annualTrial.data.planId, 'plan_test_std_starter_999y');
+    assert.equal(annualTrial.data.future_plan_price, 999);
 
     const subId = annualTrial.data.subscriptionId;
     const payId = 'pay_live_annual_003';
@@ -878,7 +828,7 @@ globalThis.fetch = async (input, init) => {
     });
     mockRzpState.subscriptions.set(subId, {
       id: subId,
-      plan_id: 'plan_U1vpfqbMX7PrvO',
+      plan_id: 'plan_test_std_starter_999y',
       status: 'authenticated',
       token_id: 'tok_annual_111',
       mandate_id: 'mnd_annual_222'
@@ -912,8 +862,8 @@ globalThis.fetch = async (input, init) => {
         },
         payment: {
           entity: {
-            id: 'pay_renewal_290usd',
-            amount: 29000,
+            id: 'pay_renewal_999usd',
+            amount: 99900,
             currency: 'USD',
             status: 'captured',
             method: 'card',
@@ -950,174 +900,37 @@ globalThis.fetch = async (input, init) => {
     const finalDetails = await apiJson('/api/billing/subscription-details', { token });
     assert.equal(finalDetails.status, 200);
     assert.equal(finalDetails.data.planEdition, 'standard');
-    assert.equal(finalDetails.data.agreedPriceUsd, 290);
+    assert.equal(finalDetails.data.agreedPriceUsd, 999);
     assert.equal(finalDetails.data.subscription.status, 'active');
     assert.equal(finalDetails.data.autopay.status, 'active');
     assert.equal(finalDetails.data.autopay.mandateId, 'mnd_annual_222');
     assert.equal(finalDetails.data.autopay.tokenId, 'tok_annual_111');
   });
 
-  test('13 & 14: Founding Grandfathering retention + Founding ($19) -> Standard ($29) upgrade gating + Unconfigured Plan ID safety check', async () => {
-    // Log in as existing Founding slot 1 user (foundation.starter@example.com) and verify Founding grandfathering
-    const loginFounding = await apiJson('/api/auth/login', {
+  test('13 & 14: Standard ROI pricing accuracy + Unconfigured Standard Plan ID safety check + Founding downgrade blocked', async () => {
+    const loginStd = await apiJson('/api/auth/login', {
       method: 'POST',
-      headers: { 'x-forwarded-for': '10.20.0.1' },
-      body: { email: 'foundation.starter@example.com', password: 'StrongPassword!1' }
+      headers: { 'x-forwarded-for': '10.20.0.2' },
+      body: { email: 'standard.starter@example.com', password: 'StrongPassword!2' }
     });
-    assert.equal(loginFounding.status, 200);
-    const fToken = loginFounding.data.token;
+    assert.equal(loginStd.status, 200);
+    const sToken = loginStd.data.token;
 
-    // Even when FOUNDING_MEMBER_LIMIT is full (3/3), existing Founding subscriber stays eligible for their Founding plan
-    const fCfg = await apiJson('/api/razorpay/config', { token: fToken });
-    assert.equal(fCfg.status, 200);
-    assert.equal(fCfg.data.foundingEligibility.isExistingFounding, true);
-    assert.equal(fCfg.data.foundingEligibility.eligible, true);
+    // Standard Starter ROI reflects $99/mo
+    const sRoi = await apiJson('/api/roi', { token: sToken });
+    assert.equal(sRoi.status, 200);
+    assert.equal(sRoi.data.subscriptionCost, 99);
 
-    // Founding ROI & subscription details reflect $19/mo (not overwritten to $29)
-    const fRoi = await apiJson('/api/roi', { token: fToken });
-    assert.equal(fRoi.status, 200);
-    assert.equal(fRoi.data.subscriptionCost, 19);
-
-    // Complete $1 verification + Founding ($19/mo) subscription mandate
-    const fTrial = await apiJson('/api/billing/trial-verification-order', {
+    // Standard workspace cannot switch to discontinued Founding edition (403)
+    const switchToFounding = await apiJson('/api/billing/upgrade-edition', {
       method: 'POST',
-      token: fToken,
-      headers: { 'x-forwarded-for': '10.20.0.62' },
-      body: { tier: 'starter', plan_edition: 'founding', billing_cycle: 'monthly', currency: 'USD', consentAccepted: true }
+      token: sToken,
+      body: { planEdition: 'founding' }
     });
-    assert.equal(fTrial.status, 200);
-    assert.equal(fTrial.data.planId, 'plan_test_founding_starter_19m');
-    assert.equal(fTrial.data.future_plan_price, 19);
+    assert.equal(switchToFounding.status, 403);
+    assert.equal(switchToFounding.data.code, 'FOUNDING_ELIGIBILITY_UNAVAILABLE');
 
-    const fSubId = fTrial.data.subscriptionId;
-    const fPayId = 'pay_founding_grandfathered_001';
-    mockRzpState.payments.set(fPayId, {
-      id: fPayId,
-      amount: 100,
-      currency: 'USD',
-      status: 'captured',
-      method: 'card',
-      token_id: 'tok_founding_19',
-      card: { last4: '4242', network: 'Visa' }
-    });
-    mockRzpState.subscriptions.set(fSubId, {
-      id: fSubId,
-      plan_id: 'plan_test_founding_starter_19m',
-      status: 'authenticated',
-      token_id: 'tok_founding_19',
-      mandate_id: 'mnd_founding_19'
-    });
-
-    const fVerify = await apiJson('/api/billing/verify-trial-payment', {
-      method: 'POST',
-      token: fToken,
-      body: {
-        razorpay_subscription_id: fSubId,
-        razorpay_payment_id: fPayId,
-        razorpay_signature: hmacHex(TEST_RZP_SECRET, `${fPayId}|${fSubId}`)
-      }
-    });
-    assert.equal(fVerify.status, 200);
-    assert.equal(fVerify.data.autopay_authorized, true);
-
-    // Explicitly test Founding Starter ($19) -> Standard Starter ($29) upgrade while trialing
-    const fUpgradeToStd = await apiJson('/api/billing/upgrade-edition', {
-      method: 'POST',
-      token: fToken,
-      body: { planEdition: 'standard' }
-    });
-    assert.equal(fUpgradeToStd.status, 200);
-    assert.equal(fUpgradeToStd.data.planEdition, 'standard');
-    assert.equal(fUpgradeToStd.data.agreedPriceUsd, 29);
-    assert.equal(fUpgradeToStd.data.requiresMandateReauth, true);
-    assert.equal(fUpgradeToStd.data.limits.customers, 250);
-
-    // Upgrading slot 1 freed 1 founding slot! Verify a new Founding Growth Annual ($590) signup now succeeds using free slot
-    const growthAnnualFounding = await apiJson('/api/auth/signup', {
-      method: 'POST',
-      headers: { 'x-forwarded-for': '10.20.0.61' },
-      body: {
-        fullName: 'Founding Annual Growth',
-        companyName: 'Growth Annual Co',
-        email: 'founding.growth.annual@example.com',
-        password: 'StrongPassword!60',
-        confirmPassword: 'StrongPassword!60',
-        agreedToTerms: true,
-        selectedPlan: 'growth',
-        planEdition: 'founding',
-        billingCycle: 'annual'
-      }
-    });
-    assert.equal(growthAnnualFounding.status, 201);
-    assert.equal(growthAnnualFounding.data.user.planEdition, 'founding');
-    assert.equal(growthAnnualFounding.data.user.planPrice, 590);
-
-    const gToken = growthAnnualFounding.data.token;
-    const gAnnualOrder = await apiJson('/api/billing/trial-verification-order', {
-      method: 'POST',
-      token: gToken,
-      body: { tier: 'growth', plan_edition: 'founding', billing_cycle: 'annual', currency: 'USD', consentAccepted: true }
-    });
-    assert.equal(gAnnualOrder.status, 200);
-    assert.equal(gAnnualOrder.data.planId, 'plan_test_founding_growth_590y');
-    assert.equal(gAnnualOrder.data.future_plan_price, 590);
-
-    // Activate Growth Annual Founding via subscription.charged webhook
-    const gSubId = gAnnualOrder.data.subscriptionId;
-    const gWorkspaceId = growthAnnualFounding.data.user.workspaceId;
-    const gChargedEvt = {
-      id: 'evt_founding_growth_590_active',
-      event: 'subscription.charged',
-      payload: {
-        subscription: {
-          entity: {
-            id: gSubId,
-            token_id: 'tok_fg_590',
-            mandate_id: 'mnd_fg_590',
-            current_end: Math.floor(Date.now() / 1000) + 365 * 86400,
-            notes: { workspace_id: gWorkspaceId }
-          }
-        },
-        payment: {
-          entity: {
-            id: 'pay_fg_590usd',
-            amount: 59000,
-            currency: 'USD',
-            status: 'captured',
-            method: 'card',
-            token_id: 'tok_fg_590'
-          }
-        }
-      }
-    };
-    const gChargedRaw = JSON.stringify(gChargedEvt);
-    const gWhRes = await apiJson('/api/razorpay/webhook', {
-      method: 'POST',
-      headers: {
-        'x-razorpay-signature': hmacHex(TEST_RZP_WEBHOOK_SECRET, gChargedRaw),
-        'x-razorpay-event-id': 'evt_founding_growth_590_active'
-      },
-      body: gChargedEvt
-    });
-    assert.equal(gWhRes.status, 200);
-
-    // Active paid Founding $590 subscriber retains $590 agreed rate & cannot be upgraded to $790 via free bypass (402 requiresPayment)
-    const gActiveUpgrade = await apiJson('/api/billing/upgrade-edition', {
-      method: 'POST',
-      token: gToken,
-      body: { planEdition: 'standard' }
-    });
-    assert.equal(gActiveUpgrade.status, 402);
-    assert.equal(gActiveUpgrade.data.requiresPayment, true);
-    assert.equal(gActiveUpgrade.data.currentPriceUsd, 590);
-    assert.equal(gActiveUpgrade.data.targetPriceUsd, 790);
-
-    const gDetails = await apiJson('/api/billing/subscription-details', { token: gToken });
-    assert.equal(gDetails.status, 200);
-    assert.equal(gDetails.data.planEdition, 'founding');
-    assert.equal(gDetails.data.agreedPriceUsd, 590);
-
-    // Verify unconfigured Founding Plan IDs fail cleanly with 400 RAZORPAY_PLAN_NOT_CONFIGURED (never reuse $29/$79 Plan IDs)
+    // Verify unconfigured Standard Starter/Growth Plan IDs fail cleanly with 400 RAZORPAY_PLAN_NOT_CONFIGURED (never reuse legacy $29/$79 Plan IDs)
     const unconfPort = await getFreePort();
     const unconfDir = fs.mkdtempSync(path.join(os.tmpdir(), 'churnveda-unconf-'));
     const tsxBin = path.resolve(process.cwd(), 'node_modules', '.bin', 'tsx');
@@ -1134,6 +947,10 @@ globalThis.fetch = async (input, init) => {
         RAZORPAY_KEY_ID: 'rzp_test_audit_only',
         RAZORPAY_KEY_SECRET: TEST_RZP_SECRET,
         RAZORPAY_WEBHOOK_SECRET: TEST_RZP_WEBHOOK_SECRET,
+        RAZORPAY_STARTER_MONTHLY_PLAN_ID: '',
+        RAZORPAY_STARTER_ANNUAL_PLAN_ID: '',
+        RAZORPAY_GROWTH_MONTHLY_PLAN_ID: '',
+        RAZORPAY_GROWTH_ANNUAL_PLAN_ID: '',
         RAZORPAY_FOUNDING_STARTER_MONTHLY_PLAN_ID: '',
         RAZORPAY_FOUNDING_STARTER_ANNUAL_PLAN_ID: '',
         RAZORPAY_FOUNDING_GROWTH_MONTHLY_PLAN_ID: '',
@@ -1156,14 +973,14 @@ globalThis.fetch = async (input, init) => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          fullName: 'Unconf Founding',
+          fullName: 'Unconf Standard',
           companyName: 'Unconf Co',
-          email: 'unconf.founding@example.com',
+          email: 'unconf.standard@example.com',
           password: 'StrongPassword!99',
           confirmPassword: 'StrongPassword!99',
           agreedToTerms: true,
           selectedPlan: 'starter',
-          planEdition: 'founding',
+          planEdition: 'standard',
           billingCycle: 'monthly'
         })
       }).then((r) => r.json());
@@ -1178,7 +995,7 @@ globalThis.fetch = async (input, init) => {
         const res = await fetch(`${unconfBase}/api/billing/trial-verification-order`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${unconfToken}` },
-          body: JSON.stringify({ ...combo, plan_edition: 'founding', currency: 'USD', consentAccepted: true })
+          body: JSON.stringify({ ...combo, plan_edition: 'standard', currency: 'USD', consentAccepted: true })
         });
         const body = await res.json();
         assert.equal(res.status, 400);

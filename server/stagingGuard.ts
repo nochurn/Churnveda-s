@@ -7,10 +7,19 @@ export const PROD_FIREBASE_PROJECT_ID = 'gen-lang-client-0513246541';
 export const PROD_FIREBASE_DATABASE_ID = 'ai-studio-churnshieldai-80c47efb-51f2-4a76-899e-e67e91452755';
 
 export const KNOWN_PRODUCTION_RAZORPAY_PLAN_IDS = new Set<string>([
-  'plan_U1vm4YhuBfkHU6', // Starter Monthly Standard
-  'plan_U1vpfqbMX7PrvO', // Starter Annual Standard
-  'plan_U1vtzGKxsZRAT2', // Growth Monthly Standard
-  'plan_U1vvXZFmhM3XK2', // Growth Annual Standard
+  // New Standard Starter & Growth Plan IDs ($99/$999, $199/$1,999)
+  'plan_UFmakKENI4vfZp', // Starter Monthly Standard (₹9,409/mo)
+  'plan_UFmakKENl4vfZp', // Starter Monthly Standard (I/l guard)
+  'plan_UFmcBE1fYtVKYv', // Starter Annual Standard (₹94,945/yr)
+  'plan_UFmVSukXiwejl6', // Growth Monthly Standard (₹18,913/mo)
+  'plan_UFmVSukXiwejI6', // Growth Monthly Standard (l/I guard)
+  'plan_UFmXRxnQQ8URos', // Growth Annual Standard (₹1,89,985/yr)
+  // Legacy Starter & Growth Plan IDs ($29/$290, $79/$790)
+  'plan_U1vm4YhuBfkHU6', // Legacy Starter Monthly Standard
+  'plan_U1vpfqbMX7PrvO', // Legacy Starter Annual Standard
+  'plan_U1vtzGKxsZRAT2', // Legacy Growth Monthly Standard
+  'plan_U1vvXZFmhM3XK2', // Legacy Growth Annual Standard
+  // Enterprise Plan IDs ($349/$3,490)
   'plan_U1vwty43aSFOmP', // Enterprise Monthly
   'plan_U1w0VddfSIKKQG', // Enterprise Annual
 ]);

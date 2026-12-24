@@ -73,10 +73,7 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
   // Normalized values (no fabricated billing state when unauthenticated)
   const userPlan = currentUser?.selectedPlan || currentUser?.plan?.toLowerCase() || '';
   const normTier = normalizePlanTier(userPlan || 'starter');
-  const activeEdition: PlanEdition = normalizePlanEdition(
-    subscriptionDetails?.planEdition || currentUser?.planEdition || 'standard',
-    'standard'
-  );
+  const activeEdition: PlanEdition = 'standard';
   const editionLabel = getEditionLabel(activeEdition);
   const editionMarketing = getEditionMarketing(activeEdition);
   const activeLimits = subscriptionDetails?.limits || getPlanLimits(normTier, activeEdition);
@@ -473,7 +470,7 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
           customerName,
           customerEmail,
           planEdition: activeEdition,
-          isFoundingOffer: activeEdition === 'founding'
+          isFoundingOffer: false
         });
 
         if (!orderRes.success) {
@@ -509,7 +506,7 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
                 amount: orderRes.amount,
                 currency: orderCurrency,
                 planEdition: activeEdition,
-                isFoundingOffer: activeEdition === 'founding',
+                isFoundingOffer: false,
                 email: customerEmail
               });
 
@@ -867,22 +864,6 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
               <div>Team Seats: <strong className="text-gray-900">{activeLimits.teamMembers}</strong></div>
               <div>Auto Scheduler: <strong className="text-gray-900">{activeLimits.advancedAutomation ? 'Enabled' : 'Manual only'}</strong></div>
             </div>
-            {activeEdition === 'founding' && normTier !== 'pro' && !isCanceled && (
-              <button
-                type="button"
-                id="upgrade-edition-standard-btn"
-                disabled={isProcessing}
-                onClick={() => handleUpgradeEdition('standard')}
-                className="w-full mt-1 py-2 px-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-[11px] font-bold transition-colors cursor-pointer flex items-center justify-center gap-1.5"
-              >
-                <Zap className="w-3.5 h-3.5" />
-                <span>
-                  {currentPlanMonthlyPrice === standardPlanPricing.monthly.amountUsd
-                    ? `Upgrade Founding Member → Standard (Same $${standardPlanPricing.monthly.amountUsd}/mo Rate)`
-                    : `Upgrade Founding Member → Standard ($${standardPlanPricing.monthly.amountUsd}/mo Regular Pricing)`}
-                </span>
-              </button>
-            )}
           </div>
 
           <div className="bg-white border border-gray-200 rounded-xl p-4 space-y-2">
@@ -1084,27 +1065,25 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="text-base font-bold text-gray-900">Growth Plan</span>
                 <span className="text-xs text-blue-900 font-bold bg-blue-50 px-2 py-0.5 rounded">
-                  {activeEdition === 'founding'
-                    ? `$${EDITION_PRICING.founding.growth.monthly.amountUsd}/mo Founding · $${EDITION_PRICING.standard.growth.monthly.amountUsd}/mo Standard`
-                    : `$${EDITION_PRICING.standard.growth.monthly.amountUsd}/month (Standard)`}
+                  ${EDITION_PRICING.standard.growth.monthly.amountUsd}/month
                 </span>
               </div>
               <p className="text-xs text-gray-600 mt-1">
-                For scaling SaaS teams monitoring up to {getPlanLimits('growth', 'founding').customers.toLocaleString()} (Founding Member Edition) or {getPlanLimits('growth', 'standard').customers.toLocaleString()} (Standard) accounts with automated retention workflows.
+                For scaling SaaS teams monitoring up to {getPlanLimits('growth', 'standard').customers.toLocaleString()} accounts with automated retention workflows.
               </p>
 
               <ul className="mt-4 space-y-2 text-xs text-gray-700">
                 <li className="flex items-center gap-2">
                   <CheckCircle2 className="w-3.5 h-3.5 text-blue-900 shrink-0" />
-                  <span>{getPlanLimits('growth', 'founding').customers.toLocaleString()} (Founding) or {getPlanLimits('growth', 'standard').customers.toLocaleString()} (Standard) customers monitored</span>
+                  <span>{getPlanLimits('growth', 'standard').customers.toLocaleString()} customers monitored</span>
                 </li>
                 <li className="flex items-center gap-2">
                   <CheckCircle2 className="w-3.5 h-3.5 text-blue-900 shrink-0" />
-                  <span>{getPlanLimits('growth', 'founding').aiScansPerDay}–{getPlanLimits('growth', 'standard').aiScansPerDay} scans/day with Top {getPlanLimits('growth', 'founding').topAtRiskCustomers}–{getPlanLimits('growth', 'standard').topAtRiskCustomers} daily priorities</span>
+                  <span>{getPlanLimits('growth', 'standard').aiScansPerDay} scans/day with Top {getPlanLimits('growth', 'standard').topAtRiskCustomers} daily priorities</span>
                 </li>
                 <li className="flex items-center gap-2">
                   <CheckCircle2 className="w-3.5 h-3.5 text-blue-900 shrink-0" />
-                  <span>{getPlanLimits('growth', 'founding').aiRetentionMessagesPerMonth.toLocaleString()} (Founding) to {getPlanLimits('growth', 'standard').aiRetentionMessagesPerMonth.toLocaleString()} (Standard) messages / month</span>
+                  <span>{getPlanLimits('growth', 'standard').aiRetentionMessagesPerMonth.toLocaleString()} messages / month</span>
                 </li>
               </ul>
             </div>
@@ -1144,9 +1123,7 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
                 <li className="flex items-center gap-2">
                   <CheckCircle2 className="w-3.5 h-3.5 text-indigo-900 shrink-0" />
                   <span>
-                    {activeEdition === 'founding'
-                      ? `${getPlanLimits('pro', 'founding').aiRetentionMessagesPerMonth.toLocaleString()} AI retention messages / month (Founding Enterprise)`
-                      : `${getPlanLimits('pro', 'standard').aiRetentionMessagesPerMonth.toLocaleString()} AI retention messages / month (Standard Enterprise)`}
+                    {getPlanLimits('pro', 'standard').aiRetentionMessagesPerMonth.toLocaleString()} AI retention messages / month
                   </span>
                 </li>
                 <li className="flex items-center gap-2">
@@ -1218,7 +1195,7 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
           <div className="bg-white/5 border border-white/10 rounded-xl p-3.5">
             <span className="text-indigo-200/70 block text-[11px] font-medium">Fixed USD Subscription Plans</span>
             <span className="font-bold text-white text-sm mt-0.5 block">
-              Standard: ${EDITION_PRICING.standard.starter.monthly.amountUsd} / ${EDITION_PRICING.standard.growth.monthly.amountUsd} / ${EDITION_PRICING.standard.pro.monthly.amountUsd} · Founding: ${EDITION_PRICING.founding.starter.monthly.amountUsd} / ${EDITION_PRICING.founding.growth.monthly.amountUsd}
+              ${EDITION_PRICING.standard.starter.monthly.amountUsd} / ${EDITION_PRICING.standard.growth.monthly.amountUsd} / ${EDITION_PRICING.standard.pro.monthly.amountUsd}
             </span>
             <span className="text-[11px] text-indigo-300/80 mt-1 block">Prices stay fixed in USD regardless of FX movements</span>
           </div>

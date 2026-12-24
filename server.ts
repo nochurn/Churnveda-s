@@ -16,7 +16,6 @@ import {
   CENTRAL_PRICING,
   EDITION_PRICING,
   EDITION_MARKETING,
-  FOUNDING_OFFER_CONFIG,
   normalizePlanTier,
   normalizePlanEdition,
   getEditionLabel,
@@ -6216,7 +6215,7 @@ app.post('/api/auth/signup', authRateLimiter, async (req, res) => {
       return res.status(403).json({
         success: false,
         code: 'FOUNDING_ELIGIBILITY_UNAVAILABLE',
-        error: 'Founding Member Edition is only available to eligible early customers. Please continue with the Standard plan.'
+        error: 'Founding Member Edition pricing has been discontinued. Standard plans are available at regular pricing.'
       });
     }
   }
@@ -7148,7 +7147,7 @@ export let trialVerificationsDatabase: DbTrialVerification[] = [
     tier: 'growth',
     billing_cycle: 'monthly',
     billing_plan_id: 'plan_tier_growth_monthly',
-    razorpay_plan_id: process.env.RAZORPAY_GROWTH_MONTHLY_PLAN_ID || process.env.RAZORPAY_PLAN_GROWTH_MONTHLY || (isStagingRuntime() ? 'plan_test_staging_unconfigured' : 'plan_U1vtzGKxsZRAT2'),
+    razorpay_plan_id: process.env.RAZORPAY_GROWTH_MONTHLY_PLAN_ID || process.env.RAZORPAY_PLAN_GROWTH_MONTHLY || (isStagingRuntime() ? 'plan_test_staging_unconfigured' : ''),
     razorpay_order_id: 'order_test_init_001',
     amount_cents: 100,
     amount_paise: 100,
@@ -7170,7 +7169,7 @@ export let subscriptionsDatabase: DbSubscription[] = [
     tier: 'growth',
     billing_cycle: 'monthly',
     billing_plan_id: 'plan_tier_growth_monthly',
-    razorpay_plan_id: process.env.RAZORPAY_GROWTH_MONTHLY_PLAN_ID || process.env.RAZORPAY_PLAN_GROWTH_MONTHLY || (isStagingRuntime() ? 'plan_test_staging_unconfigured' : 'plan_U1vtzGKxsZRAT2'),
+    razorpay_plan_id: process.env.RAZORPAY_GROWTH_MONTHLY_PLAN_ID || process.env.RAZORPAY_PLAN_GROWTH_MONTHLY || (isStagingRuntime() ? 'plan_test_staging_unconfigured' : ''),
     status: 'trialing',
     trial_started_at: new Date(Date.now() - 2 * 86400000).toISOString(),
     trial_ends_at: new Date(Date.now() + 12 * 86400000).toISOString(),
@@ -7187,7 +7186,7 @@ export const processedWebhookEvents = new Set<string>();
 /**
  * Authoritative Server-Side Plan Limit Enforcement
  * Enforces EDITION_PLAN_LIMITS from src/config/pricing.ts:
- * Standard: Starter ($29/mo) 250 cust, 150 msgs | Growth ($79/mo) 2,500 cust, 1,000 msgs | Enterprise ($349/mo) Unlimited cust, 5,000 msgs
+ * Standard: Starter ($99/mo) 250 cust, 150 msgs | Growth ($199/mo) 2,500 cust, 1,000 msgs | Enterprise ($349/mo) Unlimited cust, 5,000 msgs
  * Founding: Starter ($19/mo) 100 cust, 50 msgs  | Growth ($59/mo) 1,000 cust, 500 msgs   | Enterprise ($349/mo) Unlimited cust, 2,500 msgs
  */
 export function getWorkspacePlanTier(workspaceId: string): 'starter' | 'growth' | 'pro' {
@@ -7205,61 +7204,19 @@ export function getWorkspacePlanTier(workspaceId: string): 'starter' | 'growth' 
 }
 
 export function getFoundingMemberLimit(): number {
-  const raw = process.env.FOUNDING_MEMBER_LIMIT;
-  if (raw === undefined || raw === null || String(raw).trim() === '') {
-    return 10;
-  }
-  const parsed = Number(String(raw).trim());
-  if (!Number.isFinite(parsed) || parsed < 0) return 0;
-  return Math.floor(parsed);
+  // Founding Member Edition exclusive pricing has been discontinued.
+  return 0;
 }
 
-export function getFoundingEligibility(workspaceId?: string): {
+export function getFoundingEligibility(_workspaceId?: string): {
   eligible: boolean;
   isExistingFounding: boolean;
   enabled: boolean;
 } {
-  const limit = getFoundingMemberLimit();
-  const cancelledWorkspaces = new Set<string>();
-  const foundingWorkspaces = new Set<string>();
-
-  for (const s of subscriptionsDatabase) {
-    const wsId = s.workspace_id;
-    if (!wsId || wsId.startsWith('ws_guest_')) continue;
-    if (s.status === 'cancelled' || s.status === 'trial_expired') {
-      cancelledWorkspaces.add(wsId);
-      continue;
-    }
-    const ed: PlanEdition = s.plan_edition
-      ? normalizePlanEdition(s.plan_edition, 'standard')
-      : s.billing_plan_id?.includes('founding')
-      ? 'founding'
-      : 'standard';
-    if (ed === 'founding') {
-      foundingWorkspaces.add(wsId);
-    }
-  }
-
-  for (const u of usersDatabase) {
-    const wsId = u.workspace_id;
-    if (!wsId || wsId.startsWith('ws_guest_') || cancelledWorkspaces.has(wsId)) continue;
-    if (u.billing_status === 'cancelled' || u.billing_status === 'trial_expired') continue;
-    const ed: PlanEdition = u.plan_edition
-      ? normalizePlanEdition(u.plan_edition, 'standard')
-      : u.billing_plan_id?.includes('founding')
-      ? 'founding'
-      : 'standard';
-    if (ed === 'founding') {
-      foundingWorkspaces.add(wsId);
-    }
-  }
-
-  const isExistingFounding = Boolean(workspaceId && foundingWorkspaces.has(workspaceId));
-  const eligible = isExistingFounding || (limit > 0 && foundingWorkspaces.size < limit);
   return {
-    eligible,
-    isExistingFounding,
-    enabled: limit > 0
+    eligible: false,
+    isExistingFounding: false,
+    enabled: false
   };
 }
 
@@ -7715,7 +7672,7 @@ const createSubscriptionHandler = async (req: express.Request, res: express.Resp
         return res.status(403).json({
           success: false,
           code: 'FOUNDING_ELIGIBILITY_UNAVAILABLE',
-          error: 'Founding Member Edition is only available to eligible early customers. Standard plans are available at regular pricing.'
+          error: 'Founding Member Edition pricing has been discontinued. Standard plans are available at regular pricing.'
         });
       }
     }
@@ -8030,7 +7987,7 @@ app.post('/api/billing/trial-verification-order', async (req, res) => {
         return res.status(403).json({
           success: false,
           code: 'FOUNDING_ELIGIBILITY_UNAVAILABLE',
-          error: 'Founding Member Edition is only available to eligible early customers. Please continue with the Standard plan.'
+          error: 'Founding Member Edition pricing has been discontinued. Standard plans are available at regular pricing.'
         });
       }
     }
@@ -8813,7 +8770,7 @@ app.post('/api/billing/retry-mandate', requireAuth, async (req, res) => {
         return res.status(403).json({
           success: false,
           code: 'FOUNDING_ELIGIBILITY_UNAVAILABLE',
-          error: 'Founding Member Edition is only available to eligible early customers.'
+          error: 'Founding Member Edition pricing has been discontinued. Standard plans are available at regular pricing.'
         });
       }
     }
@@ -9218,7 +9175,7 @@ app.get('/api/billing/subscription-details', requireAuth, (req, res) => {
       derivedAutopayStatus === 'authenticated' || derivedAutopayStatus === 'active'
         ? 'autopay_mandate_authorized'
         : 'autopay_mandate_required',
-    plans: billingPlansDatabase
+    plans: billingPlansDatabase.filter(p => p.is_active !== false)
   });
 });
 
@@ -9496,6 +9453,18 @@ app.post('/api/billing/upgrade-edition', requireAuth, async (req, res) => {
     const workspaceId = (req as any).workspaceId as string;
     const targetEdition = normalizePlanEdition(req.body?.planEdition ?? req.body?.plan_edition, 'standard');
 
+    const currentEdition = getWorkspacePlanEdition(workspaceId);
+    if (targetEdition === 'founding' && currentEdition !== 'founding') {
+      const eligibility = getFoundingEligibility(workspaceId);
+      if (!eligibility.isExistingFounding) {
+        return res.status(403).json({
+          success: false,
+          code: 'FOUNDING_ELIGIBILITY_UNAVAILABLE',
+          error: 'Founding Member Edition pricing has been discontinued. Standard plans are available at regular pricing.'
+        });
+      }
+    }
+
     const subIndex = subscriptionsDatabase.findIndex(s => s.workspace_id === workspaceId);
     const sub = subIndex >= 0
       ? subscriptionsDatabase[subIndex]
@@ -9513,18 +9482,6 @@ app.post('/api/billing/upgrade-edition', requireAuth, async (req, res) => {
         requiresPayment: true,
         error: 'An active subscription or verified $1.00 USD trial is required before switching plan editions.'
       });
-    }
-
-    const currentEdition = getWorkspacePlanEdition(workspaceId);
-    if (targetEdition === 'founding' && currentEdition !== 'founding') {
-      const eligibility = getFoundingEligibility(workspaceId);
-      if (!eligibility.isExistingFounding) {
-        return res.status(403).json({
-          success: false,
-          code: 'FOUNDING_ELIGIBILITY_UNAVAILABLE',
-          error: 'Founding Member Edition is only available to eligible early supporters.'
-        });
-      }
     }
 
     const tier = getWorkspacePlanTier(workspaceId);
@@ -9846,32 +9803,6 @@ app.get('/api/razorpay/config', async (req, res) => {
         displayAnnual: EDITION_PRICING.standard.pro.annual.formatted
       }
     },
-    foundingPlans: {
-      starter: {
-        monthly: EDITION_PRICING.founding.starter.monthly.amountUsd,
-        annual: EDITION_PRICING.founding.starter.annual.totalAmountUsd,
-        monthlyEquivalent: EDITION_PRICING.founding.starter.annual.monthlyEquivalentUsd,
-        currency: 'USD',
-        display: EDITION_PRICING.founding.starter.monthly.formatted,
-        displayAnnual: EDITION_PRICING.founding.starter.annual.formatted
-      },
-      growth: {
-        monthly: EDITION_PRICING.founding.growth.monthly.amountUsd,
-        annual: EDITION_PRICING.founding.growth.annual.totalAmountUsd,
-        monthlyEquivalent: EDITION_PRICING.founding.growth.annual.monthlyEquivalentUsd,
-        currency: 'USD',
-        display: EDITION_PRICING.founding.growth.monthly.formatted,
-        displayAnnual: EDITION_PRICING.founding.growth.annual.formatted
-      },
-      enterprise: {
-        monthly: EDITION_PRICING.founding.pro.monthly.amountUsd,
-        annual: EDITION_PRICING.founding.pro.annual.totalAmountUsd,
-        monthlyEquivalent: EDITION_PRICING.founding.pro.annual.monthlyEquivalentUsd,
-        currency: 'USD',
-        display: EDITION_PRICING.founding.pro.monthly.formatted,
-        displayAnnual: EDITION_PRICING.founding.pro.annual.formatted
-      }
-    },
     plansInr: {
       starter: {
         monthly: EDITION_PRICING.standard.starter.monthly.amountInr,
@@ -9897,8 +9828,7 @@ app.get('/api/razorpay/config', async (req, res) => {
         display: EDITION_PRICING.standard.pro.monthly.formattedInr,
         displayAnnual: EDITION_PRICING.standard.pro.annual.formattedInr
       }
-    },
-    foundingOffers: FOUNDING_OFFER_CONFIG
+    }
   });
 });
 
@@ -10050,7 +9980,7 @@ app.post('/api/razorpay/create-order', async (req, res) => {
         return res.status(403).json({
           success: false,
           code: 'FOUNDING_ELIGIBILITY_UNAVAILABLE',
-          error: 'Founding Member Edition is only available to eligible early customers. Standard plans are available at regular pricing.'
+          error: 'Founding Member Edition pricing has been discontinued. Standard plans are available at regular pricing.'
         });
       }
     }

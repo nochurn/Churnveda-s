@@ -127,7 +127,7 @@ export const SignupView: React.FC<SignupViewProps> = ({
 
     const cleanPlan = (pPlan || 'growth').toLowerCase();
     const validPlan = ['starter', 'growth', 'pro'].includes(cleanPlan) ? cleanPlan : 'growth';
-    const validEdition: PlanEdition = normalizePlanEdition(pEdition || 'standard', 'standard');
+    const validEdition: PlanEdition = 'standard';
     const validCurrency: 'USD' | 'INR' =
       (pCurrency || '').toUpperCase() === 'INR' ? 'INR' : 'USD';
 
@@ -138,11 +138,15 @@ export const SignupView: React.FC<SignupViewProps> = ({
       pPrice === '290' ||
       pPrice === '590' ||
       pPrice === '790' ||
+      pPrice === '999' ||
+      pPrice === '1999' ||
       pPrice === '3490' ||
       pPrice === '18058' ||
       pPrice === '27562' ||
       pPrice === '56073' ||
       pPrice === '75082' ||
+      pPrice === '94945' ||
+      pPrice === '189985' ||
       pPrice === '331690'
     ) {
       validBilling = 'annual';
@@ -386,7 +390,7 @@ export const SignupView: React.FC<SignupViewProps> = ({
           customerName,
           customerEmail,
           planEdition,
-          isFoundingOffer: planEdition === 'founding'
+          isFoundingOffer: false
         });
 
         if (!orderRes.success || !orderRes.orderId) {
@@ -415,7 +419,7 @@ export const SignupView: React.FC<SignupViewProps> = ({
                 amount: orderRes.amount,
                 currency: orderCurrency,
                 planEdition,
-                isFoundingOffer: planEdition === 'founding',
+                isFoundingOffer: false,
                 email: customerEmail
               });
 

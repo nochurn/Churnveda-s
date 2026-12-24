@@ -11,15 +11,12 @@
  * - Upgrade / Downgrade workflows
  *
  * AUTHORITATIVE PRICING (USD):
- * Standard (Regular Pricing — Default Edition for new customers):
- *   Starter:    $29/month  | $290/year (10 months = 2 months free)
- *   Growth:     $79/month  | $790/year (10 months = 2 months free)
+ * Standard (Published Pricing):
+ *   Starter:    $99/month  | $999/year (save $189/yr, ~16% savings)
+ *   Growth:     $199/month | $1,999/year (save $389/yr, ~16% savings)
  *   Enterprise: $349/month | $3,490/year (10 months = 2 months free)
  *
- * Founding Member Edition (Exclusive Early Customer Pricing — Capacity Gated):
- *   Starter:    $19/month  | $190/year (10 months = 2 months free)
- *   Growth:     $59/month  | $590/year (10 months = 2 months free)
- *   Enterprise: Unchanged ($349/month | $3,490/year; no founding discount)
+ * Note: Founding Member Edition exclusive pricing has been discontinued and is closed to new customers.
  */
 
 export type PlanTierId = 'starter' | 'growth' | 'pro' | 'enterprise';
@@ -47,17 +44,17 @@ export interface EditionMarketingInfo {
 export const EDITION_MARKETING: Record<PlanEdition, EditionMarketingInfo> = {
   founding: {
     id: 'founding',
-    label: 'Founding Member Edition',
-    shortLabel: 'Foundation',
-    badge: 'Exclusive Early Customer Pricing',
-    description: 'Best for early supporters who want founding-member pricing.'
+    label: 'Standard',
+    shortLabel: 'Standard',
+    badge: 'Standard Pricing',
+    description: 'Published Standard pricing applies to all workspaces.'
   },
   standard: {
     id: 'standard',
     label: 'Standard',
     shortLabel: 'Standard',
-    badge: 'Regular Pricing',
-    description: 'Best for businesses that need higher limits and more retention capacity.'
+    badge: 'Standard Pricing',
+    description: 'Simple, transparent pricing with full retention capacity.'
   }
 };
 
@@ -72,14 +69,14 @@ export const TRIAL_CONFIG = {
   verificationAmountUsd: 1,
   annualMonthsCharged: 10,
   annualMonthsFree: 2,
-  annualSavingsPercent: 16.7,
-  annualSavingsLabel: '2 months free (~16.7% savings)',
+  annualSavingsPercent: 16,
+  annualSavingsLabel: 'Save ~16% on annual billing',
   trialPolicySummary:
     '14-day free trial. No credit card or upfront verification required to create an account or start your trial.',
   paidActivationDisclosure:
     'Optional $1.00 USD card verification and recurring Autopay authorization apply only when you explicitly activate a paid recurring plan. Churnveda never charges automatically without valid authorization.',
   annualSavingsDisclosure:
-    'Annual billing equals 10 months of the monthly price (2 months free, ~16.7% savings).'
+    'Annual billing saves ~16% on Standard Starter ($999/yr) & Growth ($1,999/yr) and gives 2 months free on Enterprise ($3,490/yr).'
 } as const;
 
 /**
@@ -112,44 +109,44 @@ export const FOUNDING_OFFER_CONFIG: Record<'starter' | 'growth' | 'pro', Foundin
   starter: {
     tier: 'starter',
     eligible: true,
-    standardMonthlyPriceUsd: 29,
+    standardMonthlyPriceUsd: 99,
     foundingMonthlyPriceUsd: 19,
-    monthlySavingsUsd: 10,
-    standardMonthlyPriceInr: 2756,
+    monthlySavingsUsd: 80,
+    standardMonthlyPriceInr: 9409,
     foundingMonthlyPriceInr: 1806,
-    monthlySavingsInr: 950,
+    monthlySavingsInr: 7603,
     formattedFoundingUsd: '$19/month',
     formattedFoundingInr: '₹1,806/month',
-    formattedStandardUsd: '$29/month',
-    formattedStandardInr: '₹2,756/month',
+    formattedStandardUsd: '$99/month',
+    formattedStandardInr: '₹9,409/month',
     checkoutLabel: '$19 USD / month',
     checkoutLabelInr: '₹1,806 INR / month',
-    standardMonthlyPrice: 29,
+    standardMonthlyPrice: 99,
     foundingMonthlyPrice: 19,
-    monthlySavings: 10,
+    monthlySavings: 80,
     formattedFounding: '$19/month',
-    formattedStandard: '$29/month'
+    formattedStandard: '$99/month'
   },
   growth: {
     tier: 'growth',
     eligible: true,
-    standardMonthlyPriceUsd: 79,
+    standardMonthlyPriceUsd: 199,
     foundingMonthlyPriceUsd: 59,
-    monthlySavingsUsd: 20,
-    standardMonthlyPriceInr: 7508,
+    monthlySavingsUsd: 140,
+    standardMonthlyPriceInr: 18913,
     foundingMonthlyPriceInr: 5607,
-    monthlySavingsInr: 1901,
+    monthlySavingsInr: 13306,
     formattedFoundingUsd: '$59/month',
     formattedFoundingInr: '₹5,607/month',
-    formattedStandardUsd: '$79/month',
-    formattedStandardInr: '₹7,508/month',
+    formattedStandardUsd: '$199/month',
+    formattedStandardInr: '₹18,913/month',
     checkoutLabel: '$59 USD / month',
     checkoutLabelInr: '₹5,607 INR / month',
-    standardMonthlyPrice: 79,
+    standardMonthlyPrice: 199,
     foundingMonthlyPrice: 59,
-    monthlySavings: 20,
+    monthlySavings: 140,
     formattedFounding: '$59/month',
-    formattedStandard: '$79/month'
+    formattedStandard: '$199/month'
   },
   pro: {
     tier: 'pro',
@@ -615,28 +612,28 @@ export const EDITION_PRICING: Record<PlanEdition, Record<'starter' | 'growth' | 
       description: 'AI Retention Employee for growing SaaS products with automated daily scans & API.',
       features: getEditionPlanFeatures('starter', 'standard'),
       monthly: {
-        amountUsd: 29,
-        amountCents: 2900,
-        amountInr: 2756,
-        amountPaise: 275600,
-        formatted: '$29/month',
-        formattedInr: '₹2,756/month',
-        checkoutLabel: '$29 USD / month',
-        checkoutLabelInr: '₹2,756 INR / month'
+        amountUsd: 99,
+        amountCents: 9900,
+        amountInr: 9409,
+        amountPaise: 940900,
+        formatted: '$99/month',
+        formattedInr: '₹9,409/month',
+        checkoutLabel: '$99 USD / month',
+        checkoutLabelInr: '₹9,409 INR / month'
       },
       annual: {
-        totalAmountUsd: 290,
-        totalAmountCents: 29000,
-        totalAmountInr: 27562,
-        totalAmountPaise: 2756200,
-        monthlyEquivalentUsd: 24,
-        monthlyEquivalentInr: 2297,
-        formatted: '$290/year',
-        formattedInr: '₹27,562/year',
-        checkoutLabel: '$290 USD / year (2 months free)',
-        checkoutLabelInr: '₹27,562 INR / year (2 months free)',
-        savingsBadge: '2 months free (Save $58/yr)',
-        savingsBadgeInr: '2 months free (Save ₹5,512/yr)'
+        totalAmountUsd: 999,
+        totalAmountCents: 99900,
+        totalAmountInr: 94945,
+        totalAmountPaise: 9494500,
+        monthlyEquivalentUsd: 83,
+        monthlyEquivalentInr: 7912,
+        formatted: '$999/year',
+        formattedInr: '₹94,945/year',
+        checkoutLabel: '$999 USD / year (Save $189/yr)',
+        checkoutLabelInr: '₹94,945 INR / year (Save ₹17,963/yr)',
+        savingsBadge: 'Save 16% (Save $189/yr)',
+        savingsBadgeInr: 'Save 16% (Save ₹17,963/yr)'
       }
     },
     growth: {
@@ -647,28 +644,28 @@ export const EDITION_PRICING: Record<PlanEdition, Record<'starter' | 'growth' | 
       isPopular: true,
       features: getEditionPlanFeatures('growth', 'standard'),
       monthly: {
-        amountUsd: 79,
-        amountCents: 7900,
-        amountInr: 7508,
-        amountPaise: 750800,
-        formatted: '$79/month',
-        formattedInr: '₹7,508/month',
-        checkoutLabel: '$79 USD / month',
-        checkoutLabelInr: '₹7,508 INR / month'
+        amountUsd: 199,
+        amountCents: 19900,
+        amountInr: 18913,
+        amountPaise: 1891300,
+        formatted: '$199/month',
+        formattedInr: '₹18,913/month',
+        checkoutLabel: '$199 USD / month',
+        checkoutLabelInr: '₹18,913 INR / month'
       },
       annual: {
-        totalAmountUsd: 790,
-        totalAmountCents: 79000,
-        totalAmountInr: 75082,
-        totalAmountPaise: 7508200,
-        monthlyEquivalentUsd: 66,
-        monthlyEquivalentInr: 6257,
-        formatted: '$790/year',
-        formattedInr: '₹75,082/year',
-        checkoutLabel: '$790 USD / year (2 months free)',
-        checkoutLabelInr: '₹75,082 INR / year (2 months free)',
-        savingsBadge: '2 months free (Save $158/yr)',
-        savingsBadgeInr: '2 months free (Save ₹15,016/yr)'
+        totalAmountUsd: 1999,
+        totalAmountCents: 199900,
+        totalAmountInr: 189985,
+        totalAmountPaise: 18998500,
+        monthlyEquivalentUsd: 167,
+        monthlyEquivalentInr: 15832,
+        formatted: '$1,999/year',
+        formattedInr: '₹1,89,985/year',
+        checkoutLabel: '$1,999 USD / year (Save $389/yr)',
+        checkoutLabelInr: '₹1,89,985 INR / year (Save ₹36,971/yr)',
+        savingsBadge: 'Save 16% (Save $389/yr)',
+        savingsBadgeInr: 'Save 16% (Save ₹36,971/yr)'
       }
     },
     pro: {

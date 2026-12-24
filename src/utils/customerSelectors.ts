@@ -6,6 +6,7 @@ import {
   isMediumRiskScore,
   isLowRiskScore
 } from '../config/riskThresholds';
+import { CENTRAL_PRICING } from '../config/pricing';
 
 export interface RiskDistribution {
   high: { count: number; percent: number; mrr: number };
@@ -18,7 +19,7 @@ export interface RiskDistribution {
 export interface ROIConfig {
   highRiskSaveRate: number; // e.g. 0.20 (20%)
   mediumRiskSaveRate: number; // e.g. 0.10 (10%)
-  monthlyCost: number; // e.g. 79 (Growth plan USD)
+  monthlyCost: number; // e.g. 199 (Growth plan USD)
   period: 'monthly' | 'annual';
 }
 
@@ -380,7 +381,7 @@ export function getROIInsights(
   const config: ROIConfig = {
     highRiskSaveRate: customConfig?.highRiskSaveRate ?? 0.20,
     mediumRiskSaveRate: customConfig?.mediumRiskSaveRate ?? 0.10,
-    monthlyCost: customConfig?.monthlyCost ?? 79,
+    monthlyCost: customConfig?.monthlyCost ?? CENTRAL_PRICING.growth.monthly.amountUsd,
     period: customConfig?.period ?? 'monthly'
   };
 

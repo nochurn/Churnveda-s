@@ -116,6 +116,10 @@ describe('Churnveda End-to-End QA, Security, Billing & Feature Audit Suite', () 
       RAZORPAY_KEY_ID: 'rzp_test_audit_only',
       RAZORPAY_KEY_SECRET: TEST_RZP_SECRET,
       RAZORPAY_WEBHOOK_SECRET: TEST_RZP_WEBHOOK_SECRET,
+      RAZORPAY_STARTER_MONTHLY_PLAN_ID: 'plan_test_std_starter_99m',
+      RAZORPAY_STARTER_ANNUAL_PLAN_ID: 'plan_test_std_starter_999y',
+      RAZORPAY_GROWTH_MONTHLY_PLAN_ID: 'plan_test_std_growth_199m',
+      RAZORPAY_GROWTH_ANNUAL_PLAN_ID: 'plan_test_std_growth_1999y',
       ALLOW_IN_MEMORY_BILLING_TEST: 'false',
       TURNSTILE_SECRET_KEY: '',
       RECAPTCHA_SECRET_KEY: '',
@@ -686,16 +690,16 @@ describe('Churnveda End-to-End QA, Security, Billing & Feature Audit Suite', () 
   });
 
   test('Section L: Razorpay $1 trial verification, USD/INR handling, HMAC verification, idempotency, order integrity & webhook replay protection', async () => {
-    // 0. Requesting Founding Member Edition without RAZORPAY_FOUNDING_STARTER_MONTHLY_PLAN_ID fails cleanly (never reuses $29 Plan ID)
+    // 0. Requesting discontinued Founding Member Edition is rejected with 403 FOUNDING_ELIGIBILITY_UNAVAILABLE
     const missingFoundingPlan = await apiJson('/api/billing/trial-verification-order', {
       method: 'POST',
       token: tokenA,
       body: { tier: 'starter', billing_cycle: 'monthly', plan_edition: 'founding', currency: 'USD' }
     });
-    assert.equal(missingFoundingPlan.status, 400);
-    assert.equal(missingFoundingPlan.data.code, 'RAZORPAY_PLAN_NOT_CONFIGURED');
+    assert.equal(missingFoundingPlan.status, 403);
+    assert.equal(missingFoundingPlan.data.code, 'FOUNDING_ELIGIBILITY_UNAVAILABLE');
 
-    // 1. Create $1 USD trial verification order for User A on Standard ($29/mo)
+    // 1. Create $1 USD trial verification order for User A on Standard ($99/mo)
     const trialOrderUsd = await apiJson('/api/billing/trial-verification-order', {
       method: 'POST',
       token: tokenA,
@@ -783,7 +787,7 @@ describe('Churnveda End-to-End QA, Security, Billing & Feature Audit Suite', () 
     });
     assert.equal(guestCheckoutOrder.status, 401);
 
-    // 7b. Authenticated Checkout Order ignores client price tampering and enforces fixed published Standard Growth = $79 / ₹7,508
+    // 7b. Authenticated Checkout Order ignores client price tampering and enforces fixed published Standard Growth = $199 / ₹18,913
     const checkoutOrder = await apiJson('/api/razorpay/create-order', {
       method: 'POST',
       token: tokenA,
@@ -797,9 +801,9 @@ describe('Churnveda End-to-End QA, Security, Billing & Feature Audit Suite', () 
       }
     });
     assert.equal(checkoutOrder.status, 200);
-    assert.equal(checkoutOrder.data.amountUsd, 79);
+    assert.equal(checkoutOrder.data.amountUsd, 199);
     assert.equal(checkoutOrder.data.currency, 'INR');
-    assert.equal(checkoutOrder.data.amount, 750800);
+    assert.equal(checkoutOrder.data.amount, 1891300);
     assert.equal(checkoutOrder.data.pricingSource, 'fixed_published_config');
 
     const checkoutSig = hmacHex(TEST_RZP_SECRET, `${checkoutOrder.data.orderId}|pay_test_upgrade_1`);
@@ -978,17 +982,17 @@ describe('Churnveda End-to-End QA, Security, Billing & Feature Audit Suite', () 
     assert.equal(priorities10.find((p) => p.customer.id === 'c3')?.riskLevel, 'High');
     assert.equal(priorities10.find((p) => p.customer.id === 'c4')?.riskLevel, 'Critical');
 
-    // Default ROI insight cost must be Growth $79 (never legacy $4999 or $299)
+    // Default ROI insight cost must be Growth $199 (never legacy $4999 or $299)
     const roiDefault = getROIInsights(sample);
-    assert.equal(roiDefault.productCost, 79);
+    assert.equal(roiDefault.productCost, 199);
 
-    // Backend /api/roi for Bob (Growth $79)
+    // Backend /api/roi for Bob (Growth $199)
     const roiApi = await apiJson('/api/roi', { token: tokenB });
     assert.equal(roiApi.status, 200);
-    assert.equal(roiApi.data.subscriptionCost, 79);
+    assert.equal(roiApi.data.subscriptionCost, 199);
   });
 
-  test('Post-QA Task 8: Plan limits enforcement (Standard default: Starter $29, Growth $79, Enterprise $349)', async () => {
+  test('Post-QA Task 8: Plan limits enforcement (Standard default: Starter $99, Growth $199, Enterprise $349)', async () => {
     // 1. Fresh Starter account verification (new signups default to Standard Regular Pricing)
     const starterSignup = await apiJson('/api/auth/signup', {
       method: 'POST',
@@ -1018,10 +1022,10 @@ describe('Churnveda End-to-End QA, Security, Billing & Feature Audit Suite', () 
     assert.equal(starterLimits.data.usage.messagesMonthlyLimit, 150);
     assert.equal(starterLimits.data.usage.customerHistoryDays, 180);
 
-    // Starter ROI cost = $29 (Standard Regular Pricing)
+    // Starter ROI cost = $99 (Standard Regular Pricing)
     const starterRoi = await apiJson('/api/roi', { token: starterToken });
     assert.equal(starterRoi.status, 200);
-    assert.equal(starterRoi.data.subscriptionCost, 29);
+    assert.equal(starterRoi.data.subscriptionCost, 99);
 
     // Starter history window on /api/scheduler/briefs = 180 days (Standard)
     const starterBriefs = await apiJson('/api/scheduler/briefs', { token: starterToken });

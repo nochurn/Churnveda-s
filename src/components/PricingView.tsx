@@ -34,15 +34,9 @@ import {
 import { ensureRazorpaySdk } from '../services/razorpaySdk';
 
 import {
-  EDITION_PRICING,
-  FOUNDING_OFFER_CONFIG,
-  FoundingOfferPlan,
   PlanEdition,
   TRIAL_CONFIG,
-  getEditionLabel,
-  getEditionMarketing,
   getEditionPlanFeatures,
-  getFoundationVsStandardComparison,
   getPlanLimits,
   getPlanPricing
 } from '../config/pricing';
@@ -62,7 +56,6 @@ interface PricingTierConfig {
   description: string;
   isPopular?: boolean;
   features: string[];
-  foundingOffer: FoundingOfferPlan;
 }
 
 function buildPricingTiersConfig(edition: PlanEdition): PricingTierConfig[] {
@@ -82,8 +75,7 @@ function buildPricingTiersConfig(edition: PlanEdition): PricingTierConfig[] {
       customersIncluded: p.customersIncluded,
       description: p.description,
       isPopular: p.isPopular,
-      features: p.features,
-      foundingOffer: FOUNDING_OFFER_CONFIG[tierId]
+      features: p.features
     };
   });
 }
@@ -109,7 +101,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
     currentUser?.billingStatus === 'trial_expired' ||
     Boolean(currentUser?.trialEndDate && new Date(currentUser.trialEndDate).getTime() <= Date.now() && currentUser.billingStatus !== 'active');
 
-  // Annual toggle: false = Monthly, true = Annual (10 months price, 2 months free)
+  // Annual toggle: false = Monthly, true = Annual (discounted annual billing)
   const [isAnnual, setIsAnnual] = useState<boolean>(false);
   // Currency toggle: USD (International billing currency) vs INR (Indian display/billing currency)
   const [currency, setCurrency] = useState<'USD' | 'INR'>(() => {
@@ -127,18 +119,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
     } catch {}
   };
 
-  // Edition mode: 'standard' is default for new customers; 'founding' is exclusive to eligible early customers
-  const [offerMode, setOfferMode] = useState<PlanEdition>('standard');
-  const [foundingEligibility, setFoundingEligibility] = useState<{
-    eligible: boolean;
-    enabled: boolean;
-    isExistingFounding: boolean;
-  }>({
-    eligible: false,
-    enabled: false,
-    isExistingFounding: currentUser?.planEdition === 'founding'
-  });
-  const [comparisonTier, setComparisonTier] = useState<'starter' | 'growth'>('starter');
+  const offerMode: PlanEdition = 'standard';
   // Pre-selected plan persists after toggle
   const [selectedPlan, setSelectedPlan] = useState<string>(initialPlan || 'growth');
 
@@ -167,19 +148,6 @@ export const PricingView: React.FC<PricingViewProps> = ({
       }
     }).catch(() => {});
 
-    apiService.fetchRazorpayConfig().then(cfg => {
-      if (cfg?.foundingEligibility) {
-        setFoundingEligibility(cfg.foundingEligibility);
-        const requestedFounding =
-          routeParams?.edition === 'founding' ||
-          routeParams?.offer === 'founding';
-        if (requestedFounding && (cfg.foundingEligibility.eligible || cfg.foundingEligibility.isExistingFounding)) {
-          setOfferMode('founding');
-        } else if (!cfg.foundingEligibility.eligible && !cfg.foundingEligibility.isExistingFounding) {
-          setOfferMode('standard');
-        }
-      }
-    }).catch(() => {});
     apiService.getAuthConfig().then((authCfg) => {
       if (authCfg?.siteUrl) {
         setCanonicalSiteUrl(authCfg.siteUrl.replace(/\/+$/, ''));
@@ -203,7 +171,6 @@ export const PricingView: React.FC<PricingViewProps> = ({
 
   const signupFormRef = useRef<HTMLDivElement>(null);
 
-  const canSelectFounding = foundingEligibility.eligible || foundingEligibility.isExistingFounding;
   const pricingTiersConfig = buildPricingTiersConfig(offerMode);
 
   // Active tier object based on current selectedPlan and active edition
@@ -277,31 +244,29 @@ export const PricingView: React.FC<PricingViewProps> = ({
   const handleRedirectToSignup = (overridePlanId?: string) => {
     const targetPlanId = overridePlanId || selectedPlan;
     const targetTier = pricingTiersConfig.find((t) => t.id === targetPlanId) || activeTier;
-    const effectiveEdition: PlanEdition = offerMode;
+    const effectiveEdition: PlanEdition = 'standard';
     const priceVal = currency === 'INR'
       ? (isAnnual ? targetTier.annualTotalPriceInr : targetTier.monthlyPriceInr)
       : (isAnnual ? targetTier.annualTotalPrice : targetTier.monthlyPrice);
     const billingVal = isAnnual ? 'annual' : 'monthly';
-    const isPlanFounding = effectiveEdition === 'founding';
     const queryParams: Record<string, string> = {
       plan: targetPlanId,
       price: String(priceVal),
       billing: billingVal,
       edition: effectiveEdition,
-      currency,
-      ...(isPlanFounding ? { offer: 'founding' } : {})
+      currency
     };
     if (onNavigate) {
       onNavigate('signup', queryParams);
     } else {
-      window.location.hash = `#signup?plan=${targetPlanId}&price=${priceVal}&billing=${billingVal}&edition=${effectiveEdition}&currency=${currency}${isPlanFounding ? '&offer=founding' : ''}`;
+      window.location.hash = `#signup?plan=${targetPlanId}&price=${priceVal}&billing=${billingVal}&edition=${effectiveEdition}&currency=${currency}`;
     }
   };
 
   // Instant checkout via Razorpay
   const handleRazorpayCheckout = async (planId: string) => {
     const selectedCycle: 'monthly' | 'annual' = isAnnual ? 'annual' : 'monthly';
-    const isFoundingEligible = offerMode === 'founding';
+    const isFoundingEligible = false;
 
     if (!authService.isAuthenticated() && !authService.getCurrentUser()) {
       setSelectedPlan(planId);
@@ -353,7 +318,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
           amountCents: orderRes.amount,
           amount: orderRes.amount,
           currency: orderCurrency,
-          description: `${getAuthoritativePlan(planId, offerMode).name.toUpperCase()} (${getEditionLabel(offerMode)}) - Annual`,
+          description: `${getAuthoritativePlan(planId, offerMode).name.toUpperCase()} - Annual`,
           customerName,
           customerEmail,
           handler: async (response: any) => {
@@ -378,7 +343,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
                 });
                 authService.clearPendingPlan();
                 if (onShowToast) {
-                  onShowToast(`Annual Razorpay payment verified! Upgraded to ${planId.toUpperCase()} (${getEditionLabel(offerMode)}).`, 'success');
+                  onShowToast(`Annual Razorpay payment verified! Upgraded to ${planId.toUpperCase()}.`, 'success');
                 }
                 if (onNavigate) onNavigate('dashboard');
               } else {
@@ -431,7 +396,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
       const options = buildRazorpaySubscriptionOptions({
         keyId: subRes.keyId,
         subscriptionId: subRes.subscriptionId,
-        planName: `${getAuthoritativePlan(planId, offerMode).name.toUpperCase()} (${getEditionLabel(offerMode)})`,
+        planName: getAuthoritativePlan(planId, offerMode).name.toUpperCase(),
         customerName,
         customerEmail,
         cardOnly: true,
@@ -455,7 +420,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
               });
               authService.clearPendingPlan();
               if (onShowToast) {
-                onShowToast(`Monthly recurring subscription activated for ${planId.toUpperCase()} (${getEditionLabel(offerMode)})!`, 'success');
+                onShowToast(`Monthly recurring subscription activated for ${planId.toUpperCase()}!`, 'success');
               }
               if (onNavigate) onNavigate('dashboard');
             } else {
@@ -650,7 +615,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
               <span className={`text-[10px] font-extrabold px-1.5 py-0.5 rounded-full ${
                 isAnnual ? 'bg-emerald-400 text-slate-950' : 'bg-emerald-100 text-emerald-800'
               }`}>
-                2 months free
+                Save ~16%
               </span>
             </button>
           </div>
@@ -686,76 +651,9 @@ export const PricingView: React.FC<PricingViewProps> = ({
 
         <p className="text-[11px] text-gray-500 max-w-lg mx-auto">
           {currency === 'INR'
-            ? 'Fixed published INR rates for Indian customers via Razorpay. Annual billing gives 2 months free.'
-            : 'Fixed published USD rates for international customers. Annual billing gives 2 months free (pay for 10 months).'}
+            ? 'Fixed published INR rates for Indian customers via Razorpay. Save ~16% with annual billing.'
+            : 'Fixed published USD rates for international customers. Save ~16% with annual billing (up to 2 months free on Enterprise).'}
         </p>
-      </div>
-
-      {/* FOUNDING MEMBER EDITION VS STANDARD EDITION SWITCHER BANNER */}
-      <div className="max-w-6xl mx-auto px-2 sm:px-4">
-        <div className="rounded-2xl bg-gradient-to-r from-slate-950 via-[#1E293B] to-[#1E3A8A] text-white p-6 sm:p-7 shadow-xl border border-blue-900/40 relative overflow-hidden">
-          <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-5">
-            <div className="space-y-1.5 max-w-2xl">
-              <div className="flex items-center gap-2 text-xs font-semibold text-blue-300 flex-wrap">
-                <Sparkles className="w-4 h-4 text-amber-300 shrink-0" />
-                <span className="uppercase tracking-wider font-bold">
-                  {getEditionMarketing(offerMode).badge}
-                </span>
-                {canSelectFounding && (
-                  <>
-                    <span className="text-blue-400">·</span>
-                    <span className="text-blue-200">Standard vs Founding Member Edition</span>
-                  </>
-                )}
-              </div>
-              <h2 className="text-xl sm:text-2xl font-black tracking-tight text-white">
-                {offerMode === 'founding' && canSelectFounding
-                  ? 'Founding Member Edition — Exclusive Early Customer Pricing'
-                  : 'Standard — Regular Pricing & Full Capacity'}
-              </h2>
-              <p className="text-xs sm:text-sm text-blue-100/90 leading-relaxed">
-                {offerMode === 'founding' && canSelectFounding
-                  ? currency === 'INR'
-                    ? `Best for early supporters who want founding-member pricing. Starter at ₹${EDITION_PRICING.founding.starter.monthly.amountInr.toLocaleString('en-IN')}/mo (₹${EDITION_PRICING.founding.starter.annual.totalAmountInr.toLocaleString('en-IN')}/yr) and Growth at ₹${EDITION_PRICING.founding.growth.monthly.amountInr.toLocaleString('en-IN')}/mo (₹${EDITION_PRICING.founding.growth.annual.totalAmountInr.toLocaleString('en-IN')}/yr); upgrade to Standard anytime for higher limits.`
-                    : `Best for early supporters who want founding-member pricing. Starter at $${EDITION_PRICING.founding.starter.monthly.amountUsd}/mo ($${EDITION_PRICING.founding.starter.annual.totalAmountUsd}/yr) and Growth at $${EDITION_PRICING.founding.growth.monthly.amountUsd}/mo ($${EDITION_PRICING.founding.growth.annual.totalAmountUsd}/yr); upgrade to Standard anytime for higher limits.`
-                  : 'Best for businesses that need higher limits and more retention capacity — up to 2.5× customer monitoring, automated daily retention briefs, expanded messaging quotas, and API access.'}
-              </p>
-            </div>
-
-            {/* Segmented Control for Edition Selection */}
-            <div className="flex items-center gap-1.5 p-1 bg-slate-900/90 border border-slate-700/80 rounded-xl shrink-0 self-start md:self-center">
-              <button
-                type="button"
-                id="edition-toggle-standard"
-                onClick={() => setOfferMode('standard')}
-                className={`px-3.5 py-2 text-xs font-bold rounded-lg transition-all cursor-pointer flex items-center gap-1.5 ${
-                  offerMode === 'standard'
-                    ? 'bg-emerald-500 text-slate-950 shadow-sm'
-                    : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                <Zap className="w-3.5 h-3.5" />
-                <span>Standard</span>
-                <span className="text-[10px] opacity-80">(Regular Pricing)</span>
-              </button>
-              {canSelectFounding && (
-                <button
-                  type="button"
-                  id="edition-toggle-founding"
-                  onClick={() => setOfferMode('founding')}
-                  className={`px-3.5 py-2 text-xs font-bold rounded-lg transition-all cursor-pointer flex items-center gap-1.5 ${
-                    offerMode === 'founding'
-                      ? 'bg-[#1E3A8A] text-white shadow-sm ring-1 ring-blue-400/40'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                >
-                  <span>Founding Member Edition</span>
-                  <span className="text-[10px] opacity-80">(Early Offer)</span>
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
       </div>
 
       {/* 3 PRICING TIERS SIDE-BY-SIDE */}
@@ -768,7 +666,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
           const dynamicCapacityLabel =
             editionLimits.customers === Infinity
               ? 'Unlimited customers'
-              : `${editionLimits.customers.toLocaleString()} customers (${getEditionLabel(cardEdition)})`;
+              : `${editionLimits.customers.toLocaleString()} customers`;
 
           return (
             <div
@@ -821,7 +719,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
                           <span className="text-xs text-gray-500 font-semibold">/year</span>
                         </div>
                         <div className="text-[11px] text-gray-500 font-medium mt-0.5">
-                          ₹{tier.annualPriceInr.toLocaleString('en-IN')}/mo billed annually (10 months price, 2 months free)
+                          ₹{tier.annualPriceInr.toLocaleString('en-IN')}/mo billed annually ({tier.annualSavingsBadgeInr})
                         </div>
                       </div>
                     ) : (
@@ -847,7 +745,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
                           <span className="text-xs text-gray-500 font-semibold">/year</span>
                         </div>
                         <div className="text-[11px] text-gray-500 font-medium mt-0.5">
-                          ${tier.annualPrice}/mo billed annually (10 months price, 2 months free)
+                          ${tier.annualPrice}/mo billed annually ({tier.annualSavingsBadge})
                         </div>
                       </div>
                     ) : (
@@ -871,21 +769,15 @@ export const PricingView: React.FC<PricingViewProps> = ({
                   {dynamicCapacityLabel}
                 </p>
 
-                {/* Edition / Savings Badge */}
+                {/* Annual Savings Badge */}
                 <div className="min-h-[26px] mt-1.5">
                   {isAnnual ? (
                     <span className="savings-badge inline-flex items-center text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full">
                       {currency === 'INR' ? tier.annualSavingsBadgeInr : tier.annualSavingsBadge}
                     </span>
-                  ) : cardEdition === 'founding' && tier.foundingOffer.monthlySavingsUsd > 0 ? (
-                    <span className="inline-flex items-center text-[11px] font-bold text-blue-900 bg-blue-50 border border-blue-200 px-2.5 py-0.5 rounded-full">
-                      {currency === 'INR'
-                        ? `Exclusive Early Customer Pricing · Save ₹${(EDITION_PRICING.standard[tier.id].monthly.amountInr - EDITION_PRICING.founding[tier.id].monthly.amountInr).toLocaleString('en-IN')}/mo`
-                        : `Exclusive Early Customer Pricing · Save $${tier.foundingOffer.monthlySavingsUsd}/mo`}
-                    </span>
                   ) : (
                     <span className="inline-flex items-center text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full">
-                      Standard · Regular Pricing
+                      14-day free trial included
                     </span>
                   )}
                 </div>
@@ -940,9 +832,9 @@ export const PricingView: React.FC<PricingViewProps> = ({
                       <span>Contact Sales</span>
                     </>
                   ) : isAnnual ? (
-                    <span>Start 14-Day Free Trial (Annual · {getEditionLabel(offerMode)})</span>
+                    <span>Start 14-Day Free Trial (Annual)</span>
                   ) : (
-                    <span>Start 14-Day Free Trial ({getEditionLabel(offerMode)})</span>
+                    <span>Start 14-Day Free Trial</span>
                   )}
                 </button>
 
@@ -960,108 +852,6 @@ export const PricingView: React.FC<PricingViewProps> = ({
             </div>
           );
         })}
-      </div>
-
-      {/* FOUNDING MEMBER EDITION VS STANDARD SIDE-BY-SIDE COMPARISON TABLE */}
-      <div id="foundation-vs-standard-comparison" className="max-w-6xl mx-auto px-2 sm:px-4">
-        <div className="bg-white rounded-2xl border border-gray-200 shadow-sm overflow-hidden">
-          <div className="p-6 border-b border-gray-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-gray-50/70">
-            <div>
-              <span className="text-[11px] font-bold uppercase tracking-wider text-[#1E3A8A]">
-                Side-by-Side Pricing &amp; Entitlement Breakdown
-              </span>
-              <h3 className="text-lg font-black text-gray-900 mt-0.5">
-                Founding Member Edition vs Standard Comparison
-              </h3>
-              <p className="text-xs text-gray-600 mt-0.5">
-                Compare early-founder pricing and entry limits against Standard regular pricing and expanded business capacity.
-              </p>
-            </div>
-            <div className="inline-flex rounded-xl bg-white border border-gray-200 p-1 shrink-0 self-start sm:self-center">
-              <button
-                type="button"
-                onClick={() => setComparisonTier('starter')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
-                  comparisonTier === 'starter'
-                    ? 'bg-[#1E3A8A] text-white'
-                    : 'text-gray-600 hover:text-gray-900'
-                }`}
-              >
-                Starter ({currency === 'INR'
-                  ? `₹${EDITION_PRICING.founding.starter.monthly.amountInr.toLocaleString('en-IN')} vs ₹${EDITION_PRICING.standard.starter.monthly.amountInr.toLocaleString('en-IN')}/mo`
-                  : `$${EDITION_PRICING.founding.starter.monthly.amountUsd} vs $${EDITION_PRICING.standard.starter.monthly.amountUsd}/mo`})
-              </button>
-              <button
-                type="button"
-                onClick={() => setComparisonTier('growth')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
-                  comparisonTier === 'growth'
-                    ? 'bg-[#1E3A8A] text-white'
-                    : 'text-gray-600 hover:text-gray-900'
-                }`}
-              >
-                Growth ({currency === 'INR'
-                  ? `₹${EDITION_PRICING.founding.growth.monthly.amountInr.toLocaleString('en-IN')} vs ₹${EDITION_PRICING.standard.growth.monthly.amountInr.toLocaleString('en-IN')}/mo`
-                  : `$${EDITION_PRICING.founding.growth.monthly.amountUsd} vs $${EDITION_PRICING.standard.growth.monthly.amountUsd}/mo`})
-              </button>
-            </div>
-          </div>
-
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs divide-y divide-gray-200">
-              <thead className="bg-gray-50 text-gray-700 font-bold uppercase text-[11px] tracking-wider">
-                <tr>
-                  <th className="py-3.5 px-5 w-1/3">Pricing / Capability</th>
-                  <th className="py-3.5 px-5 w-1/3 text-blue-950">
-                    Founding Member Edition ({currency === 'INR'
-                      ? `₹${EDITION_PRICING.founding[comparisonTier].monthly.amountInr.toLocaleString('en-IN')}/mo`
-                      : `$${EDITION_PRICING.founding[comparisonTier].monthly.amountUsd}/mo`})
-                  </th>
-                  <th className="py-3.5 px-5 w-1/3 text-emerald-900 bg-emerald-50/60">
-                    Standard ({currency === 'INR'
-                      ? `₹${EDITION_PRICING.standard[comparisonTier].monthly.amountInr.toLocaleString('en-IN')}/mo`
-                      : `$${EDITION_PRICING.standard[comparisonTier].monthly.amountUsd}/mo`})
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-gray-100">
-                <tr className="bg-blue-50/30">
-                  <td className="py-3 px-5 font-semibold text-gray-800">Monthly Price</td>
-                  <td className="py-3 px-5 font-bold text-blue-950">
-                    {currency === 'INR'
-                      ? getPlanPricing(comparisonTier, 'founding').monthly.formattedInr
-                      : getPlanPricing(comparisonTier, 'founding').monthly.formatted} (Exclusive Early Offer)
-                  </td>
-                  <td className="py-3 px-5 font-bold text-emerald-900 bg-emerald-50/30">
-                    {currency === 'INR'
-                      ? getPlanPricing(comparisonTier, 'standard').monthly.formattedInr
-                      : getPlanPricing(comparisonTier, 'standard').monthly.formatted} (Regular Pricing)
-                  </td>
-                </tr>
-                <tr className="bg-blue-50/30">
-                  <td className="py-3 px-5 font-semibold text-gray-800">Annual Price (10 Months · 2 Months Free · ~16.7% savings)</td>
-                  <td className="py-3 px-5 font-bold text-blue-950">
-                    {currency === 'INR'
-                      ? getPlanPricing(comparisonTier, 'founding').annual.formattedInr
-                      : getPlanPricing(comparisonTier, 'founding').annual.formatted}
-                  </td>
-                  <td className="py-3 px-5 font-bold text-emerald-900 bg-emerald-50/30">
-                    {currency === 'INR'
-                      ? getPlanPricing(comparisonTier, 'standard').annual.formattedInr
-                      : getPlanPricing(comparisonTier, 'standard').annual.formatted}
-                  </td>
-                </tr>
-                {getFoundationVsStandardComparison(comparisonTier).map((row) => (
-                  <tr key={row.label} className="hover:bg-gray-50/60">
-                    <td className="py-3 px-5 font-semibold text-gray-800">{row.label}</td>
-                    <td className="py-3 px-5 text-gray-600">{row.foundation}</td>
-                    <td className="py-3 px-5 font-semibold text-emerald-900 bg-emerald-50/30">{row.standard}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
       </div>
 
       {/* SIGNUP FORM INTEGRATION & CONFIRMATION NOTICE (#signup-form) */}
@@ -1087,16 +877,12 @@ export const PricingView: React.FC<PricingViewProps> = ({
             <div>
               <div className="text-xs text-gray-500 font-medium">Selected Configuration</div>
               <div className="text-sm font-bold text-gray-900">
-                {activeTier.name} ({getEditionLabel(offerMode)}) — {activeFormattedPrice}
+                {activeTier.name} — {activeFormattedPrice}
               </div>
               <div className="text-[11px] text-gray-600 font-medium mt-0.5 flex items-center gap-2 flex-wrap">
                 <span>Billing currency: <strong className="text-blue-900">{currency}</strong></span>
                 <span className="text-gray-400">·</span>
                 <span className="text-gray-500">14-day free trial (no card required at signup)</span>
-                <span className="text-gray-400">·</span>
-                <span className="text-blue-900 font-bold bg-blue-100/70 px-2 py-0.5 rounded-full border border-blue-200">
-                  {getEditionLabel(offerMode)}
-                </span>
               </div>
               <div className="text-[10px] text-blue-900/80">
                 {currency === 'INR'
@@ -1683,12 +1469,12 @@ export const PricingView: React.FC<PricingViewProps> = ({
         billingCycle={isAnnual ? 'annual' : 'monthly'}
         currency={currency}
         planEdition={offerMode}
-        isFoundingOffer={offerMode === 'founding'}
+        isFoundingOffer={false}
         onSuccess={(result) => {
           if (onShowToast) {
             onShowToast(
               result.autopay_authorized
-                ? `${currency === 'INR' ? 'INR' : '$1.00 USD'} verification & Autopay authorized for ${result.tier.toUpperCase()} (${getEditionLabel(offerMode)}).`
+                ? `${currency === 'INR' ? 'INR' : '$1.00 USD'} verification & Autopay authorized for ${result.tier.toUpperCase()}.`
                 : result.message,
               result.autopay_authorized ? 'success' : 'info'
             );

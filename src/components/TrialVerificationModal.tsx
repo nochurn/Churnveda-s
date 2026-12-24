@@ -60,10 +60,7 @@ export const TrialVerificationModal: React.FC<TrialVerificationModalProps> = ({
   onShowToast
 }) => {
   const currentUser = authService.getCurrentUser();
-  const resolvedEdition: PlanEdition = normalizePlanEdition(
-    planEdition || (isFoundingOffer ? 'founding' : undefined) || currentUser?.planEdition || 'standard',
-    'standard'
-  );
+  const resolvedEdition: PlanEdition = 'standard';
   const editionLabel = getEditionLabel(resolvedEdition);
   const editionMarketing = getEditionMarketing(resolvedEdition);
 
@@ -231,7 +228,7 @@ export const TrialVerificationModal: React.FC<TrialVerificationModalProps> = ({
         tier,
         billing_cycle: billingCycle,
         planEdition: resolvedEdition,
-        isFoundingOffer: resolvedEdition === 'founding',
+        isFoundingOffer: false,
         currency: paymentCurrency,
         consentAccepted: true
       });

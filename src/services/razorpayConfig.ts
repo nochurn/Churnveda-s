@@ -101,7 +101,7 @@ export function getAuthoritativePlan(
 
 /**
  * Authoritative Standard (Regular Pricing) lookup (USD) derived directly from centralized pricing
- * Starter: $29/mo ($290/yr) | Growth: $79/mo ($790/yr) | Enterprise: $349/mo ($3,490/yr)
+ * Starter: $99/mo ($999/yr) | Growth: $199/mo ($1,999/yr) | Enterprise: $349/mo ($3,490/yr)
  * Use getAuthoritativePlan(tier, edition) when Founding Member Edition pricing may apply.
  */
 export const AUTHORITATIVE_PLANS: Record<string, AuthoritativePlanSummary> = {

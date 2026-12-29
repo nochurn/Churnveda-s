@@ -1,6 +1,4 @@
 import React, { useState, useRef, useMemo } from 'react';
-import jsPDF from 'jspdf';
-import html2canvas from 'html2canvas';
 import {
   Calculator,
   DollarSign,
@@ -105,7 +103,7 @@ export const RoiCalculatorView: React.FC<RoiCalculatorViewProps> = ({
 
       const reportElement = reportRef.current;
       if (!reportElement) {
-        generateRoiPdfReport({
+        await generateRoiPdfReport({
           periodTitle: reportPeriodTitle,
           preparedFor: reportPreparedFor,
           savedCount: count,
@@ -121,6 +119,11 @@ export const RoiCalculatorView: React.FC<RoiCalculatorViewProps> = ({
         setShowConfigModal(false);
         return;
       }
+
+      const [{ default: html2canvas }, { default: jsPDF }] = await Promise.all([
+        import('html2canvas'),
+        import('jspdf')
+      ]);
 
       const canvas = await html2canvas(reportElement, {
         scale: 2,
@@ -190,8 +193,8 @@ export const RoiCalculatorView: React.FC<RoiCalculatorViewProps> = ({
               </span>
               <span className="text-amber-900">
                 {customers.length === 0
-                  ? 'Connect Stripe/Razorpay or import a CSV with customer MRR to model live retention ROI.'
-                  : 'Your current customer records have no MRR values. Connect Stripe/Razorpay or map the MRR column in CSV to project recovered revenue.'}
+                  ? 'Connect Stripe or import a CSV with customer MRR to model live retention ROI.'
+                  : 'Your current customer records have no MRR values. Connect Stripe or map the MRR column in CSV to project recovered revenue.'}
               </span>
             </div>
           </div>

@@ -1,24 +1,24 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ShieldCheck,
   Lock,
   CheckCircle2,
   AlertCircle,
-  AlertTriangle,
   ArrowRight,
   RefreshCw,
-  CreditCard
+  CreditCard,
+  Smartphone
 } from 'lucide-react';
-import { apiService } from '../services/api';
+import { apiService, CashfreeStatusResponse } from '../services/api';
 import { authService } from '../services/authService';
 import {
+  INR_FIXED_PAYMENT_DISCLOSURE,
+  PAYMENT_UNAVAILABLE_MESSAGE,
   USD_RECURRING_CARD_DISCLOSURE,
-  buildRazorpayOneTimeOptions,
-  buildRazorpaySubscriptionOptions,
   getAuthoritativePlan
-} from '../services/razorpayConfig';
+} from '../config/billingDisclosures';
 import { getEditionLabel, normalizePlanEdition, PlanEdition } from '../config/pricing';
-import { ensureRazorpaySdk } from '../services/razorpaySdk';
+import { openCashfreeCheckout } from '../utils/cashfree';
 
 interface BillingVerifyViewProps {
   onNavigate: (view: string, queryParams?: Record<string, string>) => void;
@@ -48,174 +48,155 @@ export const BillingVerifyView: React.FC<BillingVerifyViewProps> = ({
   );
   const editionLabel = getEditionLabel(planEdition);
 
-  const authoritativePlan = getAuthoritativePlan(tier, planEdition);
-  const authoritativePrice =
-    billingCycle === 'annual'
-      ? authoritativePlan.formattedAnnual
-      : authoritativePlan.formattedMonthly;
-
+  const [currency, setCurrency] = useState<'USD' | 'INR'>('INR');
+  const [currencyNotice, setCurrencyNotice] = useState<string | null>(null);
+  const [customerPhone, setCustomerPhone] = useState(currentUser?.phone || '');
+  const [cashfreeStatus, setCashfreeStatus] = useState<CashfreeStatusResponse | null>(null);
+  const [isCheckingStatus, setIsCheckingStatus] = useState(true);
   const [isLoading, setIsLoading] = useState(false);
   const [consentAccepted, setConsentAccepted] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [mandatePendingWarning, setMandatePendingWarning] = useState<string | null>(null);
 
-  const futureBillingDate = new Date(Date.now() + 14 * 86400000).toLocaleDateString('en-US', {
-    month: 'long',
-    day: 'numeric',
-    year: 'numeric'
-  });
+  useEffect(() => {
+    let cancelled = false;
+    apiService
+      .getCashfreeStatus()
+      .then((status) => {
+        if (cancelled) return;
+        setCashfreeStatus(status);
+        const supported = status?.supportedCurrencies || ['INR'];
+        if (!supported.includes('INR') && supported.includes('USD')) {
+          setCurrency('USD');
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setCashfreeStatus(null);
+      })
+      .finally(() => {
+        if (!cancelled) setIsCheckingStatus(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
-  const ctaLabel =
-    billingCycle === 'annual'
-      ? 'Pay $1 USD & Start Annual Trial'
-      : 'Authorize $1 USD Card & Enable Autopay';
+  const authoritativePlan = getAuthoritativePlan(tier, planEdition);
+  const isInr = currency === 'INR';
+  const authoritativePrice = isInr
+    ? billingCycle === 'annual'
+      ? authoritativePlan.formattedAnnualInr
+      : authoritativePlan.formattedMonthlyInr
+    : billingCycle === 'annual'
+      ? authoritativePlan.formattedAnnual
+      : authoritativePlan.formattedMonthly;
 
-  const handleVerificationCallback = async (response: any) => {
+  const isCashfreeReady = Boolean(cashfreeStatus?.configured);
+  const modeLabel = cashfreeStatus?.mode === 'production' ? 'Live' : 'Sandbox';
+  const billingPeriodLabel = billingCycle === 'annual' ? 'Annual' : 'Monthly';
+  const ctaLabel = isCheckingStatus
+    ? 'Checking Cashfree Status...'
+    : isCashfreeReady
+      ? `Pay ${authoritativePrice} via Cashfree (${modeLabel})`
+      : 'Cashfree Checkout Unavailable';
+
+  const handleStartCheckout = async () => {
+    setErrorMessage(null);
+    if (!isCashfreeReady) {
+      setErrorMessage(PAYMENT_UNAVAILABLE_MESSAGE);
+      onShowToast(PAYMENT_UNAVAILABLE_MESSAGE, 'info');
+      return;
+    }
+    if (!consentAccepted) {
+      setErrorMessage('Please confirm the billing disclosure before proceeding.');
+      return;
+    }
+    const cleanPhone = customerPhone.replace(/\D/g, '');
+    if (cleanPhone.length < 10 || cleanPhone.length > 15) {
+      setErrorMessage('Please enter a valid 10–15 digit phone number for Cashfree checkout.');
+      return;
+    }
+
+    setIsLoading(true);
     try {
-      onShowToast('Verifying payment & Autopay mandate with Churnveda backend...', 'info');
-      const verifyRes = await apiService.verifyTrialPayment({
-        razorpay_order_id: response.razorpay_order_id,
-        razorpay_subscription_id: response.razorpay_subscription_id,
-        razorpay_payment_id: response.razorpay_payment_id,
-        razorpay_signature: response.razorpay_signature
+      const order = await apiService.createCashfreeOrder({
+        tier,
+        billingCycle,
+        currency,
+        customerPhone: cleanPhone
       });
 
-      if (!verifyRes.success) {
-        setErrorMessage(verifyRes.error || 'Payment verification failed');
-        onShowToast(verifyRes.error || 'Verification failed', 'error');
+      const checkoutResult = await openCashfreeCheckout({
+        paymentSessionId: order.paymentSessionId,
+        mode: order.mode,
+        redirectTarget: '_modal'
+      });
+
+      if (checkoutResult?.error) {
+        const msg = checkoutResult.error.message || 'Cashfree checkout was cancelled or failed.';
+        setErrorMessage(msg);
+        onShowToast(msg, 'error');
         return;
       }
 
-      const resultingEdition = normalizePlanEdition(verifyRes.plan_edition || planEdition);
-      const resultingAutopay = verifyRes.autopay_status || (verifyRes.autopay_authorized ? 'authenticated' : 'pending');
+      onShowToast('Verifying payment with Cashfree...', 'info');
+      const verified = await apiService.verifyCashfreeOrder(order.orderId);
 
-      authService.updateSubscriptionState('trialing', tier, {
-        planEdition: resultingEdition,
-        autopayStatus: resultingAutopay,
-        trialEndDate: verifyRes.trial_ends_at
+      if (!verified?.verified) {
+        const msg = verified?.error || 'Payment has not been completed yet.';
+        setErrorMessage(msg);
+        onShowToast(msg, 'info');
+        return;
+      }
+
+      const periodEnd = verified.subscription?.current_period_end || new Date(
+        Date.now() + (billingCycle === 'annual' ? 365 : 30) * 86400000
+      ).toISOString();
+
+      authService.updateSubscriptionState('active', tier, {
+        planEdition,
+        autopayStatus: 'authenticated',
+        trialEndDate: periodEnd
       });
       authService.clearPendingPlan();
 
-      if (verifyRes.autopay_authorized) {
-        onShowToast(
-          `Verification & Autopay complete! 14-day ${authoritativePlan.name} (${editionLabel}) trial activated.`,
-          'success'
-        );
-        onNavigate('dashboard');
-      } else {
-        const msg =
-          verifyRes.mandate_failure_reason ||
-          verifyRes.message ||
-          '$1 USD verification captured, but recurring Autopay is not yet established.';
-        setMandatePendingWarning(msg);
-        onShowToast('Trial started, but Autopay authorization needs completion in Billing Settings.', 'info');
-      }
+      onShowToast(
+        verified.message || `Payment verified via Cashfree! ${authoritativePlan.name} (${editionLabel}) is active.`,
+        'success'
+      );
+      onNavigate('dashboard');
     } catch (err: any) {
-      setErrorMessage(err.message || 'Signature verification error');
-      onShowToast(err.message || 'Signature verification error', 'error');
+      const rawMsg = String(err?.message || 'Unable to start Cashfree checkout.');
+      const isCurrencyDisabled =
+        err?.data?.code === 'CURRENCY_NOT_ENABLED' ||
+        /currency not enabled/i.test(rawMsg);
+      if (isCurrencyDisabled) {
+        setCurrency('INR');
+        setConsentAccepted(false);
+        setCashfreeStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                supportedCurrencies: Array.isArray(err?.data?.supportedCurrencies)
+                  ? err.data.supportedCurrencies
+                  : ['INR']
+              }
+            : prev
+        );
+        const notice =
+          'USD is not enabled on this Cashfree merchant account yet. Switched to INR — please review the INR amount and confirm to continue.';
+        setCurrencyNotice(notice);
+        setErrorMessage(notice);
+        onShowToast(notice, 'info');
+        return;
+      }
+      setErrorMessage(rawMsg);
+      onShowToast(rawMsg, 'error');
     } finally {
       setIsLoading(false);
     }
   };
 
-  const handleStartVerification = async () => {
-    if (!consentAccepted) {
-      setErrorMessage('Please accept the recurring Autopay authorization disclosure before proceeding.');
-      return;
-    }
-
-    setIsLoading(true);
-    setErrorMessage(null);
-    setMandatePendingWarning(null);
-
-    try {
-      onShowToast('Initializing $1.00 USD subscription mandate with Razorpay...', 'info');
-
-      const orderRes = await apiService.createTrialVerificationOrder({
-        tier,
-        billing_cycle: billingCycle,
-        planEdition,
-        currency: 'USD',
-        consentAccepted: true
-      });
-
-      if (!orderRes.success) {
-        throw new Error(orderRes.error || 'Failed to initialize verification checkout');
-      }
-
-      const sdkReady = await ensureRazorpaySdk();
-      if (!sdkReady || typeof (window as any).Razorpay === 'undefined') {
-        setErrorMessage('Razorpay Checkout SDK could not load. Please check your internet connection or disable content blockers and try again.');
-        onShowToast('Razorpay Checkout SDK is unavailable. Please retry.', 'error');
-        setIsLoading(false);
-        return;
-      }
-
-      if (orderRes.authMode === 'subscription_mandate' && orderRes.subscriptionId) {
-        const subOptions = buildRazorpaySubscriptionOptions({
-          keyId: orderRes.keyId || '',
-          subscriptionId: orderRes.subscriptionId,
-          name: 'Churnveda',
-          planName: `${authoritativePlan.name} ${editionLabel}`,
-          description: `$1.00 USD Verification + Autopay — ${authoritativePlan.name} (${editionLabel})`,
-          customerName: currentUser?.name || 'SaaS Founder',
-          customerEmail: currentUser?.email || 'founder@churnveda.com',
-          cardOnly: true,
-          notes: {
-            purpose: 'trial_verification_autopay',
-            tier,
-            plan_edition: planEdition,
-            billing_cycle: billingCycle
-          },
-          handler: handleVerificationCallback,
-          onDismiss: () => {
-            setIsLoading(false);
-            onShowToast('Trial verification & Autopay setup was canceled.', 'info');
-          }
-        });
-
-        const rzp = new (window as any).Razorpay(subOptions);
-        rzp.on('payment.failed', (resp: any) => {
-          setIsLoading(false);
-          const reason = resp?.error?.description || 'Card mandate authorization failed';
-          setErrorMessage(`Autopay setup failed: ${reason}`);
-          onShowToast(`Autopay setup failed: ${reason}`, 'error');
-        });
-        rzp.open();
-        return;
-      }
-
-      const options = buildRazorpayOneTimeOptions({
-        keyId: orderRes.keyId || '',
-        orderId: orderRes.orderId || '',
-        amountCents: orderRes.amountCents || orderRes.amount,
-        amount: orderRes.amountCents || orderRes.amount,
-        currency: orderRes.currency || 'USD',
-        name: 'Churnveda',
-        description: `$1 Verification - ${authoritativePlan.name} (${editionLabel}) 14-Day Trial`,
-        customerName: currentUser?.name || 'SaaS Founder',
-        customerEmail: currentUser?.email || 'founder@churnveda.com',
-        handler: handleVerificationCallback,
-        onDismiss: () => {
-          setIsLoading(false);
-          onShowToast('Trial verification was canceled.', 'info');
-        }
-      });
-
-      const rzp = new (window as any).Razorpay(options);
-      rzp.on('payment.failed', (resp: any) => {
-        setIsLoading(false);
-        const reason = resp?.error?.description || 'Payment failed';
-        setErrorMessage(`Payment failed: ${reason}`);
-        onShowToast(`Payment failed: ${reason}`, 'error');
-      });
-      rzp.open();
-    } catch (err: any) {
-      setIsLoading(false);
-      setErrorMessage(err.message || 'Could not initiate $1.00 USD verification.');
-      onShowToast(err.message || 'Could not initiate $1.00 USD verification.', 'error');
-    }
-  };
+  const isUsdSupported = !cashfreeStatus || cashfreeStatus.supportedCurrencies.includes('USD');
 
   return (
     <div className="min-h-[calc(100vh-14rem)] flex items-center justify-center px-4 py-12">
@@ -227,14 +208,14 @@ export const BillingVerifyView: React.FC<BillingVerifyViewProps> = ({
               <ShieldCheck className="w-6 h-6 text-blue-100" />
             </div>
             <h1 className="text-2xl font-bold text-gray-900 tracking-tight">
-              Verify Card &amp; Authorize Autopay
+              Complete Cashfree Checkout
             </h1>
             <p className="text-xs text-gray-600 mt-1">
-              A $1.00 USD card verification &amp; Razorpay Subscription mandate is required to start your 14-day trial.
+              Pay securely via Cashfree Payment Gateway ({isCashfreeReady ? `${modeLabel} mode` : 'checking status'}).
             </p>
           </div>
 
-          {/* Selected Plan Card (Locked) */}
+          {/* Selected Plan Card */}
           <div
             id="selected-plan-card"
             className="mb-5 p-4 bg-blue-50/90 border border-blue-200 rounded-xl space-y-3 text-xs shadow-2xs"
@@ -247,80 +228,116 @@ export const BillingVerifyView: React.FC<BillingVerifyViewProps> = ({
                 </span>
               </div>
               <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-100 text-blue-800">
-                14-Day Trial
+                {billingPeriodLabel}
               </span>
             </div>
 
             <div className="grid grid-cols-2 gap-2 text-xs">
               <div>
-                <span className="text-gray-500 block text-[11px]">Recurring Rate After Day 14:</span>
+                <span className="text-gray-500 block text-[11px]">Selected Plan Rate:</span>
                 <strong className="text-gray-900 font-bold text-sm">
                   {authoritativePrice}
                 </strong>
               </div>
               <div>
                 <span className="text-gray-500 block text-[11px]">Due Today:</span>
-                <strong className="text-emerald-700 font-bold text-sm">
-                  $1.00 USD Verification
+                <strong className="text-blue-950 font-bold text-sm">
+                  {isCashfreeReady ? authoritativePrice : 'Unavailable'}
                 </strong>
               </div>
             </div>
 
+            <div className="flex items-center justify-between pt-2 border-t border-blue-200/70 text-[11px]">
+              <span className="text-gray-600 font-medium">Payment Currency:</span>
+              <div className="inline-flex rounded-lg bg-white border border-blue-200 p-0.5">
+                <button
+                  type="button"
+                  disabled={!isUsdSupported}
+                  title={!isUsdSupported ? 'USD is not enabled on this Cashfree merchant account yet' : undefined}
+                  onClick={() => {
+                    setCurrency('USD');
+                    setConsentAccepted(false);
+                    setCurrencyNotice(null);
+                    setErrorMessage(null);
+                  }}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-bold ${
+                    !isUsdSupported
+                      ? 'text-gray-400 cursor-not-allowed'
+                      : !isInr
+                        ? 'bg-blue-900 text-white cursor-pointer'
+                        : 'text-gray-600 hover:text-gray-900 cursor-pointer'
+                  }`}
+                >
+                  {isUsdSupported ? 'USD' : 'USD (Not Enabled)'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCurrency('INR');
+                    setConsentAccepted(false);
+                    setErrorMessage(null);
+                  }}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                    isInr ? 'bg-blue-900 text-white' : 'text-gray-600 hover:text-gray-900'
+                  }`}
+                >
+                  ₹ INR
+                </button>
+              </div>
+            </div>
+            {currencyNotice && (
+              <p className="text-[10px] text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2 py-1 font-medium">
+                {currencyNotice}
+              </p>
+            )}
+
             <div className="pt-2 border-t border-blue-200/70 space-y-1 text-xs text-gray-700 leading-relaxed">
               <div className="flex items-start gap-1.5 text-blue-950 font-bold">
-                <CheckCircle2 className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" />
-                <span>$1.00 USD subscription mandate authorization required.</span>
-              </div>
-              <p className="text-gray-600 pl-5 text-[11px]">
-                First full renewal ({authoritativePrice}) is scheduled on {futureBillingDate} unless cancelled.
-              </p>
-            </div>
-
-            {/* Supported Payment Methods Badges */}
-            <div className="pt-2 border-t border-blue-200/70 space-y-1.5">
-              <span className="text-[10px] font-bold text-blue-950 uppercase tracking-wider block">
-                Supported Method for USD Recurring Billing
-              </span>
-              <div className="flex items-center gap-2 bg-white px-2.5 py-1.5 rounded border border-blue-200/80 text-gray-800 font-medium text-[11px]">
-                <CreditCard className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                <span>International &amp; Domestic Cards (Visa, Mastercard, Amex)</span>
+                <CheckCircle2 className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>Verified server-side with Cashfree before activating your plan.</span>
               </div>
               <p className="text-[10px] text-gray-600 pt-0.5 font-medium">
-                {USD_RECURRING_CARD_DISCLOSURE}
+                {isInr ? INR_FIXED_PAYMENT_DISCLOSURE : USD_RECURRING_CARD_DISCLOSURE}
               </p>
             </div>
           </div>
 
+          {/* Phone input required by Cashfree */}
+          <div className="mb-4 text-xs">
+            <label htmlFor="billing-verify-phone" className="block font-semibold text-gray-700 mb-1">
+              Phone Number <span className="text-red-500">*</span>
+            </label>
+            <input
+              id="billing-verify-phone"
+              name="customerPhone"
+              type="tel"
+              inputMode="numeric"
+              autoComplete="tel"
+              value={customerPhone}
+              onChange={(e) => setCustomerPhone(e.target.value)}
+              placeholder="9876543210 (10–15 digits required by Cashfree)"
+              className="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-lg text-gray-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-900/20 focus:border-blue-900"
+            />
+          </div>
+
           {/* Unchecked Pre-Authorization Consent */}
           <div className="mb-4 p-3 bg-amber-50/70 border border-amber-200 rounded-xl">
-            <label className="flex items-start gap-2 text-[11px] text-gray-800 cursor-pointer select-none">
+            <label htmlFor="billing-verify-consent" className="flex items-start gap-2 text-[11px] text-gray-800 cursor-pointer select-none">
               <input
+                id="billing-verify-consent"
+                name="billingVerifyConsent"
                 type="checkbox"
                 checked={consentAccepted}
                 onChange={(e) => setConsentAccepted(e.target.checked)}
                 className="mt-0.5 rounded border-gray-300 text-blue-900 focus:ring-blue-900/20 cursor-pointer"
               />
               <span className="leading-relaxed">
-                I authorize Churnveda via Razorpay to charge $1.00 USD today and enable recurring Autopay for {authoritativePrice} starting {futureBillingDate} until I cancel.
+                {cashfreeStatus?.mode === 'production'
+                  ? `I authorize a live Cashfree payment of ${authoritativePrice} for ${authoritativePlan.name} (${billingPeriodLabel}) and understand I can cancel anytime in Billing Settings.`
+                  : `I confirm launching Cashfree ${modeLabel} checkout for ${authoritativePrice} (${authoritativePlan.name} · ${billingPeriodLabel}).`}
               </span>
             </label>
           </div>
-
-          {mandatePendingWarning && (
-            <div className="mb-4 p-3 bg-amber-50 border border-amber-300 rounded-xl space-y-2 text-xs text-amber-950">
-              <div className="flex items-start gap-2">
-                <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-                <span>{mandatePendingWarning}</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => onNavigate('billing')}
-                className="px-3 py-1.5 bg-blue-900 text-white rounded-lg text-[11px] font-bold cursor-pointer"
-              >
-                Go to Billing Settings to Retry Autopay
-              </button>
-            </div>
-          )}
 
           {errorMessage && (
             <div className="mb-4 p-3 bg-red-50 border border-red-200 rounded-xl flex items-start gap-2 text-xs text-red-700">
@@ -332,18 +349,18 @@ export const BillingVerifyView: React.FC<BillingVerifyViewProps> = ({
           {/* Action CTA */}
           <button
             type="button"
-            onClick={handleStartVerification}
-            disabled={isLoading || !consentAccepted}
+            onClick={handleStartCheckout}
+            disabled={isLoading || isCheckingStatus || !consentAccepted || !isCashfreeReady}
             className="w-full py-3 px-4 bg-blue-900 hover:bg-blue-800 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl text-xs font-bold shadow-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
           >
-            {isLoading ? (
+            {isLoading || isCheckingStatus ? (
               <>
-                <RefreshCw className="w-4 h-4 animate-spin" />
-                <span>Processing Razorpay Verification...</span>
+                <RefreshCw className="w-4 h-4 animate-spin" aria-hidden="true" />
+                <span>{isLoading ? 'Opening Cashfree Checkout...' : 'Checking Cashfree Status...'}</span>
               </>
             ) : (
               <>
-                <ShieldCheck className="w-4 h-4" />
+                {isInr ? <Smartphone className="w-4 h-4" /> : <CreditCard className="w-4 h-4" />}
                 <span>{ctaLabel}</span>
                 <ArrowRight className="w-4 h-4" />
               </>
@@ -352,7 +369,7 @@ export const BillingVerifyView: React.FC<BillingVerifyViewProps> = ({
 
           <div className="mt-2 text-[10px] text-center text-gray-500 font-medium flex items-center justify-center gap-1">
             <Lock className="w-3 h-3" />
-            <span>{USD_RECURRING_CARD_DISCLOSURE}</span>
+            <span>TLS 1.3 Encrypted Checkout via Cashfree Payment Gateway</span>
           </div>
 
           <div className="mt-4 pt-4 border-t border-gray-100 flex items-center justify-between text-xs text-gray-500">
@@ -360,7 +377,7 @@ export const BillingVerifyView: React.FC<BillingVerifyViewProps> = ({
             <button
               type="button"
               onClick={() => onNavigate('pricing')}
-              className="text-blue-900 hover:underline font-semibold"
+              className="text-blue-900 hover:underline font-semibold cursor-pointer"
             >
               Choose different plan
             </button>

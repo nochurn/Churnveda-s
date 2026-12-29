@@ -19,7 +19,7 @@ async function getFreePort(): Promise<number> {
   });
 }
 
-describe('Churnveda — Stripe & Razorpay Billing Integration Security & Sync Suite', () => {
+describe('Churnveda — Integrations Catalog, Tenant Crypto & Stripe Webhook Security Suite', () => {
   let serverProc: ChildProcess;
   let testPort: number;
   let testBaseUrl: string;
@@ -58,10 +58,13 @@ describe('Churnveda — Stripe & Razorpay Billing Integration Security & Sync Su
     let ready = false;
     while (Date.now() < deadline) {
       try {
-        const res = await fetch(`${testBaseUrl}/api/razorpay/config`);
+        const res = await fetch(`${testBaseUrl}/api/health`);
         if (res.ok) {
-          ready = true;
-          break;
+          const data = await res.json().catch(() => null);
+          if (data?.status === 'ok' && data?.dbReady === true) {
+            ready = true;
+            break;
+          }
         }
       } catch {}
       await new Promise((r) => setTimeout(r, 200));
@@ -87,7 +90,7 @@ describe('Churnveda — Stripe & Razorpay Billing Integration Security & Sync Su
     }
   });
 
-  test('1. Integrations catalog returns all 14 SaaS providers with honest disconnected/coming_soon states', async () => {
+  test('1. Integrations catalog returns all 13 active SaaS providers (Razorpay removed) with honest disconnected/coming_soon states', async () => {
     assert.ok(ownerToken, 'Owner token must be present');
     const res = await fetch(`${testBaseUrl}/api/integrations`, {
       headers: { Authorization: `Bearer ${ownerToken}` }
@@ -95,7 +98,7 @@ describe('Churnveda — Stripe & Razorpay Billing Integration Security & Sync Su
     assert.equal(res.status, 200);
     const list = await res.json();
     assert.ok(Array.isArray(list));
-    assert.equal(list.length, 14);
+    assert.equal(list.length, 13);
 
     const stripeItem = list.find((i: any) => i.id === 'stripe');
     const rzpItem = list.find((i: any) => i.id === 'razorpay');
@@ -104,13 +107,12 @@ describe('Churnveda — Stripe & Razorpay Billing Integration Security & Sync Su
     const posthogItem = list.find((i: any) => i.id === 'posthog');
 
     assert.ok(stripeItem, 'Stripe integration must be present');
-    assert.ok(rzpItem, 'Razorpay integration must be present');
+    assert.equal(rzpItem, undefined, 'Removed Razorpay integration must not appear in catalog');
     assert.ok(gmailItem, 'Gmail integration must be present');
     assert.ok(hubspotItem, 'HubSpot integration must be present');
     assert.ok(posthogItem, 'PostHog integration must be present');
 
     assert.equal(stripeItem.isConnected, false, 'Stripe must never show fake Connected status');
-    assert.equal(rzpItem.isConnected, false, 'Razorpay must never show fake Connected status');
     assert.equal(posthogItem.isConnected, false, 'PostHog must never show fake Connected status');
     assert.equal(hubspotItem.connectionType, 'coming_soon');
     assert.equal(hubspotItem.statusText, 'Coming Soon');
@@ -141,12 +143,12 @@ describe('Churnveda — Stripe & Razorpay Billing Integration Security & Sync Su
     const connectStripeBody = await connectStripeRes.json();
     assert.equal(connectStripeBody.code, 'STRIPE_PLATFORM_NOT_CONFIGURED');
 
-    const connectRzpBad = await fetch(`${testBaseUrl}/api/integrations/razorpay/connect`, {
+    const connectRzpRemoved = await fetch(`${testBaseUrl}/api/integrations/razorpay/connect`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerToken}` },
       body: JSON.stringify({ keyId: 'bad_format', keySecret: 'short' })
     });
-    assert.equal(connectRzpBad.status, 400);
+    assert.equal(connectRzpRemoved.status, 404, 'Removed Razorpay connect route must return 404');
   });
 
   test('3. Encrypted connector storage and tenant isolation (ws-A vs ws-B)', async () => {

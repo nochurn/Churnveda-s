@@ -331,7 +331,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                   Catch silent churn before customers cancel.
                 </h3>
                 <p className="text-xs text-gray-600 mt-1.5 leading-relaxed">
-                  Churnveda connects your Stripe or Razorpay billing and customer spreadsheets to spot failed payments,
+                  Churnveda connects your Stripe billing and customer spreadsheets to spot failed payments,
                   drop-offs in usage, and unresolved tickets—then drafts personalized recovery messages for your approval.
                 </p>
               </div>
@@ -339,7 +339,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
                 <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
                   <div className="font-bold text-slate-900">1. Connect or Import</div>
-                  <p className="text-[11px] text-slate-600 mt-0.5">Sync Stripe, Razorpay, or upload a customer CSV.</p>
+                  <p className="text-[11px] text-slate-600 mt-0.5">Sync Stripe or upload a customer CSV.</p>
                 </div>
                 <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
                   <div className="font-bold text-slate-900">2. Explain Risk</div>
@@ -410,12 +410,12 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                 </p>
               </div>
 
-              {/* Primary Option: Connect Stripe or Razorpay */}
+              {/* Primary Option: Connect Stripe */}
               <div className="border border-blue-200 rounded-xl p-4 bg-blue-50/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="space-y-1">
                   <div className="flex items-center gap-2 text-xs font-bold text-blue-950">
                     <Plug className="w-4 h-4 text-blue-800" />
-                    <span>Recommended: Connect Stripe or Razorpay</span>
+                    <span>Recommended: Connect Stripe</span>
                   </div>
                   <p className="text-[11px] text-blue-900">
                     Automatically sync customer subscriptions, MRR, failed charges, and upcoming renewals in under 2 minutes.
@@ -723,7 +723,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                   <TrendingDown className="w-7 h-7 text-slate-400 mx-auto" />
                   <h3 className="text-sm font-bold text-slate-900">No customers imported yet</h3>
                   <p className="text-xs text-slate-600">
-                    Connect Stripe, connect Razorpay, or upload a CSV in Integrations whenever you are ready.
+                    Connect Stripe or upload a CSV in Integrations whenever you are ready.
                   </p>
                 </div>
               )}

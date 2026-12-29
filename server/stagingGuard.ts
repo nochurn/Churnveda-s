@@ -25,6 +25,7 @@ export const KNOWN_PRODUCTION_RAZORPAY_PLAN_IDS = new Set<string>([
 ]);
 
 const PRODUCTION_APP_HOSTS = new Set<string>([
+  'churnveda-s-2.onrender.com',
   'churnveda.com',
   'www.churnveda.com',
   'app.churnveda.com',

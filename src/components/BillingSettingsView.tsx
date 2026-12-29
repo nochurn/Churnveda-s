@@ -23,15 +23,14 @@ import {
 } from 'lucide-react';
 import { UserProfile, PaymentMethod } from '../types';
 import { authService } from '../services/authService';
-import { apiService } from '../services/api';
+import { apiService, type CashfreeStatusResponse } from '../services/api';
+import { openCashfreeCheckout } from '../utils/cashfree';
 import {
   ONE_TIME_PAYMENT_DISCLOSURE,
+  PAYMENT_UNAVAILABLE_MESSAGE,
   RECURRING_MANDATE_DISCLOSURE,
-  USD_RECURRING_CARD_DISCLOSURE,
-  buildRazorpayOneTimeOptions,
-  buildRazorpaySubscriptionOptions,
-  getAuthoritativePlan
-} from '../services/razorpayConfig';
+  USD_RECURRING_CARD_DISCLOSURE
+} from '../config/billingDisclosures';
 import {
   TRIAL_CONFIG,
   EDITION_PRICING,
@@ -43,7 +42,6 @@ import {
   normalizePlanTier,
   PlanEdition
 } from '../config/pricing';
-import { ensureRazorpaySdk } from '../services/razorpaySdk';
 
 interface BillingSettingsViewProps {
   currentUser: UserProfile | null;
@@ -69,6 +67,13 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
   const [savedMethods, setSavedMethods] = useState<PaymentMethod[]>(currentUser?.paymentMethods || []);
   const [cancelReason, setCancelReason] = useState('');
   const [subscriptionDetails, setSubscriptionDetails] = useState<any>(null);
+  const [cashfreeStatus, setCashfreeStatus] = useState<CashfreeStatusResponse | null>(null);
+  const [showCashfreeModal, setShowCashfreeModal] = useState(false);
+  const [cashfreeTier, setCashfreeTier] = useState<'starter' | 'growth' | 'pro'>('starter');
+  const [cashfreeCycle, setCashfreeCycle] = useState<'monthly' | 'annual'>('monthly');
+  const [cashfreeCurrency, setCashfreeCurrency] = useState<'INR' | 'USD'>('INR');
+  const [cashfreePhone, setCashfreePhone] = useState('');
+  const [cashfreeConsent, setCashfreeConsent] = useState(false);
 
   // Normalized values (no fabricated billing state when unauthenticated)
   const userPlan = currentUser?.selectedPlan || currentUser?.plan?.toLowerCase() || '';
@@ -151,25 +156,25 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
         setIsLoadingMethods(true);
         setIsLoadingTransactions(true);
 
-        const [methodsRes, statusRes, txRes, detailsRes] = await Promise.allSettled([
+        const [methodsRes, txRes, detailsRes, cfRes] = await Promise.allSettled([
           apiService.fetchPaymentMethods(),
-          apiService.fetchInternationalBillingStatus(),
           apiService.fetchBillingTransactions(),
-          apiService.fetchSubscriptionDetails()
+          apiService.fetchSubscriptionDetails(),
+          apiService.getCashfreeStatus()
         ]);
 
         if (isMounted) {
           if (methodsRes.status === 'fulfilled' && methodsRes.value?.paymentMethods) {
             setSavedMethods(methodsRes.value.paymentMethods);
           }
-          if (statusRes.status === 'fulfilled' && statusRes.value) {
-            setInternationalStatus(statusRes.value);
-          }
           if (txRes.status === 'fulfilled' && txRes.value?.transactions) {
             setTransactions(txRes.value.transactions);
           }
           if (detailsRes.status === 'fulfilled' && detailsRes.value?.success) {
             setSubscriptionDetails(detailsRes.value);
+          }
+          if (cfRes.status === 'fulfilled' && cfRes.value?.success) {
+            setCashfreeStatus(cfRes.value);
           }
         }
       } catch (err) {
@@ -184,6 +189,52 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
     loadBillingData();
     return () => {
       isMounted = false;
+    };
+  }, [currentUser?.id]);
+
+  // Verify Cashfree order automatically when returning from hosted checkout (?cf_order_id=...)
+  useEffect(() => {
+    if (!currentUser || typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const cfOrderId = params.get('cf_order_id');
+    if (!cfOrderId) return;
+
+    let cancelled = false;
+    (async () => {
+      setIsProcessing(true);
+      try {
+        const res = await apiService.verifyCashfreeOrder(cfOrderId);
+        if (!cancelled && res.verified) {
+          await refreshSubscriptionDetails();
+          if (currentUser && onUpdateUser && res.tier) {
+            const updated = {
+              ...currentUser,
+              selectedPlan: res.tier,
+              billingCycle: res.billingCycle || billingCycle,
+              billingStatus: 'active' as const,
+              paymentStatus: 'paid' as const
+            };
+            authService.setCurrentUser(updated);
+            onUpdateUser(updated);
+          }
+          onShowToast(res.message || 'Payment verified via Cashfree!', 'success');
+        }
+      } catch (err: any) {
+        if (!cancelled) {
+          onShowToast(err?.message || 'Unable to verify Cashfree payment status.', 'error');
+        }
+      } finally {
+        if (!cancelled) {
+          setIsProcessing(false);
+          params.delete('cf_order_id');
+          const cleanSearch = params.toString();
+          window.history.replaceState({}, '', `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}`);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
     };
   }, [currentUser?.id]);
 
@@ -316,100 +367,28 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
         onShowToast(res?.error || 'Could not switch plan edition.', 'error');
       }
     } catch (err: any) {
-      onShowToast(err.message || 'Please complete Razorpay checkout at Standard pricing to upgrade editions.', 'error');
+      onShowToast(err.message || 'Unable to complete plan change right now.', 'error');
     } finally {
       setIsProcessing(false);
     }
   };
 
-  // Handle Retry / Setup Recurring Autopay Authorization without duplicating $1 charge
+  // Launch Cashfree checkout when user wants to activate or re-authorize billing
   const handleRetryAutopaySubmit = async () => {
     if (!retryConsentAccepted) {
-      onShowToast('Please accept the recurring Autopay authorization disclosure to proceed.', 'error');
+      onShowToast('Please accept the billing disclosure to proceed.', 'error');
       return;
     }
-    setIsProcessing(true);
-    try {
-      const retryRes = await apiService.retryMandateAuthorization({
-        tier: normTier,
-        billing_cycle: billingCycle,
-        planEdition: activeEdition,
-        consentAccepted: true
-      });
-      if (!retryRes.success || !retryRes.subscriptionId) {
-        throw new Error(retryRes.error || 'Failed to initialize recurring Autopay mandate.');
-      }
-
-      const sdkReady = await ensureRazorpaySdk();
-      if (!sdkReady || typeof (window as any).Razorpay === 'undefined') {
-        onShowToast('Razorpay Checkout SDK could not load. Please check your connection and try again.', 'error');
-        setIsProcessing(false);
-        return;
-      }
-
-      setShowRetryAutopayModal(false);
-      const options = buildRazorpaySubscriptionOptions({
-        keyId: retryRes.keyId,
-        subscriptionId: retryRes.subscriptionId,
-        planName: `${normTier.toUpperCase()} (${editionLabel})`,
-        description: retryRes.verification_fee_waived
-          ? `Authorize Recurring Card Autopay ($1 fee waived) — ${normTier.toUpperCase()}`
-          : `Authorize $1.00 USD Card & Recurring Autopay — ${normTier.toUpperCase()}`,
-        customerName: currentUser?.name || 'SaaS Founder',
-        customerEmail: currentUser?.email || 'founder@example.com',
-        cardOnly: true,
-        handler: async (response: any) => {
-          try {
-            const verifyRes = await apiService.verifyTrialPayment({
-              razorpay_subscription_id: response.razorpay_subscription_id,
-              razorpay_payment_id: response.razorpay_payment_id,
-              razorpay_signature: response.razorpay_signature
-            });
-            if (verifyRes.success) {
-              authService.updateSubscriptionState('trialing', normTier, {
-                planEdition: (verifyRes.plan_edition as PlanEdition) || activeEdition,
-                autopayStatus: verifyRes.autopay_status || (verifyRes.autopay_authorized ? 'authenticated' : 'pending'),
-                trialEndDate: verifyRes.trial_ends_at
-              });
-              await refreshSubscriptionDetails();
-              if (verifyRes.autopay_authorized) {
-                onShowToast('Recurring card Autopay mandate authorized!', 'success');
-              } else {
-                onShowToast(verifyRes.message || 'Verification processed; Autopay still pending authorization.', 'info');
-              }
-            } else {
-              onShowToast(verifyRes.error || 'Autopay verification failed.', 'error');
-            }
-          } catch (verErr: any) {
-            onShowToast(verErr?.message || 'Error verifying Autopay mandate.', 'error');
-          } finally {
-            setIsProcessing(false);
-            setRetryConsentAccepted(false);
-          }
-        },
-        onDismiss: () => {
-          setIsProcessing(false);
-          onShowToast('Autopay authorization cancelled before completion.', 'info');
-        }
-      });
-
-      const rzp = new (window as any).Razorpay(options);
-      rzp.on('payment.failed', (resp: any) => {
-        setIsProcessing(false);
-        onShowToast(resp?.error?.description || 'Card Autopay authorization failed or was declined.', 'error');
-      });
-      rzp.open();
-    } catch (err: any) {
-      setIsProcessing(false);
-      onShowToast(err.message || 'Failed to retry Autopay authorization.', 'error');
-    }
+    setShowRetryAutopayModal(false);
+    setIsProcessing(false);
+    openCashfreeDialog(normTier, billingCycle);
   };
 
   // Handle Cancel Trial / Subscription
   const handleConfirmCancelTrial = async () => {
     setIsProcessing(true);
     try {
-      const res = await apiService.cancelRazorpaySubscription().catch(() => apiService.cancelTrial());
+      const res = await apiService.cancelTrial();
       if (res.user) {
         authService.setCurrentUser(res.user);
         if (onUpdateUser) onUpdateUser(res.user);
@@ -428,184 +407,99 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
     }
   };
 
-  // Handle Pay / Subscribe with Razorpay (UPI, Cards, Netbanking, Wallets)
-  const handlePayWithRazorpay = async (targetPlan: string = 'growth', billingCycle: string = 'monthly') => {
+  // Launch Cashfree Payment Gateway checkout (fails gracefully when keys are not added yet)
+  const openCashfreeDialog = (targetPlan: string = normTier, targetBillingCycle: 'monthly' | 'annual' = billingCycle) => {
+    if (!cashfreeStatus?.configured) {
+      onShowToast(
+        'Cashfree checkout is ready. Add CASHFREE_APP_ID and CASHFREE_SECRET_KEY in Secrets to enable live payments.',
+        'info'
+      );
+      return;
+    }
+    setCashfreeTier(normalizePlanTier(targetPlan));
+    setCashfreeCycle(targetBillingCycle);
+    setCashfreeConsent(false);
+    setShowCashfreeModal(true);
+  };
+
+  const handleCashfreeCheckoutSubmit = async () => {
+    if (!cashfreeConsent) {
+      onShowToast('Please accept the billing disclosure before continuing.', 'error');
+      return;
+    }
+    const cleanPhone = cashfreePhone.replace(/\D/g, '');
+    if (cleanPhone.length < 10 || cleanPhone.length > 15) {
+      onShowToast('Please enter a valid 10–15 digit phone number for Cashfree checkout.', 'error');
+      return;
+    }
+
     setIsProcessing(true);
     try {
-      onShowToast('Initializing Razorpay secure checkout...', 'info');
+      const order = await apiService.createCashfreeOrder({
+        tier: cashfreeTier,
+        billingCycle: cashfreeCycle,
+        currency: cashfreeCurrency,
+        customerPhone: cleanPhone
+      });
+      setShowCashfreeModal(false);
 
-      const selectedCycle: 'monthly' | 'annual' = billingCycle === 'annual' ? 'annual' : 'monthly';
-      const normalizedTier = (targetPlan === 'starter' || targetPlan === 'pro' ? targetPlan : 'growth') as 'starter' | 'growth' | 'pro';
-      const customerName = currentUser?.name || 'SaaS Founder';
-      const customerEmail = currentUser?.email || 'founder@example.com';
+      const checkoutResult = await openCashfreeCheckout({
+        paymentSessionId: order.paymentSessionId,
+        mode: order.mode,
+        redirectTarget: '_modal'
+      });
 
-      const syncActivatedUser = async () => {
-        if (currentUser) {
+      if (checkoutResult?.error) {
+        onShowToast(checkoutResult.error.message || 'Cashfree checkout was cancelled or failed.', 'error');
+        return;
+      }
+
+      const verified = await apiService.verifyCashfreeOrder(order.orderId);
+      if (verified?.verified) {
+        await refreshSubscriptionDetails();
+        if (currentUser && onUpdateUser) {
           const updated = {
             ...currentUser,
-            selectedPlan: normalizedTier,
-            plan: (normalizedTier.charAt(0).toUpperCase() + normalizedTier.slice(1)) as any,
-            billingCycle: selectedCycle,
+            selectedPlan: cashfreeTier,
+            billingCycle: cashfreeCycle,
             billingStatus: 'active' as const,
             paymentStatus: 'paid' as const
           };
-          authService.setCurrentUser(updated as any);
-          if (onUpdateUser) onUpdateUser(updated as any);
+          authService.setCurrentUser(updated);
+          onUpdateUser(updated);
         }
-        try {
-          const txData = await apiService.fetchBillingTransactions();
-          if (txData.success && Array.isArray(txData.transactions)) {
-            setTransactions(txData.transactions);
-          }
-        } catch {
-          // Non-fatal ledger refresh
-        }
-      };
-
-      if (selectedCycle === 'annual') {
-        // Annual billing uses One-Time Order Checkout Flow
-        const orderRes = await apiService.createRazorpayOrder({
-          plan: normalizedTier,
-          billingCycle: 'annual',
-          customerName,
-          customerEmail,
-          planEdition: activeEdition,
-          isFoundingOffer: false
-        });
-
-        if (!orderRes.success) {
-          throw new Error(orderRes.error || 'Could not generate Razorpay order');
-        }
-
-        const sdkReady = await ensureRazorpaySdk();
-        if (!sdkReady || typeof (window as any).Razorpay === 'undefined') {
-          onShowToast('Razorpay Checkout SDK could not load. Please check your internet connection and try again.', 'error');
-          setIsProcessing(false);
-          return;
-        }
-
-        const orderCurrency = orderRes.currency || 'INR';
-        const authPlan = getAuthoritativePlan(normalizedTier, activeEdition);
-        const options = buildRazorpayOneTimeOptions({
-          keyId: orderRes.keyId,
-          orderId: orderRes.orderId,
-          amountCents: orderRes.amount,
-          amount: orderRes.amount,
-          currency: orderCurrency,
-          description: `${authPlan.name.toUpperCase()} (${editionLabel}) - Annual`,
-          customerName,
-          customerEmail,
-          handler: async (response: any) => {
-            try {
-              const verifyRes = await apiService.verifyRazorpayPayment({
-                razorpay_order_id: response.razorpay_order_id,
-                razorpay_payment_id: response.razorpay_payment_id,
-                razorpay_signature: response.razorpay_signature,
-                plan: normalizedTier,
-                billingCycle: 'annual',
-                amount: orderRes.amount,
-                currency: orderCurrency,
-                planEdition: activeEdition,
-                isFoundingOffer: false,
-                email: customerEmail
-              });
-
-              if (verifyRes.success) {
-                authService.updateSubscriptionState('active', normalizedTier, {
-                  planEdition: verifyRes.planEdition || activeEdition,
-                  autopayStatus: 'not_established'
-                });
-                onShowToast(`Annual Razorpay payment verified! Plan upgraded to ${normalizedTier.toUpperCase()} (${editionLabel}).`, 'success');
-                await syncActivatedUser();
-                await refreshSubscriptionDetails();
-              } else {
-                onShowToast(verifyRes.error || 'Razorpay signature verification failed.', 'error');
-              }
-            } catch (err: any) {
-              onShowToast('Verification error: ' + err.message, 'error');
-            } finally {
-              setIsProcessing(false);
-            }
-          },
-          onDismiss: () => {
-            setIsProcessing(false);
-          }
-        });
-
-        const rzpInstance = new (window as any).Razorpay(options);
-        rzpInstance.on('payment.failed', (resp: any) => {
-          setIsProcessing(false);
-          onShowToast(resp?.error?.description || 'Razorpay payment failed or was declined.', 'error');
-        });
-        rzpInstance.open();
-        return;
+        onShowToast(verified.message || 'Payment verified via Cashfree!', 'success');
+      } else {
+        onShowToast(verified?.error || 'Payment not completed yet.', 'info');
       }
-
-      // Monthly billing uses Recurring Subscription Card Mandate Flow
-      const subRes = await apiService.createRazorpaySubscription({
-        tier: normalizedTier,
-        billing_cycle: 'monthly',
-        planEdition: activeEdition,
-        consentAccepted: true
-      });
-
-      if (!subRes.success || !subRes.subscriptionId) {
-        throw new Error(subRes.error || 'Failed to initialize Razorpay subscription');
-      }
-
-      const sdkReady = await ensureRazorpaySdk();
-      if (!sdkReady || typeof (window as any).Razorpay === 'undefined') {
-        onShowToast('Razorpay Checkout SDK could not load. Please check your internet connection and try again.', 'error');
-        setIsProcessing(false);
-        return;
-      }
-
-      const options = buildRazorpaySubscriptionOptions({
-        keyId: subRes.keyId,
-        subscriptionId: subRes.subscriptionId,
-        planName: `${getAuthoritativePlan(normalizedTier, activeEdition).name.toUpperCase()} (${editionLabel})`,
-        customerName,
-        customerEmail,
-        cardOnly: true,
-        handler: async (response: any) => {
-          try {
-            const verifyRes = await apiService.verifyRazorpaySubscription({
-              razorpay_subscription_id: response.razorpay_subscription_id,
-              razorpay_payment_id: response.razorpay_payment_id,
-              razorpay_signature: response.razorpay_signature,
-              tier: normalizedTier,
-              billing_cycle: 'monthly',
-              planEdition: activeEdition,
-              email: customerEmail
-            });
-
-            if (verifyRes.success) {
-              onShowToast(`Monthly recurring card subscription verified for ${normalizedTier.toUpperCase()} (${editionLabel})!`, 'success');
-              await syncActivatedUser();
-              await refreshSubscriptionDetails();
-            } else {
-              onShowToast(verifyRes.error || 'Recurring subscription verification failed.', 'error');
-            }
-          } catch (err: any) {
-            onShowToast('Verification error: ' + err.message, 'error');
-          } finally {
-            setIsProcessing(false);
-          }
-        },
-        onDismiss: () => {
-          setIsProcessing(false);
-        }
-      });
-
-      const rzpInstance = new (window as any).Razorpay(options);
-      rzpInstance.on('payment.failed', (resp: any) => {
-        setIsProcessing(false);
-        onShowToast(resp?.error?.description || 'Subscription mandate authorization failed.', 'error');
-      });
-      rzpInstance.open();
     } catch (err: any) {
+      const rawMsg = String(err?.message || 'Unable to start Cashfree checkout.');
+      const isCurrencyDisabled =
+        err?.data?.code === 'CURRENCY_NOT_ENABLED' ||
+        /currency not enabled/i.test(rawMsg);
+      if (isCurrencyDisabled) {
+        setCashfreeCurrency('INR');
+        setCashfreeConsent(false);
+        setShowCashfreeModal(true);
+        setCashfreeStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                supportedCurrencies: Array.isArray(err?.data?.supportedCurrencies)
+                  ? err.data.supportedCurrencies
+                  : ['INR']
+              }
+            : prev
+        );
+        onShowToast(
+          'USD is not enabled on this Cashfree merchant account yet. Switched to INR — review the INR amount and confirm to continue.',
+          'info'
+        );
+        return;
+      }
+      onShowToast(rawMsg, 'error');
+    } finally {
       setIsProcessing(false);
-      onShowToast(err.message || 'Razorpay payment could not be initiated.', 'error');
     }
   };
 
@@ -754,7 +648,7 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
                   ? autopayAuthorized
                     ? `Your ${TRIAL_CONFIG.durationDays}-day free trial and recurring USD card Autopay mandate are authorized. Automatic billing ($${displayPlanPrice}${pricePeriodLabel}) starts on ${formattedTrialEnd} unless cancelled.`
                     : hasPaymentMethod
-                    ? `Your $1 verification payment was recorded, but recurring Autopay is currently ${String(rawAutopayStatus).replace(/_/g, ' ')}. Authorize recurring Autopay below only if you want automatic renewal after ${formattedTrialEnd}.`
+                    ? `A billing method is on file, and recurring status is currently ${String(rawAutopayStatus).replace(/_/g, ' ')}. You can pay or refresh your subscription via Cashfree below.`
                     : `No credit card is required to use your ${TRIAL_CONFIG.durationDays}-day free trial. You will never be charged automatically unless you explicitly activate a paid plan and authorize billing.`
                   : autopayAuthorized
                   ? 'Your subscription and recurring USD card Autopay mandate are active.'
@@ -799,7 +693,7 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
             </div>
             <p className="text-[11px] text-gray-500 mt-1">
               {autopayAuthorized
-                ? 'Recurring card mandate verified with Razorpay'
+                ? 'Recurring card mandate verified'
                 : subscriptionDetails?.autopay?.failureReason
                 ? `Reason: ${subscriptionDetails.autopay.failureReason}`
                 : 'Recurring card mandate not established yet'}
@@ -842,7 +736,9 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
             <p className="text-[11px] text-gray-500 mt-1">
               {autopayAuthorized
                 ? `Token: ${subscriptionDetails?.autopay?.tokenId || subscriptionDetails?.autopay?.mandateId || 'Verified'}`
-                : 'Authorize a card mandate via Razorpay Checkout'}
+                : cashfreeStatus?.configured
+                ? `Cashfree ${cashfreeStatus.mode === 'production' ? 'Live' : 'Sandbox'} ready for checkout`
+                : 'Awaiting Cashfree credentials'}
             </p>
           </div>
         </div>
@@ -868,9 +764,9 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
 
           <div className="bg-white border border-gray-200 rounded-xl p-4 space-y-2">
             <div className="flex items-center justify-between">
-              <span className="font-bold text-gray-900">Razorpay Autopay Mandate Details</span>
+              <span className="font-bold text-gray-900">Autopay Mandate Details</span>
               <span className="text-[10px] font-mono text-gray-500">
-                {subscriptionDetails?.subscription?.razorpay_subscription_id || currentUser?.razorpaySubscriptionId || 'No sub ID'}
+                {subscriptionDetails?.subscription?.razorpay_subscription_id || currentUser?.razorpaySubscriptionId || 'None'}
               </span>
             </div>
             <div className="grid grid-cols-2 gap-2 text-[11px] text-gray-600">
@@ -885,11 +781,11 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
                 type="button"
                 id="retry-autopay-btn"
                 disabled={isProcessing}
-                onClick={() => setShowRetryAutopayModal(true)}
+                onClick={() => openCashfreeDialog(normTier, billingCycle)}
                 className="w-full mt-1 py-2 px-3 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white rounded-lg text-[11px] font-bold transition-colors cursor-pointer flex items-center justify-center gap-1.5"
               >
                 <ShieldCheck className="w-3.5 h-3.5" />
-                <span>{hasPaymentMethod ? 'Retry Autopay Authorization ($1 Fee Waived)' : 'Authorize $1.00 USD Card & Autopay'}</span>
+                <span>{hasPaymentMethod ? 'Manage Billing via Cashfree' : 'Pay with Cashfree'}</span>
               </button>
             )}
           </div>
@@ -920,13 +816,17 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
 
             <button
               type="button"
-              id="billing-razorpay-btn"
-              onClick={() => handlePayWithRazorpay(normTier, 'monthly')}
+              id="billing-cashfree-btn"
+              onClick={() => openCashfreeDialog(normTier, billingCycle)}
               disabled={isProcessing}
-              className="px-4 py-2.5 bg-gradient-to-r from-blue-700 to-indigo-800 hover:from-blue-800 hover:to-indigo-900 text-white rounded-xl text-xs font-bold shadow-xs transition-all cursor-pointer flex items-center gap-2 border border-blue-900"
+              className="px-4 py-2.5 bg-gradient-to-r from-blue-700 to-indigo-800 hover:from-blue-800 hover:to-indigo-900 disabled:opacity-60 text-white rounded-xl text-xs font-bold shadow-xs transition-all cursor-pointer flex items-center gap-2 border border-blue-900"
             >
               <CreditCard className="w-4 h-4 text-cyan-300" />
-              <span>Authorize USD Card Subscription</span>
+              <span>
+                {cashfreeStatus?.configured
+                  ? `Pay with Cashfree (${cashfreeStatus.mode === 'production' ? 'Live' : 'Sandbox'})`
+                  : 'Pay with Cashfree (Awaiting Keys)'}
+              </span>
             </button>
           </div>
 
@@ -961,34 +861,34 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
 
           <button
             type="button"
-            onClick={() => handlePayWithRazorpay(normTier, 'monthly')}
+            onClick={() => openCashfreeDialog(normTier, 'monthly')}
             disabled={isProcessing}
             className="px-3 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-900 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
           >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Add via Razorpay Checkout</span>
+            <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Add Payment Method</span>
           </button>
         </div>
 
         {savedMethods.length === 0 && !currentUser?.cardLast4 ? (
           <div className="border border-dashed border-gray-200 rounded-xl p-8 text-center space-y-3 bg-gray-50/50">
             <div className="w-12 h-12 rounded-full bg-blue-100 text-blue-900 flex items-center justify-center mx-auto">
-              <CreditCard className="w-6 h-6" />
+              <CreditCard className="w-6 h-6" aria-hidden="true" />
             </div>
             <div>
               <div className="text-sm font-bold text-gray-900">No payment methods on file</div>
               <p className="text-xs text-gray-500 max-w-sm mx-auto mt-1">
-                Complete secure payment setup directly through Razorpay&apos;s PCI-DSS Level 1 Checkout (cards, UPI AutoPay, netbanking, or wallets). Churnveda never collects or stores raw card numbers or CVV codes.
+                Pay securely with UPI, Cards, Netbanking, or Wallets via Cashfree Payment Gateway. Churnveda never collects or stores raw card numbers or CVV codes.
               </p>
             </div>
             <button
               type="button"
-              onClick={() => handlePayWithRazorpay(normTier, 'monthly')}
+              onClick={() => openCashfreeDialog(normTier, 'monthly')}
               disabled={isProcessing}
               className="px-4 py-2 bg-blue-900 hover:bg-blue-800 disabled:opacity-50 text-white text-xs font-bold rounded-xl shadow-xs transition-colors inline-flex items-center gap-2 cursor-pointer"
             >
-              <Lock className="w-4 h-4" />
-              <span>{isProcessing ? 'Opening Razorpay...' : 'Set Up Payment via Razorpay'}</span>
+              <Lock className="w-4 h-4" aria-hidden="true" />
+              <span>{isProcessing ? 'Opening Cashfree...' : 'Pay with Cashfree'}</span>
             </button>
           </div>
         ) : (
@@ -1092,7 +992,7 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
               <span className="text-[11px] text-gray-500 font-medium">14-day trial available</span>
               <button
                 type="button"
-                onClick={() => handlePayWithRazorpay('growth', 'monthly')}
+                onClick={() => openCashfreeDialog('growth', 'monthly')}
                 disabled={isProcessing}
                 className="px-4 py-2 bg-blue-900 hover:bg-blue-800 text-white text-xs font-bold rounded-xl shadow-xs transition-colors cursor-pointer flex items-center gap-1.5"
               >
@@ -1137,7 +1037,7 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
               <span className="text-[11px] text-gray-500 font-medium">AES-256 &amp; TLS 1.3 encryption</span>
               <button
                 type="button"
-                onClick={() => handlePayWithRazorpay('pro', 'monthly')}
+                onClick={() => openCashfreeDialog('pro', 'monthly')}
                 disabled={isProcessing}
                 className="px-4 py-2 bg-white border border-gray-300 hover:bg-gray-50 text-gray-800 text-xs font-bold rounded-xl shadow-xs transition-colors cursor-pointer flex items-center gap-1.5"
               >
@@ -1181,7 +1081,7 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
                 )}
               </div>
               <p className="text-xs text-indigo-200/80 mt-0.5">
-                Transparent USD pricing via Razorpay Subscription Card Mandates (Visa, Mastercard, Amex).
+                Transparent USD and fixed INR pricing processed securely via Cashfree Payment Gateway.
               </p>
             </div>
           </div>
@@ -1233,7 +1133,7 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
             <thead className="bg-gray-50 text-gray-600 font-semibold uppercase text-[10px] tracking-wider">
               <tr>
                 <th className="py-3 px-4">Date & Time</th>
-                <th className="py-3 px-4">Razorpay Payment ID</th>
+                <th className="py-3 px-4">Payment Reference</th>
                 <th className="py-3 px-4">Subscription ID</th>
                 <th className="py-3 px-4">Currency & Amount</th>
                 <th className="py-3 px-4">Converted INR</th>
@@ -1284,7 +1184,7 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
               {transactions.length === 0 && (
                 <tr>
                   <td colSpan={7} className="py-6 px-4 text-center text-xs text-gray-500">
-                    No payment transactions recorded yet. Completed Razorpay payments and settlements will appear here automatically.
+                    No payment transactions recorded yet. Completed payments and settlements will appear here automatically once billing is active.
                   </td>
                 </tr>
               )}
@@ -1320,11 +1220,11 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
             <div className="p-6 space-y-4 text-xs">
               <div className="p-4 bg-blue-50 border border-blue-200 rounded-xl text-blue-950 space-y-2 leading-relaxed">
                 <div className="flex items-center gap-2 font-bold">
-                  <ShieldCheck className="w-4 h-4 text-blue-800 shrink-0" />
-                  <span>Hosted PCI-DSS Level 1 Checkout via Razorpay</span>
+                  <ShieldCheck className="w-4 h-4 text-blue-800 shrink-0" aria-hidden="true" />
+                  <span>Hosted Checkout via Cashfree Payment Gateway</span>
                 </div>
                 <p>
-                  For your security, Churnveda never collects raw card numbers, expiry dates, or CVC codes on our servers. All cards, UPI AutoPay mandates, netbanking, and wallets are tokenized directly inside Razorpay&apos;s hosted checkout window.
+                  For your security, Churnveda never collects raw card numbers, expiry dates, or CVC codes on our servers. Continue to Cashfree hosted checkout to complete your payment.
                 </p>
               </div>
 
@@ -1345,12 +1245,12 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
                   disabled={isProcessing}
                   onClick={() => {
                     setShowAddCardModal(false);
-                    void handlePayWithRazorpay(normTier, 'monthly');
+                    openCashfreeDialog(normTier, 'monthly');
                   }}
                   className="px-5 py-2.5 bg-blue-900 hover:bg-blue-800 disabled:opacity-50 text-white font-bold rounded-xl shadow-xs transition-colors cursor-pointer flex items-center gap-2"
                 >
-                  <Lock className="w-3.5 h-3.5" />
-                  <span>{isProcessing ? 'Opening Checkout...' : 'Continue to Razorpay Checkout'}</span>
+                  <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>{isProcessing ? 'Opening Cashfree...' : 'Continue to Cashfree Checkout'}</span>
                 </button>
               </div>
             </div>
@@ -1364,11 +1264,12 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
           <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-gray-200 p-6 space-y-4 text-xs">
             <div className="flex items-center justify-between border-b border-gray-100 pb-3">
               <div className="flex items-center gap-2">
-                <ShieldCheck className="w-5 h-5 text-blue-900" />
-                <h4 className="text-sm font-bold text-gray-900">Authorize Recurring USD Card Autopay</h4>
+                <ShieldCheck className="w-5 h-5 text-blue-900" aria-hidden="true" />
+                <h4 className="text-sm font-bold text-gray-900">Complete Payment via Cashfree</h4>
               </div>
               <button
                 type="button"
+                aria-label="Close autopay dialog"
                 onClick={() => setShowRetryAutopayModal(false)}
                 className="text-gray-400 hover:text-gray-700 font-bold"
               >
@@ -1378,23 +1279,25 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
 
             <div className="p-3 bg-blue-50 border border-blue-200 rounded-xl text-blue-950 space-y-1.5 leading-relaxed">
               <div><strong>Plan:</strong> {currentPlanPricing.displayName} ({editionLabel})</div>
-              <div><strong>Recurring Rate:</strong> ${displayPlanPrice}{pricePeriodLabel} (USD)</div>
+              <div><strong>Plan Rate:</strong> ${displayPlanPrice}{pricePeriodLabel} (USD)</div>
               <div>
-                <strong>Today&apos;s Verification Fee:</strong>{' '}
-                {hasPaymentMethod ? '$0.00 USD ($1 verification waived — already paid)' : '$1.00 USD refundable verification'}
+                <strong>Provider:</strong>{' '}
+                Cashfree Payment Gateway ({cashfreeStatus?.mode === 'production' ? 'Live' : 'Sandbox'})
               </div>
-              <div><strong>First Scheduled Renewal:</strong> {formattedTrialEnd}</div>
+              <div><strong>Trial End Reference:</strong> {formattedTrialEnd}</div>
             </div>
 
-            <label className="flex items-start gap-2 text-[11px] text-gray-800 bg-amber-50 border border-amber-200 rounded-xl p-3 cursor-pointer select-none">
+            <label htmlFor="billing-retry-consent" className="flex items-start gap-2 text-[11px] text-gray-800 bg-amber-50 border border-amber-200 rounded-xl p-3 cursor-pointer select-none">
               <input
+                id="billing-retry-consent"
+                name="retryConsent"
                 type="checkbox"
                 checked={retryConsentAccepted}
                 onChange={(e) => setRetryConsentAccepted(e.target.checked)}
                 className="mt-0.5 rounded border-gray-300 text-blue-900 cursor-pointer"
               />
               <span>
-                I explicitly authorize Churnveda via Razorpay to establish recurring card Autopay for ${displayPlanPrice}{pricePeriodLabel} ({billingCycle}) starting {formattedTrialEnd} until cancelled.
+                I confirm continuing to Cashfree checkout to activate or update billing for {currentPlanPricing.displayName}.
               </span>
             </label>
 
@@ -1412,7 +1315,152 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
                 onClick={handleRetryAutopaySubmit}
                 className="px-4 py-2 bg-blue-900 hover:bg-blue-800 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold rounded-xl cursor-pointer"
               >
-                {isProcessing ? 'Opening Razorpay...' : 'Authorize Card Autopay'}
+                {isProcessing ? 'Opening Cashfree...' : 'Continue to Cashfree'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Cashfree Checkout Modal */}
+      {showCashfreeModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-gray-200 p-6 space-y-4 text-xs">
+            <div className="flex items-center justify-between border-b border-gray-100 pb-3">
+              <div className="flex items-center gap-2">
+                <CreditCard className="w-5 h-5 text-blue-900" aria-hidden="true" />
+                <h4 className="text-sm font-bold text-gray-900">
+                  Cashfree Checkout ({cashfreeStatus?.mode === 'production' ? 'Live' : 'Sandbox'})
+                </h4>
+              </div>
+              <button
+                type="button"
+                aria-label="Close Cashfree checkout dialog"
+                onClick={() => setShowCashfreeModal(false)}
+                className="text-gray-400 hover:text-gray-700 font-bold"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="cf-tier-select" className="block font-semibold text-gray-700 mb-1">Plan</label>
+                <select
+                  id="cf-tier-select"
+                  name="cashfreeTier"
+                  value={cashfreeTier}
+                  onChange={(e) => setCashfreeTier(normalizePlanTier(e.target.value))}
+                  className="w-full px-3 py-2 border border-gray-300 rounded-xl bg-white text-gray-900"
+                >
+                  <option value="starter">Starter</option>
+                  <option value="growth">Growth</option>
+                  <option value="pro">Enterprise</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="cf-cycle-select" className="block font-semibold text-gray-700 mb-1">Billing Cycle</label>
+                <select
+                  id="cf-cycle-select"
+                  name="cashfreeCycle"
+                  value={cashfreeCycle}
+                  onChange={(e) => setCashfreeCycle(e.target.value === 'annual' ? 'annual' : 'monthly')}
+                  className="w-full px-3 py-2 border border-gray-300 rounded-xl bg-white text-gray-900"
+                >
+                  <option value="monthly">Monthly</option>
+                  <option value="annual">Annual (Save ~16%)</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="cf-currency-select" className="block font-semibold text-gray-700 mb-1">Currency</label>
+                <select
+                  id="cf-currency-select"
+                  name="cashfreeCurrency"
+                  value={cashfreeCurrency}
+                  onChange={(e) => {
+                    const next = e.target.value === 'USD' ? 'USD' : 'INR';
+                    setCashfreeCurrency(next);
+                    setCashfreeConsent(false);
+                  }}
+                  className="w-full px-3 py-2 border border-gray-300 rounded-xl bg-white text-gray-900"
+                >
+                  <option value="INR">INR (UPI / Cards / NetBanking)</option>
+                  <option
+                    value="USD"
+                    disabled={Boolean(cashfreeStatus && !cashfreeStatus.supportedCurrencies.includes('USD'))}
+                  >
+                    {cashfreeStatus && !cashfreeStatus.supportedCurrencies.includes('USD')
+                      ? 'USD (Not Enabled on Cashfree)'
+                      : 'USD (International Cards)'}
+                  </option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="cf-phone-input" className="block font-semibold text-gray-700 mb-1">Phone Number</label>
+                <input
+                  id="cf-phone-input"
+                  name="customerPhone"
+                  type="tel"
+                  inputMode="numeric"
+                  placeholder="9876543210"
+                  value={cashfreePhone}
+                  onChange={(e) => setCashfreePhone(e.target.value)}
+                  className="w-full px-3 py-2 border border-gray-300 rounded-xl text-gray-900"
+                />
+              </div>
+            </div>
+
+            {(() => {
+              const p = getPlanPricing(cashfreeTier, 'standard');
+              const amountLabel =
+                cashfreeCurrency === 'INR'
+                  ? cashfreeCycle === 'annual'
+                    ? p.annual.formattedInr
+                    : p.monthly.formattedInr
+                  : cashfreeCycle === 'annual'
+                  ? p.annual.formatted
+                  : p.monthly.formatted;
+              return (
+                <div className="p-3 bg-blue-50 border border-blue-200 rounded-xl text-blue-950 flex items-center justify-between">
+                  <span className="font-semibold">Authoritative Amount</span>
+                  <span className="text-sm font-black">{amountLabel}</span>
+                </div>
+              );
+            })()}
+
+            <label htmlFor="cf-consent-checkbox" className="flex items-start gap-2 text-[11px] text-gray-800 bg-gray-50 border border-gray-200 rounded-xl p-3 cursor-pointer select-none">
+              <input
+                id="cf-consent-checkbox"
+                name="cashfreeConsent"
+                type="checkbox"
+                checked={cashfreeConsent}
+                onChange={(e) => setCashfreeConsent(e.target.checked)}
+                className="mt-0.5 rounded border-gray-300 text-blue-900 cursor-pointer"
+              />
+              <span>
+                I confirm this payment will be processed securely through Cashfree hosted checkout. Churnveda never sees or stores card numbers, UPI PINs, or CVV codes.
+              </span>
+            </label>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-gray-100">
+              <button
+                type="button"
+                onClick={() => setShowCashfreeModal(false)}
+                className="px-4 py-2 border border-gray-300 rounded-xl text-gray-700 font-semibold hover:bg-gray-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                id="cf-confirm-checkout-btn"
+                disabled={isProcessing || !cashfreeConsent}
+                onClick={handleCashfreeCheckoutSubmit}
+                className="px-4 py-2 bg-blue-900 hover:bg-blue-800 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold rounded-xl cursor-pointer"
+              >
+                {isProcessing ? 'Opening Cashfree...' : 'Proceed to Cashfree'}
               </button>
             </div>
           </div>

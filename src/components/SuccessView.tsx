@@ -64,7 +64,7 @@ export const SuccessView: React.FC<SuccessViewProps> = ({
             Welcome to Churnveda!
           </h1>
           <p className="text-sm text-gray-600 mt-2 max-w-md mx-auto leading-relaxed">
-            Your subscription has been activated successfully via Razorpay. Your account is fully configured and ready.
+            Your subscription has been activated successfully. Your account is fully configured and ready.
           </p>
 
           {/* Transaction & Session Receipt Card */}
@@ -100,7 +100,7 @@ export const SuccessView: React.FC<SuccessViewProps> = ({
 
             {sessionId && (
               <div className="flex items-center justify-between">
-                <span className="text-gray-500 font-medium">Razorpay Subscription / Payment ID</span>
+                <span className="text-gray-500 font-medium">Subscription / Payment Reference</span>
                 <span className="font-mono text-[11px] text-gray-700 bg-white px-2 py-0.5 rounded border border-gray-200">
                   {sessionId}
                 </span>

@@ -56,9 +56,8 @@ async function waitForServerReady(timeoutMs = 25000): Promise<void> {
       const res = await fetch(`${baseUrl}/api/health`);
       if (res.ok) {
         const data = await res.json();
-        if (data?.status === 'ok') {
-          const cfgRes = await fetch(`${baseUrl}/api/razorpay/config`);
-          if (cfgRes.ok) return;
+        if (data?.status === 'ok' && data?.dbReady === true) {
+          return;
         }
       }
     } catch {

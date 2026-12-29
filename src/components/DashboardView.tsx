@@ -166,11 +166,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </span>
               </div>
               <h2 className="text-base sm:text-lg font-bold text-amber-950 leading-snug">
-                Complete $1.00 Verification to Start Your 14-Day Free Trial
+                Activate Your Plan Anytime with Cashfree Checkout
               </h2>
               <p className="text-xs text-amber-800 leading-relaxed max-w-2xl">
-                A $1.00 refundable/authorization charge verifies your payment method and prevents fraudulent signups. 
-                <strong> You will not be billed the full plan price until day 14.</strong>
+                No credit card is required to explore your 14-day free trial. When you are ready to subscribe, complete secure checkout via Cashfree Payment Gateway.
+                <strong> You will not be billed until you confirm payment.</strong>
               </p>
             </div>
 
@@ -181,8 +181,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 onClick={() => setVerificationModalOpen(true)}
                 className="px-4 py-2.5 bg-[#1E3A8A] hover:bg-blue-800 text-white rounded-xl text-xs font-bold shadow-sm transition-colors cursor-pointer flex items-center gap-1.5"
               >
-                <CreditCard className="w-4 h-4 text-emerald-300" />
-                <span>Verify Card with $1 & Activate Trial</span>
+                <CreditCard className="w-4 h-4 text-emerald-300" aria-hidden="true" />
+                <span>Activate with Cashfree</span>
               </button>
 
               <button
@@ -382,17 +382,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div className="space-y-1.5 max-w-xl">
             <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/30 text-emerald-300 text-xs font-semibold">
               <TrendingUp className="w-3.5 h-3.5 text-emerald-400" />
-              Verified SaaS Retention ROI
+              {savedMrr > 0 ? 'Logged Saved MRR (Team Confirmed)' : 'Scenario Estimate (Not Actual Saved Revenue)'}
             </div>
             <h3 className="text-2xl font-black tracking-tight text-white font-mono tabular-nums">
               {savedMrr > 0
                 ? `${formatCurrency(savedMrr)} MRR saved this month · ${roiMultiplier}x ROI`
-                : `${formatCurrency(projectedRoi.estimatedRecoveredMrr)} Projected Recoverable MRR · ${projectedRoi.multiplier}x ROI`}
+                : `${formatCurrency(projectedRoi.estimatedRecoveredMrr)} Estimated Recoverable MRR · ${projectedRoi.multiplier}x Scenario`}
             </h3>
             <p className="text-xs text-blue-200 leading-relaxed">
               {savedMrr > 0
-                ? `Realized value from ${savedCustomers.length} saved customer account${savedCustomers.length > 1 ? 's' : ''} against your ${formatCurrency(subscriptionCost)}/mo subscription. Net ARR protected: ${formatCurrency(savedMrr * 12)} / yr.`
-                : `Based on saving 20% of high-risk & 10% of medium-risk accounts from your active portfolio. Net projected gain: ${formatCurrency(projectedRoi.annualNetGain)} / yr.`}
+                ? `Logged from ${savedCustomers.length} customer account${savedCustomers.length > 1 ? 's' : ''} marked recovered against your ${formatCurrency(subscriptionCost)}/mo subscription. Annualized run-rate: ${formatCurrency(savedMrr * 12)} / yr.`
+                : `Illustrative scenario assuming 20% recovery of high-risk & 10% of medium-risk accounts — not actual saved revenue.`}
             </p>
           </div>
 
@@ -430,7 +430,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <span className="text-xs font-semibold text-red-900 font-mono tabular-nums">{formatCurrency(topCritical.mrr)} MRR</span>
               </div>
               <p className="text-xs text-red-800 mt-0.5">
-                {topCritical.topFactors?.[0]?.factor || topCritical.risk_reason || 'Inactivity or risk indicators flagged.'} Churn probability in 30 days: <strong>{topCritical.churnProbability?.day30 ?? Math.round((topCritical.riskScore || 50) * 0.8)}%</strong>.
+                {topCritical.topFactors?.[0]?.factor || topCritical.risk_reason || 'Inactivity or risk indicators flagged.'} Heuristic risk index: <strong>{topCritical.risk_score ?? topCritical.riskScore}/100</strong>{topCritical.riskConfidence ? ` (${topCritical.riskConfidence} confidence)` : ''}.
               </p>
             </div>
           </div>

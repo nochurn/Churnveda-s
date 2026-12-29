@@ -24,6 +24,7 @@ export interface ResolvedFrontendFirebaseSettings {
 }
 
 const PRODUCTION_APP_HOSTS = new Set([
+  'churnveda-s-2.onrender.com',
   'churnveda.com',
   'www.churnveda.com',
   'app.churnveda.com',

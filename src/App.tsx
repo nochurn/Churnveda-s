@@ -1,51 +1,54 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, Suspense } from 'react';
+import { lazyWithRetry } from './utils/lazyWithRetry';
 import { useCustomerStore } from './context/CustomerContext';
 import { Navbar } from './components/Navbar';
 import { Sidebar } from './components/Sidebar';
 import { Footer } from './components/Footer';
-import { HomeDashboardView } from './components/HomeDashboardView';
-import { AiEmployeeView } from './components/AiEmployeeView';
-import { MessagesView } from './components/MessagesView';
-import { ReportsView } from './components/ReportsView';
-import { SettingsView } from './components/SettingsView';
-import { DashboardView } from './components/DashboardView';
-import { CustomerTableView } from './components/CustomerTableView';
-import { RetentionPlaybooksView } from './components/RetentionPlaybooksView';
-import { DataIntegrationView } from './components/DataIntegrationView';
-import { UsageIntelligenceView } from './components/UsageIntelligenceView';
-import { AnalyticsView } from './components/AnalyticsView';
-import { RoiCalculatorView } from './components/RoiCalculatorView';
-import { DailyAlertsView } from './components/DailyAlertsView';
-import { PricingView } from './components/PricingView';
-import { SecurityView } from './components/SecurityView';
-import { AdminPanelView } from './components/AdminPanelView';
-import { BillingSettingsView } from './components/BillingSettingsView';
-import { CustomerDetailModal } from './components/CustomerDetailModal';
-import { SuccessView } from './components/SuccessView';
-import { ActionQueueView } from './components/ActionQueueView';
-import { ClosedLoopLearningView } from './components/ClosedLoopLearningView';
-import { RoadmapMetricsView } from './components/RoadmapMetricsView';
-import { OnboardingModal } from './components/OnboardingModal';
-import { NotFoundView } from './components/NotFoundView';
+import { LandingPageView } from './components/LandingPageView';
 import { ChurnReasonType, Top5CustomerPriority, RetentionMessage } from './types';
 import { aiEmployeeService } from './services/aiEmployeeService';
 import { identifyTop5Priorities } from './utils/aiEmployeeEngine';
 import { isCriticalRiskScore, isHighRiskScore, isMediumRiskScore, isLowRiskScore } from './config/riskThresholds';
 import { getPlanLimits, normalizePlanTier } from './config/pricing';
 
-// Auth Components
-import { LoginView } from './components/auth/LoginView';
-import { SignupView } from './components/auth/SignupView';
-import { TwoFactorPromptView } from './components/auth/TwoFactorPromptView';
-import { ForgotPasswordView } from './components/auth/ForgotPasswordView';
-import { ResetPasswordView } from './components/auth/ResetPasswordView';
-import { BillingVerifyView } from './components/BillingVerifyView';
+// Lazy-loaded core app views with retry recovery for transient restarts / stale module URLs
+const HomeDashboardView = lazyWithRetry(() => import('./components/HomeDashboardView').then(m => ({ default: m.HomeDashboardView })));
+const AiEmployeeView = lazyWithRetry(() => import('./components/AiEmployeeView').then(m => ({ default: m.AiEmployeeView })));
+const MessagesView = lazyWithRetry(() => import('./components/MessagesView').then(m => ({ default: m.MessagesView })));
+const ReportsView = lazyWithRetry(() => import('./components/ReportsView').then(m => ({ default: m.ReportsView })));
+const SettingsView = lazyWithRetry(() => import('./components/SettingsView').then(m => ({ default: m.SettingsView })));
+const DashboardView = lazyWithRetry(() => import('./components/DashboardView').then(m => ({ default: m.DashboardView })));
+const CustomerTableView = lazyWithRetry(() => import('./components/CustomerTableView').then(m => ({ default: m.CustomerTableView })));
+const RetentionPlaybooksView = lazyWithRetry(() => import('./components/RetentionPlaybooksView').then(m => ({ default: m.RetentionPlaybooksView })));
+const DataIntegrationView = lazyWithRetry(() => import('./components/DataIntegrationView').then(m => ({ default: m.DataIntegrationView })));
+const UsageIntelligenceView = lazyWithRetry(() => import('./components/UsageIntelligenceView').then(m => ({ default: m.UsageIntelligenceView })));
+const AnalyticsView = lazyWithRetry(() => import('./components/AnalyticsView').then(m => ({ default: m.AnalyticsView })));
+const RoiCalculatorView = lazyWithRetry(() => import('./components/RoiCalculatorView').then(m => ({ default: m.RoiCalculatorView })));
+const DailyAlertsView = lazyWithRetry(() => import('./components/DailyAlertsView').then(m => ({ default: m.DailyAlertsView })));
+const PricingView = lazyWithRetry(() => import('./components/PricingView').then(m => ({ default: m.PricingView })));
+const SecurityView = lazyWithRetry(() => import('./components/SecurityView').then(m => ({ default: m.SecurityView })));
+const AdminPanelView = lazyWithRetry(() => import('./components/AdminPanelView').then(m => ({ default: m.AdminPanelView })));
+const EarlyAccessFeedbackView = lazyWithRetry(() => import('./components/EarlyAccessFeedbackView').then(m => ({ default: m.EarlyAccessFeedbackView })));
+const BillingSettingsView = lazyWithRetry(() => import('./components/BillingSettingsView').then(m => ({ default: m.BillingSettingsView })));
+const CustomerDetailModal = lazyWithRetry(() => import('./components/CustomerDetailModal').then(m => ({ default: m.CustomerDetailModal })));
+const SuccessView = lazyWithRetry(() => import('./components/SuccessView').then(m => ({ default: m.SuccessView })));
+const ActionQueueView = lazyWithRetry(() => import('./components/ActionQueueView').then(m => ({ default: m.ActionQueueView })));
+const OnboardingModal = lazyWithRetry(() => import('./components/OnboardingModal').then(m => ({ default: m.OnboardingModal })));
+const NotFoundView = lazyWithRetry(() => import('./components/NotFoundView').then(m => ({ default: m.NotFoundView })));
 
-// Legal & Security Pages
-import { SecurityTermsView } from './components/legal/SecurityTermsView';
-import { PrivacyPolicyView } from './components/legal/PrivacyPolicyView';
-import { LegalPagesView } from './components/legal/LegalPagesView';
-import { CookieConsentBanner } from './components/legal/CookieConsentBanner';
+// Auth Components (lazy)
+const LoginView = lazyWithRetry(() => import('./components/auth/LoginView').then(m => ({ default: m.LoginView })));
+const SignupView = lazyWithRetry(() => import('./components/auth/SignupView').then(m => ({ default: m.SignupView })));
+const TwoFactorPromptView = lazyWithRetry(() => import('./components/auth/TwoFactorPromptView').then(m => ({ default: m.TwoFactorPromptView })));
+const ForgotPasswordView = lazyWithRetry(() => import('./components/auth/ForgotPasswordView').then(m => ({ default: m.ForgotPasswordView })));
+const ResetPasswordView = lazyWithRetry(() => import('./components/auth/ResetPasswordView').then(m => ({ default: m.ResetPasswordView })));
+const BillingVerifyView = lazyWithRetry(() => import('./components/BillingVerifyView').then(m => ({ default: m.BillingVerifyView })));
+
+// Legal & Security Pages (lazy)
+const SecurityTermsView = lazyWithRetry(() => import('./components/legal/SecurityTermsView').then(m => ({ default: m.SecurityTermsView })));
+const PrivacyPolicyView = lazyWithRetry(() => import('./components/legal/PrivacyPolicyView').then(m => ({ default: m.PrivacyPolicyView })));
+const LegalPagesView = lazyWithRetry(() => import('./components/legal/LegalPagesView').then(m => ({ default: m.LegalPagesView })));
+const CookieConsentBanner = lazyWithRetry(() => import('./components/legal/CookieConsentBanner').then(m => ({ default: m.CookieConsentBanner })));
 
 import { apiService } from './services/api';
 import { authService } from './services/authService';
@@ -56,6 +59,12 @@ import { Sparkles, CheckCircle2, AlertCircle, RefreshCw, UploadCloud } from 'luc
 // Route metadata resolver for document.title, description, and indexing boundaries
 function getRouteMetadata(view: string): { title: string; description: string; isPrivate: boolean } {
   switch (view) {
+    case 'landing':
+      return {
+        title: 'Churnveda – Human-Approved SaaS Churn Retention',
+        description: 'Detect B2B SaaS churn warning signs early, understand why each account looks at risk, and approve Email or WhatsApp retention outreach.',
+        isPrivate: false
+      };
     case 'home':
     case 'dashboard':
       return {
@@ -127,6 +136,12 @@ function getRouteMetadata(view: string): { title: string; description: string; i
       return {
         title: 'Customer Usage Intelligence | Churnveda',
         description: 'Feature adoption, customer engagement trends, declining workflows, and website UX friction signals.',
+        isPrivate: true
+      };
+    case 'feedback':
+      return {
+        title: 'Early Access Feedback & Collaboration | Churnveda',
+        description: 'Capture customer statements, validate problems, and track improvements through release and follow-up.',
         isPrivate: true
       };
     case 'pricing':
@@ -438,6 +453,17 @@ export default function App() {
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [stripeCallbackError, setStripeCallbackError] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<{ text: string; type: 'success' | 'info' | 'error' } | null>(null);
+  const [serverStatus, setServerStatus] = useState<{ state: 'ready' | 'waking' | 'unavailable'; detail?: string }>({ state: 'ready' });
+
+  useEffect(() => {
+    const onServerStatus = (event: Event) => {
+      const detail = (event as CustomEvent<{ status?: 'ready' | 'waking' | 'unavailable'; detail?: string }>).detail;
+      if (!detail?.status) return;
+      setServerStatus({ state: detail.status, detail: detail.detail });
+    };
+    window.addEventListener('churnveda:server-status', onServerStatus as EventListener);
+    return () => window.removeEventListener('churnveda:server-status', onServerStatus as EventListener);
+  }, []);
 
   const showToast = useCallback((text: string, type: 'success' | 'info' | 'error' = 'success') => {
     setToastMessage({ text, type });
@@ -562,8 +588,28 @@ export default function App() {
     } catch (e) {
       // Ignored in sandboxed iframes
     }
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
   }, []);
+
+  // Deterministic scroll restoration across route transitions and back/forward navigation
+  useEffect(() => {
+    if ('scrollRestoration' in window.history) {
+      window.history.scrollRestoration = 'manual';
+    }
+    return () => {
+      if ('scrollRestoration' in window.history) {
+        window.history.scrollRestoration = 'auto';
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+    const mainContainer = document.querySelector('main');
+    if (mainContainer) {
+      mainContainer.scrollTop = 0;
+    }
+  }, [activeView]);
 
   // Handle URL hash changes from browser back/forward
   useEffect(() => {
@@ -591,6 +637,7 @@ export default function App() {
 
   // Public views that do not require an active authenticated subscription
   const PUBLIC_VIEWS = new Set([
+    'landing',
     'login',
     'signup',
     '2fa-prompt',
@@ -618,6 +665,11 @@ export default function App() {
   // Route protection and post-auth redirect enforcement
   useEffect(() => {
     if (!authInitialized) return;
+
+    // Logged-out visitors on / (home) see the public marketing landing page directly (no redirect to /login)
+    if (!currentUser && (activeView === 'home' || activeView === 'landing')) {
+      return;
+    }
 
     const isPublic = PUBLIC_VIEWS.has(activeView);
 
@@ -1049,23 +1101,72 @@ export default function App() {
     'security-settings',
     'integrations',
     'usage-intelligence',
+    'feedback',
     'admin'
   ].includes(activeView);
 
-  // Loading state guard: prevent brief flash of protected data while checking session
-  if (!authInitialized) {
+  // Logged-out visitors on / or #landing render the public marketing homepage immediately
+  const isPublicLandingView = !currentUser && (activeView === 'home' || activeView === 'landing');
+
+  // Loading state guard: never block public routes or landing page behind auth spinner
+  if (!authInitialized && !PUBLIC_VIEWS.has(activeView) && activeView !== 'home') {
     return (
       <div className="min-h-screen bg-gray-50 flex flex-col items-center justify-center p-4">
         <div className="flex flex-col items-center gap-3">
           <div className="w-9 h-9 border-3 border-blue-900 border-t-transparent rounded-full animate-spin" />
-          <p className="text-xs font-semibold text-gray-600">Verifying session...</p>
+          <p className="text-xs font-semibold text-gray-600">Loading workspace...</p>
         </div>
       </div>
     );
   }
 
+  const routeFallback = (
+    <div className="flex items-center justify-center py-20 px-4">
+      <div className="flex items-center gap-2.5 text-xs font-medium text-slate-600">
+        <div className="w-4 h-4 border-2 border-blue-900 border-t-transparent rounded-full animate-spin" />
+        <span>Loading view...</span>
+      </div>
+    </div>
+  );
+
+  if (isPublicLandingView) {
+    return (
+      <>
+        {serverStatus.state !== 'ready' && (
+          <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 text-xs text-amber-900 flex items-center justify-center gap-3">
+            <span className="font-medium">
+              {serverStatus.detail || 'Backend service is waking up — you can browse the walkthrough while it finishes starting.'}
+            </span>
+          </div>
+        )}
+        <LandingPageView onNavigate={handleNavigate} />
+        <Suspense fallback={null}>
+          <CookieConsentBanner onNavigate={handleNavigate} />
+        </Suspense>
+      </>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-gray-50 text-gray-900 flex flex-col font-sans selection:bg-blue-900 selection:text-white w-full overflow-x-hidden">
+      {/* Graceful backend waking / unavailable banner */}
+      {serverStatus.state !== 'ready' && (
+        <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 text-xs text-amber-900 flex flex-wrap items-center justify-center gap-3">
+          <span className="font-medium">
+            {serverStatus.detail || 'Backend service is waking up. Please wait a moment and retry.'}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setServerStatus({ state: 'ready' });
+              checkHealth();
+            }}
+            className="underline font-semibold cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
       {/* Toast Notification */}
       {toastMessage && (
         <div className="fixed bottom-5 right-5 z-50 animate-in fade-in slide-in-from-bottom-3 duration-200">
@@ -1140,6 +1241,7 @@ export default function App() {
       )}
 
       {/* RENDER VIEW ACCORDING TO ROUTE */}
+      <Suspense fallback={routeFallback}>
       {/* 1. AUTH & CHECKOUT SUCCESS VIEWS */}
       {isAuthView && (
         <div className="flex-1 flex flex-col justify-center py-10 px-4 sm:px-6 lg:px-8">
@@ -1272,6 +1374,7 @@ export default function App() {
                 { id: 'messages', label: `Messages (${retentionMessages.filter(m => m.status === 'ready').length})` },
                 { id: 'integrations', label: 'Integrations' },
                 { id: 'usage-intelligence', label: 'Usage Intel' },
+                { id: 'feedback', label: 'Feedback' },
                 { id: 'reports', label: 'Reports' },
                 { id: 'billing', label: 'Billing' },
                 { id: 'settings', label: 'Settings' },
@@ -1504,6 +1607,11 @@ export default function App() {
               />
             )}
 
+            {/* Early Access Customer Feedback & Collaboration Loop */}
+            {activeView === 'feedback' && (
+              <EarlyAccessFeedbackView onShowToast={showToast} />
+            )}
+
             {/* Settings Views: 2FA, Active Sessions, and Governance */}
             {(activeView === 'settings/security' || activeView === 'security-settings') && (
               <SecurityView
@@ -1548,11 +1656,13 @@ export default function App() {
           </main>
         </div>
       )}
+      </Suspense>
 
       {/* Global Comprehensive Footer with all compliance & support links */}
       <Footer onNavigate={handleNavigate} />
 
       {/* Customer Detail & AI Playbook Modal */}
+      <Suspense fallback={null}>
       {activeCustomer && (
         <CustomerDetailModal
           customer={activeCustomer}
@@ -1620,6 +1730,7 @@ export default function App() {
 
       {/* Cookie Consent Banner (Explicit choices & blocks non-essential cookies) */}
       <CookieConsentBanner onNavigate={handleNavigate} />
+      </Suspense>
     </div>
   );
 }

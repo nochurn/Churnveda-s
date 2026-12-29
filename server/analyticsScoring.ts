@@ -4,12 +4,17 @@ import type { DbAnalyticsCustomerMetric } from './db.ts';
 
 export type RiskConfidenceLevel = 'High' | 'Medium' | 'Low' | 'Insufficient Data';
 
+export type CustomerLifecycleStage = 'onboarding_activation' | 'established' | 'renewal_window' | 'unknown';
+
 export interface AnalyticsEnhancedRiskResult {
   riskScore: number;
   previousRiskScore: number;
   riskScoreDelta: number;
   riskCategory: RiskCategory;
   riskConfidence: RiskConfidenceLevel;
+  lifecycleStage: CustomerLifecycleStage;
+  usageBaselineNote: string;
+  probabilityBasis: 'heuristic_rule_based_not_calibrated';
   scoringSource: Customer['scoringSource'];
   riskDataSource: string;
   topFactors: RiskFactor[];
@@ -19,6 +24,27 @@ export interface AnalyticsEnhancedRiskResult {
     day90: number;
   };
   recommendedAction: string;
+}
+
+function resolveLifecycleStage(customer: Partial<Customer>): CustomerLifecycleStage {
+  const rawStart = customer.signup_date || customer.startDate || customer.customerSince || customer.created_at;
+  let ageDays: number | null = null;
+  if (rawStart) {
+    const ms = new Date(rawStart).getTime();
+    if (Number.isFinite(ms)) {
+      ageDays = Math.max(0, Math.floor((Date.now() - ms) / 86400000));
+    }
+  }
+  if (ageDays !== null && ageDays <= 30) {
+    return 'onboarding_activation';
+  }
+  if (typeof customer.renewalDaysLeft === 'number' && customer.renewalDaysLeft >= 0 && customer.renewalDaysLeft <= 30) {
+    return 'renewal_window';
+  }
+  if (ageDays !== null && ageDays > 30) {
+    return 'established';
+  }
+  return 'unknown';
 }
 
 /**
@@ -141,16 +167,20 @@ export function computeAnalyticsAwareRiskScore(
       : 20;
 
   const coverage = evaluateCustomerSignalCoverage(customer, analyticsMetric);
+  const lifecycleStage = resolveLifecycleStage(customer);
 
   // If neither billing trouble, support tickets, login history, nor real analytics exist:
+  // Never carry over a stale numeric score as if it were evidence-backed.
   if (coverage.confidence === 'Insufficient Data') {
-    const score = typeof customer.riskScore === 'number' && customer.riskScore > 0 ? Math.round(customer.riskScore) : 0;
     return {
-      riskScore: score,
+      riskScore: 0,
       previousRiskScore,
-      riskScoreDelta: score - previousRiskScore,
+      riskScoreDelta: 0 - previousRiskScore,
       riskCategory: 'Insufficient Data',
       riskConfidence: 'Insufficient Data',
+      lifecycleStage,
+      usageBaselineNote: 'No customer usage baseline established yet; connect billing, product analytics, or login telemetry.',
+      probabilityBasis: 'heuristic_rule_based_not_calibrated',
       scoringSource: 'insufficient-data',
       riskDataSource: coverage.sources.join(' + ') || 'Profile Only (Insufficient Telemetry)',
       topFactors: [
@@ -279,27 +309,42 @@ export function computeAnalyticsAwareRiskScore(
     }
   }
 
-  // B. Inactivity vs customer's active history (only add incremental points capped by pillar)
+  // B. Inactivity vs customer's active history (avoid false positives for steady low-cadence/monthly customers)
+  const hasSteadyBaseline =
+    (eventsCurr !== null && eventsPrev !== null && eventsPrev >= 2 && eventsCurr >= Math.floor(eventsPrev * 0.75)) ||
+    (!coverage.hasAnalyticsSignal &&
+      typeof customer.usageTrendPercentage === 'number' &&
+      customer.usageTrendPercentage >= -15);
+  const isNewOnboardingAccount = lifecycleStage === 'onboarding_activation';
+
   if ((coverage.hasAnalyticsSignal || coverage.hasLoginSignal) && typeof lastActiveDays === 'number') {
-    if (lastActiveDays >= 25) {
-      const add = Math.min(24, Math.max(8, 36 - usagePillarPoints));
+    if (lastActiveDays >= 25 && !(hasSteadyBaseline && lastActiveDays < 35)) {
+      const add = Math.min(isNewOnboardingAccount ? 16 : 24, Math.max(8, 36 - usagePillarPoints));
       if (add > 0) {
         usagePillarPoints += add;
         factors.push({
-          factor: `No product activity in ${lastActiveDays} days`,
+          factor: isNewOnboardingAccount
+            ? `Onboarding activation gap (${lastActiveDays}d since activity)`
+            : `No product activity in ${lastActiveDays} days`,
           points: add,
-          description: 'Customer has had zero recorded sessions or feature events for over 3 weeks.',
+          description: isNewOnboardingAccount
+            ? 'New account has limited early activation activity — guide them to first value rather than treating this as established churn.'
+            : 'Customer has had zero recorded sessions or feature events beyond normal cadence.',
           category: 'usage'
         });
       }
-    } else if (lastActiveDays >= 14) {
-      const add = Math.min(14, Math.max(5, 28 - usagePillarPoints));
+    } else if (lastActiveDays >= 14 && !hasSteadyBaseline) {
+      const add = Math.min(isNewOnboardingAccount ? 10 : 14, Math.max(5, 28 - usagePillarPoints));
       if (add > 0) {
         usagePillarPoints += add;
         factors.push({
-          factor: `Account quiet for ${lastActiveDays} days`,
+          factor: isNewOnboardingAccount
+            ? `Early onboarding check-in needed (${lastActiveDays}d quiet)`
+            : `Account quiet for ${lastActiveDays} days`,
           points: add,
-          description: 'Recency slipped past 14 days without recorded feature engagement.',
+          description: isNewOnboardingAccount
+            ? 'New workspace has not returned within the first two weeks; confirm onboarding blockers.'
+            : 'Recency slipped past 14 days without matching steady baseline activity.',
           category: 'usage'
         });
       }
@@ -409,9 +454,20 @@ export function computeAnalyticsAwareRiskScore(
           }
         ];
 
+  const usageBaselineNote =
+    isNewOnboardingAccount
+      ? 'Account is in its first 30 days (onboarding/activation stage) — interpret risk as activation friction until baseline stabilizes.'
+      : hasSteadyBaseline
+      ? 'Activity is consistent with this customer’s own prior baseline; low-volume steady cadence is not penalized.'
+      : eventsPrev !== null && eventsPrev >= 3
+      ? `Evaluated against this customer's prior period baseline (${eventsPrev} → ${eventsCurr ?? 0} events).`
+      : 'Partial baseline available; connect product analytics for customer-specific cadence comparisons.';
+
   const recommendedAction =
     customer.paymentStatus === 'Failed' || customer.paymentStatus === 'Disputed'
       ? 'Send payment update link & schedule immediate billing check-in'
+      : isNewOnboardingAccount && (finalScore >= 40 || (typeof lastActiveDays === 'number' && lastActiveDays >= 10))
+      ? 'Offer guided onboarding session to help the team reach first value'
       : missedWorkflows.length > 0
       ? `Re-engage team on dropped workflow (${missedWorkflows[0]}) with quick walkthrough`
       : decliningFeatures.length > 0
@@ -428,6 +484,9 @@ export function computeAnalyticsAwareRiskScore(
     riskScoreDelta: finalScore - previousRiskScore,
     riskCategory,
     riskConfidence: coverage.confidence,
+    lifecycleStage,
+    usageBaselineNote,
+    probabilityBasis: 'heuristic_rule_based_not_calibrated',
     scoringSource: coverage.hasAnalyticsSignal ? 'analytics-enhanced' : 'rule-based-fallback',
     riskDataSource: coverage.sources.join(' + '),
     topFactors,

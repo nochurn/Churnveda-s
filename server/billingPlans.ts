@@ -1,28 +1,11 @@
 import type { AuthoritativeBillingPlanRecord } from '../src/config/pricing.ts';
-import { isStagingRuntime, KNOWN_PRODUCTION_RAZORPAY_PLAN_IDS } from './stagingGuard.ts';
 
 /**
- * Server-only builder for Razorpay billing plan records.
- * Reads Razorpay plan IDs strictly from server-side environment variables.
- * Never reuses legacy $29/$290/$79/$790 Razorpay Plan IDs for Standard Starter ($99/$999) or Growth ($199/$1,999).
- * Preserves existing Enterprise ($349/$3,490) Plan IDs and reads separate env vars for Founding Member Edition Plan IDs.
- * In staging runtime, production plan ID fallbacks are disabled and live plan IDs are rejected.
+ * Server-only builder for authoritative billing plan records.
+ * Payment gateway plan IDs are intentionally cleared after removing Razorpay integration.
  */
 export function buildAuthoritativeBillingPlans(): AuthoritativeBillingPlanRecord[] {
   const now = new Date().toISOString();
-  const env = process.env;
-  const isStaging = isStagingRuntime(env);
-  const resolvePlanId = (candidates: Array<string | undefined>, prodFallback: string): string => {
-    for (const raw of candidates) {
-      const val = (raw || '').trim();
-      if (!val) continue;
-      if (isStaging && KNOWN_PRODUCTION_RAZORPAY_PLAN_IDS.has(val)) {
-        throw new Error(`[Staging Isolation] Refusing production Razorpay plan ID "${val}" in staging.`);
-      }
-      return val;
-    }
-    return isStaging ? '' : prodFallback;
-  };
   return [
     // =========================================================================
     // STANDARD EDITION (Regular Pricing — Default Edition)
@@ -46,7 +29,9 @@ export function buildAuthoritativeBillingPlans(): AuthoritativeBillingPlanRecord
       checkout_label: '$99 USD / month',
       checkout_label_inr: '₹9,409 INR / month',
       discountDescription: 'Standard Regular Pricing — Monthly',
-      razorpay_plan_id: resolvePlanId([env.RAZORPAY_STARTER_MONTHLY_PLAN_ID, env.RAZORPAY_PLAN_STARTER_MONTHLY], ''),
+      razorpay_plan_id: '',
+      cashfree_plan_id: 'plan_1798528885329_hpaop3',
+      cashfree_plan_id_env: 'sandbox',
       is_active: true,
       is_founding_offer: false,
       created_at: now,
@@ -70,7 +55,9 @@ export function buildAuthoritativeBillingPlans(): AuthoritativeBillingPlanRecord
       checkout_label: '$999 USD / year (Save $189/yr)',
       checkout_label_inr: '₹94,945 INR / year (Save ₹17,963/yr)',
       discountDescription: 'Standard Regular Pricing — Annual (Save ~16%)',
-      razorpay_plan_id: resolvePlanId([env.RAZORPAY_STARTER_ANNUAL_PLAN_ID, env.RAZORPAY_PLAN_STARTER_YEARLY, env.RAZORPAY_PLAN_STARTER_ANNUAL], ''),
+      razorpay_plan_id: '',
+      cashfree_plan_id: 'plan_1798528938207_5j2adj',
+      cashfree_plan_id_env: 'sandbox',
       is_active: true,
       is_founding_offer: false,
       created_at: now,
@@ -94,7 +81,9 @@ export function buildAuthoritativeBillingPlans(): AuthoritativeBillingPlanRecord
       checkout_label: '$199 USD / month',
       checkout_label_inr: '₹18,913 INR / month',
       discountDescription: 'Standard Regular Pricing — Monthly',
-      razorpay_plan_id: resolvePlanId([env.RAZORPAY_GROWTH_MONTHLY_PLAN_ID, env.RAZORPAY_PLAN_GROWTH_MONTHLY], ''),
+      razorpay_plan_id: '',
+      cashfree_plan_id: 'plan_1798529016068_1mjv1c',
+      cashfree_plan_id_env: 'sandbox',
       is_active: true,
       is_founding_offer: false,
       created_at: now,
@@ -118,7 +107,9 @@ export function buildAuthoritativeBillingPlans(): AuthoritativeBillingPlanRecord
       checkout_label: '$1,999 USD / year (Save $389/yr)',
       checkout_label_inr: '₹1,89,985 INR / year (Save ₹36,971/yr)',
       discountDescription: 'Standard Regular Pricing — Annual (Save ~16%)',
-      razorpay_plan_id: resolvePlanId([env.RAZORPAY_GROWTH_ANNUAL_PLAN_ID, env.RAZORPAY_PLAN_GROWTH_YEARLY, env.RAZORPAY_PLAN_GROWTH_ANNUAL], ''),
+      razorpay_plan_id: '',
+      cashfree_plan_id: 'plan_1798529072356_c7cmoo',
+      cashfree_plan_id_env: 'sandbox',
       is_active: true,
       is_founding_offer: false,
       created_at: now,
@@ -147,7 +138,7 @@ export function buildAuthoritativeBillingPlans(): AuthoritativeBillingPlanRecord
       checkout_label: '$19 USD / month',
       checkout_label_inr: '₹1,806 INR / month',
       discountDescription: 'Founding Member Edition — Exclusive Early Customer Pricing',
-      razorpay_plan_id: (env.RAZORPAY_FOUNDING_STARTER_MONTHLY_PLAN_ID || env.RAZORPAY_PLAN_FOUNDING_STARTER_MONTHLY || '').trim(),
+      razorpay_plan_id: '',
       is_active: false,
       is_founding_offer: true,
       created_at: now,
@@ -171,7 +162,7 @@ export function buildAuthoritativeBillingPlans(): AuthoritativeBillingPlanRecord
       checkout_label: '$190 USD / year (2 months free)',
       checkout_label_inr: '₹18,058 INR / year (2 months free)',
       discountDescription: 'Founding Member Edition — 2 months free (10 months of monthly price)',
-      razorpay_plan_id: (env.RAZORPAY_FOUNDING_STARTER_ANNUAL_PLAN_ID || env.RAZORPAY_PLAN_FOUNDING_STARTER_ANNUAL || '').trim(),
+      razorpay_plan_id: '',
       is_active: false,
       is_founding_offer: true,
       created_at: now,
@@ -195,7 +186,7 @@ export function buildAuthoritativeBillingPlans(): AuthoritativeBillingPlanRecord
       checkout_label: '$59 USD / month',
       checkout_label_inr: '₹5,607 INR / month',
       discountDescription: 'Founding Member Edition — Exclusive Early Customer Pricing',
-      razorpay_plan_id: (env.RAZORPAY_FOUNDING_GROWTH_MONTHLY_PLAN_ID || env.RAZORPAY_PLAN_FOUNDING_GROWTH_MONTHLY || '').trim(),
+      razorpay_plan_id: '',
       is_active: false,
       is_founding_offer: true,
       created_at: now,
@@ -219,7 +210,7 @@ export function buildAuthoritativeBillingPlans(): AuthoritativeBillingPlanRecord
       checkout_label: '$590 USD / year (2 months free)',
       checkout_label_inr: '₹56,073 INR / year (2 months free)',
       discountDescription: 'Founding Member Edition — 2 months free (10 months of monthly price)',
-      razorpay_plan_id: (env.RAZORPAY_FOUNDING_GROWTH_ANNUAL_PLAN_ID || env.RAZORPAY_PLAN_FOUNDING_GROWTH_ANNUAL || '').trim(),
+      razorpay_plan_id: '',
       is_active: false,
       is_founding_offer: true,
       created_at: now,
@@ -247,7 +238,9 @@ export function buildAuthoritativeBillingPlans(): AuthoritativeBillingPlanRecord
       checkout_label: '$349 USD / month',
       checkout_label_inr: '₹33,169 INR / month',
       discountDescription: 'Fixed monthly billing in USD (International) / INR (India)',
-      razorpay_plan_id: resolvePlanId([env.RAZORPAY_ENTERPRISE_MONTHLY_PLAN_ID, env.RAZORPAY_PLAN_ENTERPRISE_MONTHLY, env.RAZORPAY_PLAN_PRO_MONTHLY], 'plan_U1vwty43aSFOmP'),
+      razorpay_plan_id: '',
+      cashfree_plan_id: 'plan_1798529175265_tz26b2',
+      cashfree_plan_id_env: 'sandbox',
       is_active: true,
       is_founding_offer: false,
       created_at: now,
@@ -271,7 +264,9 @@ export function buildAuthoritativeBillingPlans(): AuthoritativeBillingPlanRecord
       checkout_label: '$3,490 USD / year (2 months free)',
       checkout_label_inr: '₹331,690 INR / year (2 months free)',
       discountDescription: '2 months free — 10 months of monthly price',
-      razorpay_plan_id: resolvePlanId([env.RAZORPAY_ENTERPRISE_ANNUAL_PLAN_ID, env.RAZORPAY_PLAN_ENTERPRISE_YEARLY, env.RAZORPAY_PLAN_PRO_ANNUAL], 'plan_U1w0VddfSIKKQG'),
+      razorpay_plan_id: '',
+      cashfree_plan_id: 'plan_1798529321591_vpl8ft',
+      cashfree_plan_id_env: 'sandbox',
       is_active: true,
       is_founding_offer: false,
       created_at: now,

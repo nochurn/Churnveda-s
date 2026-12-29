@@ -144,8 +144,23 @@ export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Pr
       ...enrichedInit,
       ...(baseUrl ? { credentials: enrichedInit?.credentials || 'include' } : {})
     };
+    const emitServerStatus = (status: 'ready' | 'waking' | 'unavailable', detail?: string) => {
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        window.dispatchEvent(new CustomEvent('churnveda:server-status', { detail: { status, detail } }));
+      }
+    };
+    const slowTimer = typeof window !== 'undefined'
+      ? window.setTimeout(() => emitServerStatus('waking', 'Waking backend service...'), 2800)
+      : null;
+    const abortCtrl = typeof AbortController !== 'undefined' && !requestInit.signal ? new AbortController() : null;
+    const timeoutTimer = abortCtrl
+      ? setTimeout(() => abortCtrl.abort(), 25000)
+      : null;
+    const effectiveInit: RequestInit = abortCtrl ? { ...requestInit, signal: abortCtrl.signal } : requestInit;
     try {
-      let response = await nativeFetch(targetUrl, requestInit);
+      let response = await nativeFetch(targetUrl, effectiveInit);
+      if (slowTimer !== null) clearTimeout(slowTimer);
+      if (timeoutTimer !== null) clearTimeout(timeoutTimer);
 
       // If server rejects with 401 (e.g. auth/id-token-expired due to clock skew or tab wake), force-refresh once and retry
       const cleanPath = input.split('?')[0];
@@ -173,20 +188,35 @@ export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Pr
       }
 
       const contentType = response.headers.get('content-type') || '';
+      if (response.status === 503 && contentType.includes('application/json')) {
+        emitServerStatus('waking', 'Server is finishing startup...');
+      } else if (response.ok || response.status < 500) {
+        emitServerStatus('ready');
+      }
+
       const isTransientHtmlGateway =
         contentType.includes('text/html') &&
         (response.status === 502 || response.status === 503 || response.status === 504 || response.status === 200);
       if (isTransientHtmlGateway) {
+        emitServerStatus('waking', 'Reconnecting to server...');
         await new Promise(resolve => setTimeout(resolve, 800));
         return await nativeFetch(targetUrl, requestInit);
       }
       return response;
-    } catch (err) {
+    } catch (err: any) {
+      if (slowTimer !== null) clearTimeout(slowTimer);
+      if (timeoutTimer !== null) clearTimeout(timeoutTimer);
+      if (err?.name === 'AbortError') {
+        emitServerStatus('unavailable', 'Request timed out while waking backend. Please retry.');
+        throw new Error('Server took too long to respond (waking from cold start). Please retry in a few seconds.');
+      }
       if (baseUrl) {
+        emitServerStatus('waking', 'Retrying backend connection...');
         // Retry once after brief delay for cross-origin backend cold-start / transient network hiccups
         await new Promise(resolve => setTimeout(resolve, 1200));
         return nativeFetch(targetUrl, requestInit);
       }
+      emitServerStatus('unavailable', 'Unable to reach backend service.');
       throw err;
     }
   }
@@ -489,25 +519,6 @@ export const DEFAULT_INTEGRATIONS: IntegrationStatus[] = [
     isFallbackCatalog: true
   },
   {
-    id: 'razorpay',
-    name: 'Razorpay',
-    category: 'billing',
-    categoryLabel: 'Billing & Subscription Data',
-    icon: 'CreditCard',
-    description: 'Connect your Razorpay merchant account to monitor customer subscriptions and failed recurring charges.',
-    dataImported: 'Customer records, recurring subscriptions, failed payments, renewals, and cancellations',
-    benefit: 'Detect payment mandate failures, halted subscriptions, and at-risk MRR before involuntary churn.',
-    connectionType: 'api_key',
-    recommended: true,
-    status: 'not_connected',
-    isConnected: false,
-    lastSyncAt: null,
-    syncedRecordsCount: 0,
-    syncFrequency: 'Every 24 Hours',
-    statusText: 'Not Connected',
-    isFallbackCatalog: true
-  },
-  {
     id: 'gmail',
     name: 'Gmail',
     category: 'communication',
@@ -795,19 +806,6 @@ export async function disconnectStripeIntegration(): Promise<{ success: boolean;
   return parseJsonResponse(res, 'Failed to disconnect Stripe');
 }
 
-export async function connectRazorpayClient(payload: {
-  keyId: string;
-  keySecret: string;
-  webhookSecret?: string;
-}): Promise<{ success: boolean; syncedCount: number; message: string; integrations: IntegrationStatus[] }> {
-  const res = await apiFetch('/api/integrations/razorpay/connect', {
-    method: 'POST',
-    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(payload)
-  });
-  return parseJsonResponse(res, 'Failed to connect Razorpay account');
-}
-
 export async function connectWhatsAppIntegration(payload: {
   accessToken: string;
   phoneNumberId: string;
@@ -1090,14 +1088,6 @@ export async function cancelTrial(email?: string) {
   return await parseJsonResponse(res, 'Failed to cancel trial');
 }
 
-export async function cancelRazorpaySubscription() {
-  const res = await apiFetch('/api/razorpay/cancel-subscription', {
-    method: 'POST',
-    headers: getAuthHeaders({ 'Content-Type': 'application/json' })
-  });
-  return await parseJsonResponse(res, 'Failed to cancel subscription');
-}
-
 export async function upgradePlan(plan: string, email?: string, planEdition?: 'founding' | 'standard') {
   const res = await apiFetch('/api/billing/upgrade', {
     method: 'POST',
@@ -1295,47 +1285,6 @@ export async function getAuthConfig(): Promise<{
   };
 }
 
-// Razorpay Subscriptions Checkout API Call
-export async function createRazorpaySubscription(payload: {
-  tier: 'starter' | 'growth' | 'pro';
-  billing_cycle: 'monthly' | 'annual';
-  isFoundingOffer?: boolean;
-  planEdition?: 'founding' | 'standard';
-  consentAccepted?: boolean;
-}): Promise<{
-  success: boolean;
-  subscriptionId: string;
-  planId: string;
-  keyId: string;
-  tier: string;
-  billing_cycle: string;
-  planEdition?: 'founding' | 'standard';
-  allowed_methods?: string[];
-  amountPaise: number;
-  amountInr: number;
-  amountUsd?: number;
-  amountCents?: number;
-  formattedAmount?: string;
-  status: string;
-  autopay_status?: string;
-  error?: string;
-}> {
-  const token = getStoredAuthToken();
-  const res = await apiFetch('/api/razorpay/create-subscription', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { 'Authorization': `Bearer ${token}` } : {})
-    },
-    body: JSON.stringify(payload)
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || 'Failed to initiate Razorpay subscription');
-  }
-  return data;
-}
-
 export interface InternationalBillingStatusResponse {
   success: boolean;
   isConfigured: boolean;
@@ -1377,13 +1326,6 @@ export interface BillingTransaction {
   settlement_status: string;
   created_at: string;
   updated_at: string;
-}
-
-export async function fetchInternationalBillingStatus(): Promise<InternationalBillingStatusResponse> {
-  const res = await apiFetch('/api/razorpay/international-status', {
-    headers: getAuthHeaders()
-  });
-  return res.json();
 }
 
 export async function fetchBillingTransactions(): Promise<{
@@ -1518,28 +1460,6 @@ export async function addCustomerManual(payload: {
   return await parseJsonResponse(res, 'Failed to add customer manually');
 }
 
-export async function fetchRazorpayConfig(): Promise<{
-  success: boolean;
-  isConfigured: boolean;
-  keyId: string;
-  currency: string;
-  mode: string;
-  defaultEdition?: 'founding' | 'standard';
-  editions?: Record<string, { id: string; label: string; shortLabel: string; badge: string; description: string }>;
-  foundingEligibility?: {
-    eligible: boolean;
-    enabled: boolean;
-    isExistingFounding: boolean;
-  };
-  plans: Record<string, { monthly: number; annual: number; monthlyEquivalent?: number; currency: string; display: string; displayAnnual?: string }>;
-  foundingPlans?: Record<string, { monthly: number; annual: number; monthlyEquivalent?: number; currency: string; display: string; displayAnnual?: string }>;
-}> {
-  const res = await apiFetch('/api/razorpay/config', {
-    headers: getAuthHeaders({ Accept: 'application/json' })
-  });
-  return res.json();
-}
-
 export async function fetchExchangeRate(): Promise<{
   success: boolean;
   base: string;
@@ -1565,114 +1485,6 @@ export async function fetchExchangeRate(): Promise<{
       error: err?.message
     };
   }
-}
-
-export async function createRazorpayOrder(payload: {
-  plan: string;
-  billingCycle: string;
-  currency?: 'USD' | 'INR';
-  customerName?: string;
-  customerEmail?: string;
-  isFoundingOffer?: boolean;
-  planEdition?: 'founding' | 'standard';
-}): Promise<{
-  success: boolean;
-  orderId: string;
-  amount: number;
-  amountInr: number;
-  amountPaise?: number;
-  amountUsd?: number;
-  amountCents?: number;
-  pricingSource?: string;
-  exchangeRate?: number;
-  displayExchangeRate?: string;
-  exchangeRateNotice?: string;
-  currency: string;
-  keyId: string;
-  receipt: string;
-  plan: string;
-  planEdition?: 'founding' | 'standard';
-  planName?: string;
-  billingCycle: string;
-  formattedUsd?: string;
-  checkoutLabel?: string;
-  error?: string;
-}> {
-  const res = await apiFetch('/api/razorpay/create-order', {
-    method: 'POST',
-    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(payload)
-  });
-  return res.json();
-}
-
-export async function verifyRazorpayPayment(payload: {
-  razorpay_order_id?: string;
-  razorpay_payment_id: string;
-  razorpay_signature?: string;
-  razorpay_subscription_id?: string;
-  plan?: string;
-  tier?: string;
-  billingCycle?: string;
-  billing_cycle?: string;
-  amount?: number;
-  currency?: string;
-  email?: string;
-  isFoundingOffer?: boolean;
-  planEdition?: 'founding' | 'standard';
-}): Promise<{
-  success: boolean;
-  verified: boolean;
-  message: string;
-  paymentId?: string;
-  orderId?: string;
-  subscriptionId?: string;
-  plan?: string;
-  planEdition?: 'founding' | 'standard';
-  billingStatus?: string;
-  autopay_status?: string;
-  error?: string;
-}> {
-  const res = await apiFetch('/api/razorpay/verify-payment', {
-    method: 'POST',
-    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(payload)
-  });
-  return res.json();
-}
-
-export async function verifyRazorpaySubscription(payload: {
-  razorpay_subscription_id: string;
-  razorpay_payment_id: string;
-  razorpay_signature?: string;
-  tier?: string;
-  plan?: string;
-  billing_cycle?: string;
-  billingCycle?: string;
-  amount?: number;
-  currency?: string;
-  email?: string;
-  isFoundingOffer?: boolean;
-  planEdition?: 'founding' | 'standard';
-}): Promise<{
-  success: boolean;
-  verified: boolean;
-  message: string;
-  subscriptionId?: string;
-  paymentId?: string;
-  tier?: string;
-  planEdition?: 'founding' | 'standard';
-  billingStatus?: string;
-  autopay_status?: string;
-  autopay_authorized?: boolean;
-  error?: string;
-}> {
-  const res = await apiFetch('/api/razorpay/verify-subscription', {
-    method: 'POST',
-    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(payload)
-  });
-  return res.json();
 }
 
 // $1 Trial Verification API Calls (Authoritative server-side flow)
@@ -1859,6 +1671,83 @@ export async function fetchSubscriptionDetails(): Promise<{
     }
   });
   return res.json();
+}
+
+export interface CashfreeStatusResponse {
+  success: boolean;
+  provider: 'cashfree';
+  configured: boolean;
+  mode: 'sandbox' | 'production';
+  apiVersion: string;
+  supportedCurrencies: Array<'INR' | 'USD'>;
+  webhookConfigured: boolean;
+  sdkUrl: string;
+  planIds?: Record<string, string | null>;
+}
+
+export async function getCashfreeStatus(): Promise<CashfreeStatusResponse> {
+  const res = await apiFetch('/api/billing/cashfree/status', {
+    headers: { Accept: 'application/json' }
+  });
+  return await parseJsonResponse(res, 'Failed to check Cashfree status');
+}
+
+export async function createCashfreeOrder(payload: {
+  tier: 'starter' | 'growth' | 'pro';
+  billingCycle: 'monthly' | 'annual';
+  currency: 'INR' | 'USD';
+  customerPhone: string;
+}): Promise<{
+  success: boolean;
+  provider: 'cashfree';
+  mode: 'sandbox' | 'production';
+  orderId: string;
+  paymentSessionId: string;
+  amount: number;
+  currency: 'INR' | 'USD';
+  tier: 'starter' | 'growth' | 'pro';
+  billingCycle: 'monthly' | 'annual';
+  planId: string;
+  returnUrl: string;
+  error?: string;
+  code?: string;
+}> {
+  const token = getStoredAuthToken();
+  const res = await apiFetch('/api/billing/cashfree/create-order', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {})
+    },
+    body: JSON.stringify(payload)
+  });
+  return await parseJsonResponse(res, 'Failed to initialize Cashfree payment order');
+}
+
+export async function verifyCashfreeOrder(orderId: string): Promise<{
+  success: boolean;
+  verified: boolean;
+  alreadyProcessed?: boolean;
+  paymentId?: string;
+  subscription?: any;
+  tier?: 'starter' | 'growth' | 'pro';
+  billingCycle?: 'monthly' | 'annual';
+  planEdition?: 'standard';
+  message?: string;
+  error?: string;
+}> {
+  const token = getStoredAuthToken();
+  const res = await apiFetch('/api/billing/cashfree/verify-order', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {})
+    },
+    body: JSON.stringify({ orderId })
+  });
+  return await parseJsonResponse(res, 'Failed to verify Cashfree payment');
 }
 
 // ----------------------------------------------------
@@ -2168,7 +2057,6 @@ export interface AdminOverviewResponse {
   };
   health: {
     database: { engine: 'postgresql' | 'sqlite'; target: string; connected: boolean };
-    razorpay: { configured: boolean; mode: 'live' | 'test' | 'unconfigured'; internationalEnabled: boolean };
     firebaseAdmin: { configured: boolean; status: 'connected' | 'awaiting_iam' };
     cloudStorage: { bucket: string; cloudConnected: boolean; status: 'connected' | 'local_fallback' };
     whatsapp: { configured: boolean; status: 'connected' | 'not_configured' };
@@ -2489,7 +2377,6 @@ export const apiService = {
 
   startStripeConnect,
   disconnectStripeIntegration,
-  connectRazorpayClient,
   connectWhatsAppIntegration,
   connectResendIntegration,
   connectIntercomIntegration,
@@ -2525,7 +2412,6 @@ export const apiService = {
   requestAccountDeletion,
   signupUser,
   cancelTrial,
-  cancelRazorpaySubscription,
   upgradePlan,
   upgradePlanEdition,
   addPaymentMethod,
@@ -2537,17 +2423,15 @@ export const apiService = {
   logoutUser,
   forgotPassword,
   resetPassword,
-  createRazorpaySubscription,
-  fetchRazorpayConfig,
   fetchExchangeRate,
-  createRazorpayOrder,
-  verifyRazorpayPayment,
-  verifyRazorpaySubscription,
   createTrialVerificationOrder,
   verifyTrialPayment,
   retryMandateAuthorization,
   activateSubscription,
   fetchSubscriptionDetails,
+  getCashfreeStatus,
+  createCashfreeOrder,
+  verifyCashfreeOrder,
   fetchImportHistory,
   clearImportHistory,
   deleteCustomer,
@@ -2588,7 +2472,151 @@ export const apiService = {
   updatePlatformUserRole,
   exportCustomers,
   exportAccountData,
-  fetchInternationalBillingStatus,
   fetchBillingTransactions,
-  submitContactForm
+  submitContactForm,
+  fetchEarlyAccessProfile,
+  saveEarlyAccessProfile,
+  fetchCustomerFeedback,
+  createCustomerFeedback,
+  updateCustomerFeedback,
+  deleteCustomerFeedback,
+  exportCustomerFeedbackCsv
 };
+
+export interface EarlyAccessProfile {
+  id: string;
+  workspace_id: string;
+  cohort_label: string;
+  team_name: string;
+  primary_contact_name: string;
+  primary_contact_email: string;
+  onboarding_stage: 'invited' | 'onboarding' | 'data_connected' | 'first_insight' | 'active_collaboration' | 'graduated';
+  retention_workflow_notes: string;
+  primary_churn_pain: string;
+  data_sources_used: string;
+  success_definition: string;
+  check_in_cadence: 'weekly' | 'biweekly' | 'async';
+  next_check_in_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CustomerFeedbackItem {
+  id: string;
+  workspace_id: string;
+  submitted_by_user_id: string;
+  submitted_by_name: string;
+  submitted_by_email: string;
+  source: 'in_app' | 'linkedin_comment' | 'prospect_call' | 'onboarding_call' | 'email' | 'support';
+  exact_statement: string;
+  underlying_problem: string;
+  current_limitation: string;
+  expected_outcome: string;
+  proposed_improvement: string;
+  evidence_strength: 'strong' | 'moderate' | 'weak' | 'single_mention';
+  is_validated_customer_request: boolean;
+  product_area:
+    | 'onboarding'
+    | 'data_import'
+    | 'integrations'
+    | 'risk_scoring'
+    | 'ai_employee'
+    | 'messages'
+    | 'reports'
+    | 'billing'
+    | 'settings'
+    | 'mobile'
+    | 'other';
+  priority: 'P0' | 'P1' | 'P2';
+  status:
+    | 'captured'
+    | 'validated'
+    | 'prioritized'
+    | 'planned'
+    | 'in_progress'
+    | 'testing'
+    | 'released'
+    | 'follow_up_sent'
+    | 'resolved'
+    | 'declined';
+  decision_rationale: string;
+  implementation_notes: string;
+  release_status: 'unreleased' | 'beta' | 'released';
+  released_at: string | null;
+  customer_notified_at: string | null;
+  follow_up_feedback: string;
+  problem_solved: 'pending' | 'yes' | 'partial' | 'no';
+  created_at: string;
+  updated_at: string;
+}
+
+export async function fetchEarlyAccessProfile(): Promise<{ success: boolean; profile?: EarlyAccessProfile; error?: string }> {
+  const res = await apiFetch('/api/early-access/profile', { headers: getAuthHeaders() });
+  return res.json();
+}
+
+export async function saveEarlyAccessProfile(
+  payload: Partial<EarlyAccessProfile>
+): Promise<{ success: boolean; profile?: EarlyAccessProfile; error?: string }> {
+  const res = await apiFetch('/api/early-access/profile', {
+    method: 'PUT',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  return res.json();
+}
+
+export async function fetchCustomerFeedback(filters?: {
+  status?: string;
+  priority?: string;
+  product_area?: string;
+  source?: string;
+  validated?: string;
+}): Promise<{ success: boolean; items: CustomerFeedbackItem[]; total: number; error?: string }> {
+  const qs = new URLSearchParams();
+  if (filters?.status) qs.set('status', filters.status);
+  if (filters?.priority) qs.set('priority', filters.priority);
+  if (filters?.product_area) qs.set('product_area', filters.product_area);
+  if (filters?.source) qs.set('source', filters.source);
+  if (filters?.validated) qs.set('validated', filters.validated);
+  const query = qs.toString();
+  const res = await apiFetch(`/api/feedback${query ? `?${query}` : ''}`, { headers: getAuthHeaders() });
+  return res.json();
+}
+
+export async function createCustomerFeedback(
+  payload: Partial<CustomerFeedbackItem> & { exact_statement: string }
+): Promise<{ success: boolean; item?: CustomerFeedbackItem; error?: string }> {
+  const res = await apiFetch('/api/feedback', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  return res.json();
+}
+
+export async function updateCustomerFeedback(
+  id: string,
+  payload: Partial<CustomerFeedbackItem> & { mark_customer_notified?: boolean }
+): Promise<{ success: boolean; item?: CustomerFeedbackItem; error?: string }> {
+  const res = await apiFetch(`/api/feedback/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  return res.json();
+}
+
+export async function deleteCustomerFeedback(id: string): Promise<{ success: boolean; error?: string }> {
+  const res = await apiFetch(`/api/feedback/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: getAuthHeaders()
+  });
+  return res.json();
+}
+
+export async function exportCustomerFeedbackCsv(): Promise<string> {
+  const res = await apiFetch('/api/feedback/export', { headers: getAuthHeaders() });
+  if (!res.ok) throw new Error('Failed to export feedback register.');
+  return res.text();
+}

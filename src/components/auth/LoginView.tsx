@@ -34,7 +34,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
 }) => {
   const [email, setEmail] = useState(initialEmail || '');
   const [password, setPassword] = useState('');
-  const [rememberMe, setRememberMe] = useState(true);
+  const [rememberMe, setRememberMe] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [isMagicLinkMode, setIsMagicLinkMode] = useState(false);
@@ -311,11 +311,14 @@ export const LoginView: React.FC<LoginViewProps> = ({
           {/* Form */}
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
-              <label className="block text-xs font-semibold text-gray-700 mb-1">Email Address</label>
+              <label htmlFor="login-email" className="block text-xs font-semibold text-gray-700 mb-1">Email Address</label>
               <div className="relative">
-                <Mail className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <Mail className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
                 <input
+                  id="login-email"
+                  name="email"
                   type="email"
+                  autoComplete="email"
                   required
                   disabled={isLocked}
                   value={email}
@@ -329,7 +332,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
             {!isMagicLinkMode && (
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="text-xs font-semibold text-gray-700">Password</label>
+                  <label htmlFor="login-password" className="text-xs font-semibold text-gray-700">Password</label>
                   <button
                     type="button"
                     onClick={() => onNavigate('forgot-password')}
@@ -339,9 +342,12 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   </button>
                 </div>
                 <div className="relative">
-                  <Lock className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <Lock className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
                   <input
+                    id="login-password"
+                    name="password"
                     type={showPassword ? 'text' : 'password'}
+                    autoComplete="current-password"
                     required
                     disabled={isLocked}
                     value={password}
@@ -351,10 +357,12 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   />
                   <button
                     type="button"
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    aria-pressed={showPassword}
                     onClick={() => setShowPassword(!showPassword)}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 focus:outline-none"
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-900/30 rounded"
                   >
-                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    {showPassword ? <EyeOff className="w-4 h-4" aria-hidden="true" /> : <Eye className="w-4 h-4" aria-hidden="true" />}
                   </button>
                 </div>
               </div>
@@ -362,14 +370,16 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
             {!isMagicLinkMode && (
               <div className="flex items-center justify-between pt-1">
-                <label className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer select-none">
+                <label htmlFor="login-remember-me" className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer select-none">
                   <input
+                    id="login-remember-me"
+                    name="rememberMe"
                     type="checkbox"
                     checked={rememberMe}
                     onChange={(e) => setRememberMe(e.target.checked)}
                     className="rounded border-gray-300 text-blue-900 focus:ring-blue-900/20"
                   />
-                  <span>Remember me (extends session)</span>
+                  <span>Keep me signed in for 30 days on this device</span>
                 </label>
               </div>
             )}

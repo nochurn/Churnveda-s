@@ -16,6 +16,7 @@ import crypto from 'crypto';
 import { db } from './db.ts';
 import { getEffectiveWhatsAppConfig, getEffectiveResendConfig } from './integrationsService.ts';
 import { checkStagingEmailRecipientAllowed, checkStagingWhatsappRecipientAllowed } from './stagingGuard.ts';
+import { resolveCanonicalSiteUrl } from './supabaseServer.ts';
 
 export interface OutboundQueueItem {
   id: string; // Internal queue ID
@@ -567,7 +568,7 @@ async function dispatchQueueItem(item: OutboundQueueItem): Promise<{ success: bo
     const apiKey = resendCfg.apiKey;
     const fromAddress = resendCfg.fromEmail || 'Churnveda <onboarding@resend.dev>';
     const emailSubject = item.subject || `Checking in regarding your ${item.customerName || 'account'}`;
-    const siteBase = (process.env.APP_URL || process.env.VITE_SITE_URL || 'https://churnveda.com').trim().replace(/\/+$/, '');
+    const siteBase = resolveCanonicalSiteUrl();
     const unsubscribeUrl = `${siteBase}/api/communications/unsubscribe?email=${encodeURIComponent(recipientEmailClean)}`;
     const postalAddress = (process.env.POSTAL_ADDRESS || 'Churnveda Support · [Business Postal Address Required for CAN-SPAM — Set POSTAL_ADDRESS env var]').trim();
 

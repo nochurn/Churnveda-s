@@ -483,7 +483,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                     ) : (
                       <>
                         <div className="text-sm font-bold text-gray-500">Not connected</div>
-                        <p className="text-[10px] text-gray-500">Connect Stripe/Razorpay or CSV MRR</p>
+                        <p className="text-[10px] text-gray-500">Connect Stripe or CSV MRR</p>
                       </>
                     )}
                   </div>
@@ -877,45 +877,58 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
             <div className="space-y-6">
               <HealthPillarsCard customer={customer} />
 
-              {/* Churn Probability Horizon */}
+              {/* Heuristic Risk Exposure Horizon */}
               <div className="p-4 rounded-xl border border-gray-200 bg-white space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <div>
-                    <h4 className="text-xs font-bold uppercase tracking-wider text-gray-700">
-                      Churn Probability Horizon
+                    <h4 className="text-xs font-bold uppercase tracking-wider text-gray-700 flex items-center gap-2">
+                      <span>Heuristic Risk Exposure Index</span>
+                      {customer.riskConfidence && (
+                        <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-900 border border-blue-200 text-[10px] font-bold normal-case">
+                          {customer.riskConfidence} confidence
+                        </span>
+                      )}
                     </h4>
-                    <p className="text-xs text-gray-500">Projected likelihood of churn if no intervention is made</p>
+                    <p className="text-xs text-gray-500">
+                      Rule-based indicator derived from connected signals — not a statistically calibrated churn probability.
+                    </p>
                   </div>
                   <button
                     onClick={() => onRunAiPredict(customer.id)}
                     disabled={isAiLoading}
-                    className="px-3 py-1.5 bg-blue-900 hover:bg-blue-800 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-xs transition-colors disabled:opacity-50 cursor-pointer"
+                    className="px-3 py-1.5 bg-blue-900 hover:bg-blue-800 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-xs transition-colors disabled:opacity-50 cursor-pointer shrink-0"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${isAiLoading ? 'animate-spin' : ''}`} />
                     <span>Re-evaluate</span>
                   </button>
                 </div>
 
-                <div className="grid grid-cols-3 gap-3 text-center">
-                  <div className="p-3 bg-gray-50 rounded-xl border border-gray-100">
-                    <span className="text-xs font-semibold text-gray-600">30 Days</span>
-                    <div className="text-xl font-bold text-gray-900 mt-1">
-                      {customer.churnProbability?.day30 ?? Math.round(customer.riskScore * 0.85)}%
+                {customer.riskCategory === 'Insufficient Data' || customer.riskConfidence === 'Insufficient Data' ? (
+                  <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900">
+                    Insufficient telemetry to compute a reliable risk horizon. Connect billing, product analytics, or support signals first.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-3 gap-3 text-center">
+                    <div className="p-3 bg-gray-50 rounded-xl border border-gray-100">
+                      <span className="text-xs font-semibold text-gray-600">30-Day Index</span>
+                      <div className="text-xl font-bold text-gray-900 mt-1">
+                        {customer.churnProbability?.day30 ?? Math.round(customer.riskScore * 0.72)}/100
+                      </div>
+                    </div>
+                    <div className="p-3 bg-gray-50 rounded-xl border border-gray-100">
+                      <span className="text-xs font-semibold text-gray-600">60-Day Index</span>
+                      <div className="text-xl font-bold text-gray-900 mt-1">
+                        {customer.churnProbability?.day60 ?? Math.round(customer.riskScore * 0.86)}/100
+                      </div>
+                    </div>
+                    <div className="p-3 bg-gray-50 rounded-xl border border-gray-100">
+                      <span className="text-xs font-semibold text-gray-600">90-Day Index</span>
+                      <div className="text-xl font-bold text-gray-900 mt-1">
+                        {customer.churnProbability?.day90 ?? customer.riskScore}/100
+                      </div>
                     </div>
                   </div>
-                  <div className="p-3 bg-gray-50 rounded-xl border border-gray-100">
-                    <span className="text-xs font-semibold text-gray-600">60 Days</span>
-                    <div className="text-xl font-bold text-gray-900 mt-1">
-                      {customer.churnProbability?.day60 ?? Math.round(customer.riskScore * 0.95)}%
-                    </div>
-                  </div>
-                  <div className="p-3 bg-gray-50 rounded-xl border border-gray-100">
-                    <span className="text-xs font-semibold text-gray-600">90 Days</span>
-                    <div className="text-xl font-bold text-gray-900 mt-1">
-                      {customer.churnProbability?.day90 ?? Math.min(99, customer.riskScore + 6)}%
-                    </div>
-                  </div>
-                </div>
+                )}
               </div>
             </div>
           )}

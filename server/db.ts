@@ -76,6 +76,8 @@ export interface DbBillingPlan {
   amount_inr: number;
   currency: string;
   razorpay_plan_id: string;
+  cashfree_plan_id?: string;
+  cashfree_plan_id_env?: 'sandbox' | 'production';
   is_active: boolean;
   created_at: string;
   updated_at: string;
@@ -336,6 +338,100 @@ export interface DbAnalyticsSiteInsight {
   synced_at: string;
 }
 
+export type EarlyAccessOnboardingStage =
+  | 'invited'
+  | 'onboarding'
+  | 'data_connected'
+  | 'first_insight'
+  | 'active_collaboration'
+  | 'graduated';
+
+export interface DbEarlyAccessProfile {
+  id: string;
+  workspace_id: string;
+  cohort_label: string;
+  team_name: string;
+  primary_contact_name: string;
+  primary_contact_email: string;
+  onboarding_stage: EarlyAccessOnboardingStage;
+  retention_workflow_notes: string;
+  primary_churn_pain: string;
+  data_sources_used: string;
+  success_definition: string;
+  check_in_cadence: 'weekly' | 'biweekly' | 'async';
+  next_check_in_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type FeedbackSource =
+  | 'in_app'
+  | 'linkedin_comment'
+  | 'prospect_call'
+  | 'onboarding_call'
+  | 'email'
+  | 'support';
+
+export type FeedbackEvidenceStrength = 'strong' | 'moderate' | 'weak' | 'single_mention';
+
+export type FeedbackProductArea =
+  | 'onboarding'
+  | 'data_import'
+  | 'integrations'
+  | 'risk_scoring'
+  | 'ai_employee'
+  | 'messages'
+  | 'reports'
+  | 'billing'
+  | 'settings'
+  | 'mobile'
+  | 'other';
+
+export type FeedbackPriority = 'P0' | 'P1' | 'P2';
+
+export type FeedbackStatus =
+  | 'captured'
+  | 'validated'
+  | 'prioritized'
+  | 'planned'
+  | 'in_progress'
+  | 'testing'
+  | 'released'
+  | 'follow_up_sent'
+  | 'resolved'
+  | 'declined';
+
+export type FeedbackReleaseStatus = 'unreleased' | 'beta' | 'released';
+export type FeedbackOutcomeStatus = 'pending' | 'yes' | 'partial' | 'no';
+
+export interface DbCustomerFeedbackItem {
+  id: string;
+  workspace_id: string;
+  submitted_by_user_id: string;
+  submitted_by_name: string;
+  submitted_by_email: string;
+  source: FeedbackSource;
+  exact_statement: string;
+  underlying_problem: string;
+  current_limitation: string;
+  expected_outcome: string;
+  proposed_improvement: string;
+  evidence_strength: FeedbackEvidenceStrength;
+  is_validated_customer_request: boolean;
+  product_area: FeedbackProductArea;
+  priority: FeedbackPriority;
+  status: FeedbackStatus;
+  decision_rationale: string;
+  implementation_notes: string;
+  release_status: FeedbackReleaseStatus;
+  released_at: string | null;
+  customer_notified_at: string | null;
+  follow_up_feedback: string;
+  problem_solved: FeedbackOutcomeStatus;
+  created_at: string;
+  updated_at: string;
+}
+
 // ----------------------------------------------------------------------------
 // Database Configuration & Connection Pool
 // ----------------------------------------------------------------------------
@@ -343,17 +439,30 @@ let pgPool: Pool | null = null;
 let sqliteDb: DatabaseSync | null = null;
 let isPostgresActive = false;
 let databaseInitialized = false;
+let activeSchemaVersion: string | null = null;
+let lastDatabaseError: string | null = null;
 let initDatabasePromise: Promise<{ isPostgres: boolean; target: string }> | null = null;
+
+export const CURRENT_SCHEMA_VERSION = '2026_12_24_v1_core_and_feedback';
+const MIGRATION_ADVISORY_LOCK_KEY = 742819305;
+
+export function isDatabaseReady(): boolean {
+  return databaseInitialized;
+}
 
 export function getDatabaseStatusInfo(): {
   engine: 'postgresql' | 'sqlite';
   initialized: boolean;
   target: string;
+  schemaVersion: string | null;
+  lastError: string | null;
 } {
   return {
     engine: isPostgresActive ? 'postgresql' : 'sqlite',
     initialized: databaseInitialized,
-    target: isPostgresActive ? 'PostgreSQL' : 'SQLite WAL'
+    target: isPostgresActive ? 'PostgreSQL' : 'SQLite WAL',
+    schemaVersion: activeSchemaVersion,
+    lastError: lastDatabaseError
   };
 }
 
@@ -455,15 +564,20 @@ export async function initDatabase(): Promise<{ isPostgres: boolean; target: str
         pgPool = pool;
         isPostgresActive = true;
         console.log('[Churnveda DB] Successfully connected to PostgreSQL pool.');
-        await runPostgresMigrations(pgPool);
-        if (!isSqliteAutoMigrationDisabled()) {
+        const migResult = await runPostgresMigrations(pgPool);
+        activeSchemaVersion = migResult.version;
+        if (migResult.applied && !isSqliteAutoMigrationDisabled()) {
           await migrateSqliteFileToPostgres(pgPool);
+        } else if (!migResult.applied) {
+          console.log(`[Churnveda DB] Schema already at version ${migResult.version}; skipping redundant DDL & SQLite import.`);
         } else {
           console.log('[Churnveda DB] Skipping local SQLite auto-migration (disabled in staging/configuration).');
         }
+        lastDatabaseError = null;
         databaseInitialized = true;
         return { isPostgres: true, target: 'PostgreSQL' };
       } catch (err: any) {
+        lastDatabaseError = String(err?.message || 'connection error').slice(0, 200);
         if (pool) {
           await pool.end().catch(() => {});
         }
@@ -499,6 +613,8 @@ export async function initDatabase(): Promise<{ isPostgres: boolean; target: str
     
     runSqliteMigrations(sqliteDb);
     isPostgresActive = false;
+    activeSchemaVersion = CURRENT_SCHEMA_VERSION;
+    lastDatabaseError = null;
     databaseInitialized = true;
     console.log(`[Churnveda DB] SQLite database active at: ${dbFilePath}`);
     return { isPostgres: false, target: 'SQLite WAL (Fallback Storage)' };
@@ -971,15 +1087,41 @@ export async function migrateSqliteFileToPostgres(pool: Pool): Promise<{
 }
 
 // ----------------------------------------------------------------------------
-// SQL Migrations (Idempotent DDL)
+// SQL Migrations (Idempotent DDL + Advisory Lock + Version Tracking)
 // ----------------------------------------------------------------------------
-export async function runPostgresMigrations(pool: Pool) {
+export async function runPostgresMigrations(
+  pool: Pool,
+  options?: { force?: boolean }
+): Promise<{ applied: boolean; version: string }> {
   const client = await pool.connect();
   const clientErrHandler = (err: Error) => {
     console.warn('[Churnveda DB Migration Client Warning]:', err?.message || err);
   };
   client.on('error', clientErrHandler);
+  let lockHeld = false;
   try {
+    // Acquire PostgreSQL session-level advisory lock so concurrent boots/deploys never race DDL
+    await client.query('SELECT pg_advisory_lock($1)', [MIGRATION_ADVISORY_LOCK_KEY]);
+    lockHeld = true;
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version TEXT PRIMARY KEY,
+        applied_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
+      );
+    `);
+
+    if (!options?.force && process.env.FORCE_DB_MIGRATIONS !== 'true') {
+      const existing = await client.query(
+        'SELECT version FROM schema_migrations WHERE version = $1 LIMIT 1',
+        [CURRENT_SCHEMA_VERSION]
+      );
+      if ((existing.rowCount ?? 0) > 0) {
+        activeSchemaVersion = CURRENT_SCHEMA_VERSION;
+        return { applied: false, version: CURRENT_SCHEMA_VERSION };
+      }
+    }
+
     await client.query(`
       CREATE TABLE IF NOT EXISTS workspaces (
         id TEXT PRIMARY KEY,
@@ -1343,14 +1485,61 @@ export async function runPostgresMigrations(pool: Pool) {
       );
       CREATE INDEX IF NOT EXISTS idx_analytics_site_ws ON analytics_site_insights(workspace_id);
 
-      ALTER TABLE users ADD COLUMN IF NOT EXISTS plan_edition TEXT DEFAULT 'founding';
-      ALTER TABLE trial_verifications ADD COLUMN IF NOT EXISTS plan_edition TEXT DEFAULT 'founding';
+      CREATE TABLE IF NOT EXISTS early_access_profiles (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT UNIQUE NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        cohort_label TEXT NOT NULL DEFAULT 'Early Access (First 5–10 Teams)',
+        team_name TEXT NOT NULL DEFAULT '',
+        primary_contact_name TEXT NOT NULL DEFAULT '',
+        primary_contact_email TEXT NOT NULL DEFAULT '',
+        onboarding_stage TEXT NOT NULL DEFAULT 'onboarding',
+        retention_workflow_notes TEXT NOT NULL DEFAULT '',
+        primary_churn_pain TEXT NOT NULL DEFAULT '',
+        data_sources_used TEXT NOT NULL DEFAULT '',
+        success_definition TEXT NOT NULL DEFAULT '',
+        check_in_cadence TEXT NOT NULL DEFAULT 'weekly',
+        next_check_in_at TEXT,
+        created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+        updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS customer_feedback_items (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        submitted_by_user_id TEXT NOT NULL,
+        submitted_by_name TEXT NOT NULL DEFAULT '',
+        submitted_by_email TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL DEFAULT 'in_app',
+        exact_statement TEXT NOT NULL,
+        underlying_problem TEXT NOT NULL DEFAULT '',
+        current_limitation TEXT NOT NULL DEFAULT '',
+        expected_outcome TEXT NOT NULL DEFAULT '',
+        proposed_improvement TEXT NOT NULL DEFAULT '',
+        evidence_strength TEXT NOT NULL DEFAULT 'single_mention',
+        is_validated_customer_request BOOLEAN NOT NULL DEFAULT TRUE,
+        product_area TEXT NOT NULL DEFAULT 'other',
+        priority TEXT NOT NULL DEFAULT 'P1',
+        status TEXT NOT NULL DEFAULT 'captured',
+        decision_rationale TEXT NOT NULL DEFAULT '',
+        implementation_notes TEXT NOT NULL DEFAULT '',
+        release_status TEXT NOT NULL DEFAULT 'unreleased',
+        released_at TEXT,
+        customer_notified_at TEXT,
+        follow_up_feedback TEXT NOT NULL DEFAULT '',
+        problem_solved TEXT NOT NULL DEFAULT 'pending',
+        created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+        updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_customer_feedback_ws ON customer_feedback_items(workspace_id, status, priority);
+
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS plan_edition TEXT DEFAULT 'standard';
+      ALTER TABLE trial_verifications ADD COLUMN IF NOT EXISTS plan_edition TEXT DEFAULT 'standard';
       ALTER TABLE trial_verifications ADD COLUMN IF NOT EXISTS razorpay_subscription_id TEXT;
       ALTER TABLE trial_verifications ADD COLUMN IF NOT EXISTS autopay_status TEXT DEFAULT 'not_established';
       ALTER TABLE trial_verifications ADD COLUMN IF NOT EXISTS mandate_failure_reason TEXT;
       ALTER TABLE trial_verifications ADD COLUMN IF NOT EXISTS consent_accepted_at TEXT;
 
-      ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS plan_edition TEXT DEFAULT 'founding';
+      ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS plan_edition TEXT DEFAULT 'standard';
       ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS autopay_status TEXT DEFAULT 'not_established';
       ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS razorpay_mandate_id TEXT;
       ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS razorpay_token_id TEXT;
@@ -1388,7 +1577,18 @@ export async function runPostgresMigrations(pool: Pool) {
         END LOOP;
       END $$;
     `);
+
+    await client.query(
+      `INSERT INTO schema_migrations (version, applied_at) VALUES ($1, NOW())
+       ON CONFLICT (version) DO NOTHING`,
+      [CURRENT_SCHEMA_VERSION]
+    );
+    activeSchemaVersion = CURRENT_SCHEMA_VERSION;
+    return { applied: true, version: CURRENT_SCHEMA_VERSION };
   } finally {
+    if (lockHeld) {
+      await client.query('SELECT pg_advisory_unlock($1)', [MIGRATION_ADVISORY_LOCK_KEY]).catch(() => {});
+    }
     client.removeListener('error', clientErrHandler);
     client.release();
   }
@@ -1745,6 +1945,52 @@ function runSqliteMigrations(db: DatabaseSync) {
       synced_at TEXT NOT NULL,
       UNIQUE(workspace_id, provider_id)
     );
+
+    CREATE TABLE IF NOT EXISTS early_access_profiles (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT UNIQUE NOT NULL,
+      cohort_label TEXT NOT NULL DEFAULT 'Early Access (First 5–10 Teams)',
+      team_name TEXT NOT NULL DEFAULT '',
+      primary_contact_name TEXT NOT NULL DEFAULT '',
+      primary_contact_email TEXT NOT NULL DEFAULT '',
+      onboarding_stage TEXT NOT NULL DEFAULT 'onboarding',
+      retention_workflow_notes TEXT NOT NULL DEFAULT '',
+      primary_churn_pain TEXT NOT NULL DEFAULT '',
+      data_sources_used TEXT NOT NULL DEFAULT '',
+      success_definition TEXT NOT NULL DEFAULT '',
+      check_in_cadence TEXT NOT NULL DEFAULT 'weekly',
+      next_check_in_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS customer_feedback_items (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      submitted_by_user_id TEXT NOT NULL,
+      submitted_by_name TEXT NOT NULL DEFAULT '',
+      submitted_by_email TEXT NOT NULL DEFAULT '',
+      source TEXT NOT NULL DEFAULT 'in_app',
+      exact_statement TEXT NOT NULL,
+      underlying_problem TEXT NOT NULL DEFAULT '',
+      current_limitation TEXT NOT NULL DEFAULT '',
+      expected_outcome TEXT NOT NULL DEFAULT '',
+      proposed_improvement TEXT NOT NULL DEFAULT '',
+      evidence_strength TEXT NOT NULL DEFAULT 'single_mention',
+      is_validated_customer_request INTEGER NOT NULL DEFAULT 1,
+      product_area TEXT NOT NULL DEFAULT 'other',
+      priority TEXT NOT NULL DEFAULT 'P1',
+      status TEXT NOT NULL DEFAULT 'captured',
+      decision_rationale TEXT NOT NULL DEFAULT '',
+      implementation_notes TEXT NOT NULL DEFAULT '',
+      release_status TEXT NOT NULL DEFAULT 'unreleased',
+      released_at TEXT,
+      customer_notified_at TEXT,
+      follow_up_feedback TEXT NOT NULL DEFAULT '',
+      problem_solved TEXT NOT NULL DEFAULT 'pending',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
   `);
 
   const ensureSqliteCol = (table: string, col: string, def: string) => {
@@ -1753,14 +1999,14 @@ function runSqliteMigrations(db: DatabaseSync) {
       db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def};`);
     }
   };
-  ensureSqliteCol('users', 'plan_edition', "TEXT DEFAULT 'founding'");
-  ensureSqliteCol('trial_verifications', 'plan_edition', "TEXT DEFAULT 'founding'");
+  ensureSqliteCol('users', 'plan_edition', "TEXT DEFAULT 'standard'");
+  ensureSqliteCol('trial_verifications', 'plan_edition', "TEXT DEFAULT 'standard'");
   ensureSqliteCol('trial_verifications', 'razorpay_subscription_id', 'TEXT');
   ensureSqliteCol('trial_verifications', 'autopay_status', "TEXT DEFAULT 'not_established'");
   ensureSqliteCol('trial_verifications', 'mandate_failure_reason', 'TEXT');
   ensureSqliteCol('trial_verifications', 'consent_accepted_at', 'TEXT');
 
-  ensureSqliteCol('subscriptions', 'plan_edition', "TEXT DEFAULT 'founding'");
+  ensureSqliteCol('subscriptions', 'plan_edition', "TEXT DEFAULT 'standard'");
   ensureSqliteCol('subscriptions', 'autopay_status', "TEXT DEFAULT 'not_established'");
   ensureSqliteCol('subscriptions', 'razorpay_mandate_id', 'TEXT');
   ensureSqliteCol('subscriptions', 'razorpay_token_id', 'TEXT');
@@ -4901,6 +5147,344 @@ export const db = {
     }
   },
 
+  earlyAccessProfiles: {
+    async getByWorkspace(workspaceId: string): Promise<DbEarlyAccessProfile | null> {
+      if (!databaseInitialized) await initDatabase();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          'SELECT * FROM early_access_profiles WHERE workspace_id = $1 LIMIT 1',
+          [workspaceId]
+        );
+        return (res.rows[0] as DbEarlyAccessProfile) || null;
+      }
+      const row = sqliteDb!
+        .prepare('SELECT * FROM early_access_profiles WHERE workspace_id = ? LIMIT 1')
+        .get(workspaceId);
+      return (row as unknown as DbEarlyAccessProfile) || null;
+    },
+
+    async upsert(profile: DbEarlyAccessProfile): Promise<DbEarlyAccessProfile> {
+      if (!databaseInitialized) await initDatabase();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          `INSERT INTO early_access_profiles (
+             id, workspace_id, cohort_label, team_name, primary_contact_name, primary_contact_email,
+             onboarding_stage, retention_workflow_notes, primary_churn_pain, data_sources_used,
+             success_definition, check_in_cadence, next_check_in_at, created_at, updated_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+           ON CONFLICT (workspace_id) DO UPDATE SET
+             cohort_label = EXCLUDED.cohort_label,
+             team_name = EXCLUDED.team_name,
+             primary_contact_name = EXCLUDED.primary_contact_name,
+             primary_contact_email = EXCLUDED.primary_contact_email,
+             onboarding_stage = EXCLUDED.onboarding_stage,
+             retention_workflow_notes = EXCLUDED.retention_workflow_notes,
+             primary_churn_pain = EXCLUDED.primary_churn_pain,
+             data_sources_used = EXCLUDED.data_sources_used,
+             success_definition = EXCLUDED.success_definition,
+             check_in_cadence = EXCLUDED.check_in_cadence,
+             next_check_in_at = EXCLUDED.next_check_in_at,
+             updated_at = EXCLUDED.updated_at
+           RETURNING *`,
+          [
+            profile.id,
+            profile.workspace_id,
+            profile.cohort_label,
+            profile.team_name,
+            profile.primary_contact_name,
+            profile.primary_contact_email,
+            profile.onboarding_stage,
+            profile.retention_workflow_notes,
+            profile.primary_churn_pain,
+            profile.data_sources_used,
+            profile.success_definition,
+            profile.check_in_cadence,
+            profile.next_check_in_at,
+            profile.created_at,
+            profile.updated_at
+          ]
+        );
+        return res.rows[0] as DbEarlyAccessProfile;
+      }
+
+      sqliteDb!.prepare(
+        `INSERT INTO early_access_profiles (
+           id, workspace_id, cohort_label, team_name, primary_contact_name, primary_contact_email,
+           onboarding_stage, retention_workflow_notes, primary_churn_pain, data_sources_used,
+           success_definition, check_in_cadence, next_check_in_at, created_at, updated_at
+         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(workspace_id) DO UPDATE SET
+           cohort_label = excluded.cohort_label,
+           team_name = excluded.team_name,
+           primary_contact_name = excluded.primary_contact_name,
+           primary_contact_email = excluded.primary_contact_email,
+           onboarding_stage = excluded.onboarding_stage,
+           retention_workflow_notes = excluded.retention_workflow_notes,
+           primary_churn_pain = excluded.primary_churn_pain,
+           data_sources_used = excluded.data_sources_used,
+           success_definition = excluded.success_definition,
+           check_in_cadence = excluded.check_in_cadence,
+           next_check_in_at = excluded.next_check_in_at,
+           updated_at = excluded.updated_at`
+      ).run(
+        profile.id,
+        profile.workspace_id,
+        profile.cohort_label,
+        profile.team_name,
+        profile.primary_contact_name,
+        profile.primary_contact_email,
+        profile.onboarding_stage,
+        profile.retention_workflow_notes,
+        profile.primary_churn_pain,
+        profile.data_sources_used,
+        profile.success_definition,
+        profile.check_in_cadence,
+        profile.next_check_in_at,
+        profile.created_at,
+        profile.updated_at
+      );
+      return (await this.getByWorkspace(profile.workspace_id)) || profile;
+    }
+  },
+
+  customerFeedback: {
+    _normalizeRow(row: any): DbCustomerFeedbackItem {
+      return {
+        ...row,
+        is_validated_customer_request: Boolean(row.is_validated_customer_request),
+        released_at: row.released_at || null,
+        customer_notified_at: row.customer_notified_at || null
+      };
+    },
+
+    async listByWorkspace(workspaceId: string): Promise<DbCustomerFeedbackItem[]> {
+      if (!databaseInitialized) await initDatabase();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          'SELECT * FROM customer_feedback_items WHERE workspace_id = $1 ORDER BY updated_at DESC, created_at DESC',
+          [workspaceId]
+        );
+        return res.rows.map(r => this._normalizeRow(r));
+      }
+      const rows = sqliteDb!
+        .prepare('SELECT * FROM customer_feedback_items WHERE workspace_id = ? ORDER BY updated_at DESC, created_at DESC')
+        .all(workspaceId);
+      return (rows as any[]).map(r => this._normalizeRow(r));
+    },
+
+    async getById(workspaceId: string, id: string): Promise<DbCustomerFeedbackItem | null> {
+      if (!databaseInitialized) await initDatabase();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          'SELECT * FROM customer_feedback_items WHERE workspace_id = $1 AND id = $2 LIMIT 1',
+          [workspaceId, id]
+        );
+        return res.rows[0] ? this._normalizeRow(res.rows[0]) : null;
+      }
+      const row = sqliteDb!
+        .prepare('SELECT * FROM customer_feedback_items WHERE workspace_id = ? AND id = ? LIMIT 1')
+        .get(workspaceId, id);
+      return row ? this._normalizeRow(row) : null;
+    },
+
+    async create(item: DbCustomerFeedbackItem): Promise<DbCustomerFeedbackItem> {
+      if (!databaseInitialized) await initDatabase();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          `INSERT INTO customer_feedback_items (
+             id, workspace_id, submitted_by_user_id, submitted_by_name, submitted_by_email,
+             source, exact_statement, underlying_problem, current_limitation, expected_outcome,
+             proposed_improvement, evidence_strength, is_validated_customer_request, product_area,
+             priority, status, decision_rationale, implementation_notes, release_status,
+             released_at, customer_notified_at, follow_up_feedback, problem_solved, created_at, updated_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
+           RETURNING *`,
+          [
+            item.id,
+            item.workspace_id,
+            item.submitted_by_user_id,
+            item.submitted_by_name,
+            item.submitted_by_email,
+            item.source,
+            item.exact_statement,
+            item.underlying_problem,
+            item.current_limitation,
+            item.expected_outcome,
+            item.proposed_improvement,
+            item.evidence_strength,
+            item.is_validated_customer_request,
+            item.product_area,
+            item.priority,
+            item.status,
+            item.decision_rationale,
+            item.implementation_notes,
+            item.release_status,
+            item.released_at,
+            item.customer_notified_at,
+            item.follow_up_feedback,
+            item.problem_solved,
+            item.created_at,
+            item.updated_at
+          ]
+        );
+        return this._normalizeRow(res.rows[0]);
+      }
+
+      sqliteDb!.prepare(
+        `INSERT INTO customer_feedback_items (
+           id, workspace_id, submitted_by_user_id, submitted_by_name, submitted_by_email,
+           source, exact_statement, underlying_problem, current_limitation, expected_outcome,
+           proposed_improvement, evidence_strength, is_validated_customer_request, product_area,
+           priority, status, decision_rationale, implementation_notes, release_status,
+           released_at, customer_notified_at, follow_up_feedback, problem_solved, created_at, updated_at
+         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+      ).run(
+        item.id,
+        item.workspace_id,
+        item.submitted_by_user_id,
+        item.submitted_by_name,
+        item.submitted_by_email,
+        item.source,
+        item.exact_statement,
+        item.underlying_problem,
+        item.current_limitation,
+        item.expected_outcome,
+        item.proposed_improvement,
+        item.evidence_strength,
+        item.is_validated_customer_request ? 1 : 0,
+        item.product_area,
+        item.priority,
+        item.status,
+        item.decision_rationale,
+        item.implementation_notes,
+        item.release_status,
+        item.released_at,
+        item.customer_notified_at,
+        item.follow_up_feedback,
+        item.problem_solved,
+        item.created_at,
+        item.updated_at
+      );
+      return item;
+    },
+
+    async update(item: DbCustomerFeedbackItem): Promise<DbCustomerFeedbackItem> {
+      if (!databaseInitialized) await initDatabase();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          `UPDATE customer_feedback_items SET
+             source = $3,
+             exact_statement = $4,
+             underlying_problem = $5,
+             current_limitation = $6,
+             expected_outcome = $7,
+             proposed_improvement = $8,
+             evidence_strength = $9,
+             is_validated_customer_request = $10,
+             product_area = $11,
+             priority = $12,
+             status = $13,
+             decision_rationale = $14,
+             implementation_notes = $15,
+             release_status = $16,
+             released_at = $17,
+             customer_notified_at = $18,
+             follow_up_feedback = $19,
+             problem_solved = $20,
+             updated_at = $21
+           WHERE workspace_id = $1 AND id = $2
+           RETURNING *`,
+          [
+            item.workspace_id,
+            item.id,
+            item.source,
+            item.exact_statement,
+            item.underlying_problem,
+            item.current_limitation,
+            item.expected_outcome,
+            item.proposed_improvement,
+            item.evidence_strength,
+            item.is_validated_customer_request,
+            item.product_area,
+            item.priority,
+            item.status,
+            item.decision_rationale,
+            item.implementation_notes,
+            item.release_status,
+            item.released_at,
+            item.customer_notified_at,
+            item.follow_up_feedback,
+            item.problem_solved,
+            item.updated_at
+          ]
+        );
+        return res.rows[0] ? this._normalizeRow(res.rows[0]) : item;
+      }
+
+      sqliteDb!.prepare(
+        `UPDATE customer_feedback_items SET
+           source = ?,
+           exact_statement = ?,
+           underlying_problem = ?,
+           current_limitation = ?,
+           expected_outcome = ?,
+           proposed_improvement = ?,
+           evidence_strength = ?,
+           is_validated_customer_request = ?,
+           product_area = ?,
+           priority = ?,
+           status = ?,
+           decision_rationale = ?,
+           implementation_notes = ?,
+           release_status = ?,
+           released_at = ?,
+           customer_notified_at = ?,
+           follow_up_feedback = ?,
+           problem_solved = ?,
+           updated_at = ?
+         WHERE workspace_id = ? AND id = ?`
+      ).run(
+        item.source,
+        item.exact_statement,
+        item.underlying_problem,
+        item.current_limitation,
+        item.expected_outcome,
+        item.proposed_improvement,
+        item.evidence_strength,
+        item.is_validated_customer_request ? 1 : 0,
+        item.product_area,
+        item.priority,
+        item.status,
+        item.decision_rationale,
+        item.implementation_notes,
+        item.release_status,
+        item.released_at,
+        item.customer_notified_at,
+        item.follow_up_feedback,
+        item.problem_solved,
+        item.updated_at,
+        item.workspace_id,
+        item.id
+      );
+      return item;
+    },
+
+    async delete(workspaceId: string, id: string): Promise<boolean> {
+      if (!databaseInitialized) await initDatabase();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          'DELETE FROM customer_feedback_items WHERE workspace_id = $1 AND id = $2',
+          [workspaceId, id]
+        );
+        return (res.rowCount || 0) > 0;
+      }
+      const info = sqliteDb!
+        .prepare('DELETE FROM customer_feedback_items WHERE workspace_id = ? AND id = ?')
+        .run(workspaceId, id);
+      return Number(info.changes || 0) > 0;
+    }
+  },
+
   /**
    * GDPR/DPDP Account Data Export & Full Multi-Table Account Deletion
    */
@@ -5000,6 +5584,8 @@ export const db = {
           await del('analytics_customer_metrics', 'DELETE FROM analytics_customer_metrics WHERE workspace_id = $1', [workspaceId]);
           await del('analytics_feature_usage', 'DELETE FROM analytics_feature_usage WHERE workspace_id = $1', [workspaceId]);
           await del('analytics_site_insights', 'DELETE FROM analytics_site_insights WHERE workspace_id = $1', [workspaceId]);
+          await del('early_access_profiles', 'DELETE FROM early_access_profiles WHERE workspace_id = $1', [workspaceId]);
+          await del('customer_feedback_items', 'DELETE FROM customer_feedback_items WHERE workspace_id = $1', [workspaceId]);
           await del('audit_logs', 'DELETE FROM audit_logs WHERE workspace_id = $1 OR actor_id = $2', [workspaceId, userId]);
           await del('users', 'DELETE FROM users WHERE id = $1 OR email = $2', [userId, cleanEmail]);
           await del('workspaces', 'DELETE FROM workspaces WHERE id = $1', [workspaceId]);
@@ -5032,6 +5618,8 @@ export const db = {
         delSqlite('analytics_customer_metrics', 'DELETE FROM analytics_customer_metrics WHERE workspace_id = ?', workspaceId);
         delSqlite('analytics_feature_usage', 'DELETE FROM analytics_feature_usage WHERE workspace_id = ?', workspaceId);
         delSqlite('analytics_site_insights', 'DELETE FROM analytics_site_insights WHERE workspace_id = ?', workspaceId);
+        delSqlite('early_access_profiles', 'DELETE FROM early_access_profiles WHERE workspace_id = ?', workspaceId);
+        delSqlite('customer_feedback_items', 'DELETE FROM customer_feedback_items WHERE workspace_id = ?', workspaceId);
         delSqlite('audit_logs', 'DELETE FROM audit_logs WHERE workspace_id = ? OR actor_id = ?', workspaceId, userId);
         delSqlite('users', 'DELETE FROM users WHERE id = ? OR email = ?', userId, cleanEmail);
         delSqlite('workspaces', 'DELETE FROM workspaces WHERE id = ?', workspaceId);

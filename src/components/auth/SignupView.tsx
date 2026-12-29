@@ -19,12 +19,7 @@ import {
 } from 'lucide-react';
 import { authService, validatePasswordRequirements } from '../../services/authService';
 import { apiService, setStoredAuthToken } from '../../services/api';
-import {
-  buildRazorpayOneTimeOptions,
-  buildRazorpaySubscriptionOptions,
-  getAuthoritativePlan
-} from '../../services/razorpayConfig';
-import { ensureRazorpaySdk } from '../../services/razorpaySdk';
+import { PAYMENT_UNAVAILABLE_MESSAGE, getAuthoritativePlan } from '../../config/billingDisclosures';
 import {
   CENTRAL_PRICING,
   TRIAL_CONFIG,
@@ -370,169 +365,15 @@ export const SignupView: React.FC<SignupViewProps> = ({
         authService.setCurrentUser(signupRes.user);
       }
 
-      const sdkReady = await ensureRazorpaySdk();
-      if (!sdkReady || typeof (window as any).Razorpay === 'undefined') {
-        setIsLoading(false);
-        setErrorMessage('Razorpay Checkout SDK could not load. Please check your connection and try again.');
-        return;
-      }
-
-      const normalizedTier = (selectedPlan === 'starter' || selectedPlan === 'pro' ? selectedPlan : 'growth') as 'starter' | 'growth' | 'pro';
-      const customerName = name.trim();
-      const customerEmail = email.trim();
-
-      if (billingCycle === 'annual') {
-        // 2A. Create server-side one-time order for Annual billing in selected currency
-        const orderRes = await apiService.createRazorpayOrder({
-          plan: normalizedTier,
-          billingCycle: 'annual',
-          currency,
-          customerName,
-          customerEmail,
-          planEdition,
-          isFoundingOffer: false
-        });
-
-        if (!orderRes.success || !orderRes.orderId) {
-          throw new Error(orderRes.error || 'Failed to initialize annual Razorpay order.');
-        }
-
-        const orderCurrency = orderRes.currency || 'INR';
-        const options = buildRazorpayOneTimeOptions({
-          keyId: orderRes.keyId,
-          orderId: orderRes.orderId,
-          amountCents: orderRes.amount,
-          amount: orderRes.amount,
-          currency: orderCurrency,
-          description: `${authoritativePlan.name.toUpperCase()} (${getEditionLabel(planEdition)}) - Annual`,
-          customerName,
-          customerEmail,
-          customerPhone: phone.trim() || undefined,
-          handler: async (response: any) => {
-            try {
-              const verifyRes = await apiService.verifyRazorpayPayment({
-                razorpay_order_id: response.razorpay_order_id,
-                razorpay_payment_id: response.razorpay_payment_id,
-                razorpay_signature: response.razorpay_signature,
-                plan: normalizedTier,
-                billingCycle: 'annual',
-                amount: orderRes.amount,
-                currency: orderCurrency,
-                planEdition,
-                isFoundingOffer: false,
-                email: customerEmail
-              });
-
-              if (verifyRes.success) {
-                authService.updateSubscriptionState('active', normalizedTier, {
-                  planEdition: verifyRes.planEdition || planEdition
-                });
-                authService.clearPendingPlan();
-                onShowToast('Payment verified! Your annual Churnveda subscription is now active.', 'success');
-                onAuthenticated();
-                onNavigate('payment-success', {
-                  payment_id: response.razorpay_payment_id,
-                  plan: normalizedTier,
-                  billing: 'annual',
-                  amount: String((verifyRes as any).amountUsd || currentPrice)
-                });
-              } else {
-                setErrorMessage(verifyRes.error || 'Payment verification failed.');
-              }
-            } catch (verErr: any) {
-              setErrorMessage(verErr?.message || 'Payment verification failed.');
-            } finally {
-              setIsLoading(false);
-            }
-          },
-          onDismiss: () => {
-            setIsLoading(false);
-            onShowToast('Checkout closed before payment completion. Your account is saved as pending payment.', 'info');
-          }
-        });
-
-        const rzp = new (window as any).Razorpay(options);
-        rzp.on('payment.failed', (resp: any) => {
-          setIsLoading(false);
-          setErrorMessage(resp?.error?.description || 'Razorpay payment failed or was declined.');
-        });
-        rzp.open();
-        return;
-      }
-
-      // 2B. Create server-side recurring Razorpay Subscription for Monthly billing
-      const sub = await apiService.createRazorpaySubscription({
-        tier: normalizedTier,
-        billing_cycle: 'monthly',
-        planEdition,
-        consentAccepted: true
-      });
-
-      if (!sub.success || !sub.subscriptionId) {
-        throw new Error(sub.error || 'Failed to initialize Razorpay subscription.');
-      }
-
-      const options = buildRazorpaySubscriptionOptions({
-        keyId: sub.keyId,
-        subscriptionId: sub.subscriptionId,
-        planName: `${authoritativePlan.name.toUpperCase()} (${getEditionLabel(planEdition)})`,
-        customerName,
-        customerEmail,
-        customerPhone: phone.trim() || undefined,
-        cardOnly: true,
-        handler: async (response: any) => {
-          try {
-            const verifyRes = await apiService.verifyRazorpaySubscription({
-              razorpay_subscription_id: response.razorpay_subscription_id,
-              razorpay_payment_id: response.razorpay_payment_id,
-              razorpay_signature: response.razorpay_signature,
-              tier: normalizedTier,
-              billing_cycle: 'monthly',
-              planEdition,
-              email: customerEmail
-            });
-
-            if (verifyRes.success) {
-              authService.updateSubscriptionState('active', normalizedTier, {
-                planEdition: verifyRes.planEdition || planEdition,
-                autopayStatus: (verifyRes.autopay_status as any) || 'active'
-              });
-              authService.clearPendingPlan();
-              onShowToast('Subscription verified! Your Churnveda workspace is now active.', 'success');
-              onAuthenticated();
-              onNavigate('payment-success', {
-                subscription_id: response.razorpay_subscription_id,
-                plan: normalizedTier,
-                billing: 'monthly',
-                amount: String((verifyRes as any).amountUsd || sub.amountUsd || currentPrice)
-              });
-            } else {
-              setErrorMessage(verifyRes.error || 'Subscription verification failed.');
-            }
-          } catch (verErr: any) {
-            setErrorMessage(verErr?.message || 'Subscription verification failed.');
-          } finally {
-            setIsLoading(false);
-          }
-        },
-        onDismiss: () => {
-          setIsLoading(false);
-          onShowToast('Checkout closed before mandate completion. Your account is saved as pending payment.', 'info');
-        }
-      });
-
-      const rzp = new (window as any).Razorpay(options);
-      rzp.on('payment.failed', (resp: any) => {
-        setIsLoading(false);
-        setErrorMessage(resp?.error?.description || 'Subscription authorization failed.');
-      });
-      rzp.open();
+      setIsLoading(false);
+      onShowToast('Account created! Complete payment securely via Cashfree to activate your plan.', 'success');
+      onNavigate('billing-verify');
     } catch (err: any) {
       setIsLoading(false);
       if (err.message?.toLowerCase().includes('already exists')) {
         setErrorMessage('An account already exists with this email. Please log in or reset your password.');
       } else {
-        setErrorMessage(err.message || 'Razorpay subscription initiation failed.');
+        setErrorMessage(err.message || 'Could not complete signup.');
       }
     }
   };

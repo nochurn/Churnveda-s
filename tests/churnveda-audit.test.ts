@@ -37,10 +37,8 @@ async function waitForServerReady(timeoutMs = 25000): Promise<void> {
       const res = await fetch(`${baseUrl}/api/health`);
       if (res.ok) {
         const data = await res.json();
-        if (data?.status === 'ok') {
-          // Ensure bootReadyPromise (DB init + Vite/static middleware) has completed
-          const cfgRes = await fetch(`${baseUrl}/api/razorpay/config`);
-          if (cfgRes.ok) return;
+        if (data?.status === 'ok' && data?.dbReady === true) {
+          return;
         }
       }
     } catch {
@@ -374,11 +372,14 @@ describe('Churnveda End-to-End QA, Security, Billing & Feature Audit Suite', () 
     const platformAttempt = await apiJson('/api/admin/platform/overview', { token: tokenA });
     assert.equal(platformAttempt.status, 403);
 
-    // 5. Public config endpoint must never leak secrets
+    // 5. Public config endpoints must never leak secrets, and removed Razorpay config route stays 404
+    const authConfig = await apiJson('/api/auth/config');
+    assert.equal(authConfig.status, 200);
+    assert.equal(authConfig.rawText.includes(TEST_RZP_SECRET), false);
+    assert.equal(authConfig.rawText.includes(TEST_RZP_WEBHOOK_SECRET), false);
+
     const rzpConfig = await apiJson('/api/razorpay/config');
-    assert.equal(rzpConfig.status, 200);
-    assert.equal(rzpConfig.rawText.includes(TEST_RZP_SECRET), false);
-    assert.equal(rzpConfig.rawText.includes(TEST_RZP_WEBHOOK_SECRET), false);
+    assert.equal(rzpConfig.status, 404);
   });
 
   test('Section C & D: Customer CRUD, CSV strict validation (no fake rows), PDF validation, deduplication & CSV formula injection defense', async () => {
@@ -689,189 +690,83 @@ describe('Churnveda End-to-End QA, Security, Billing & Feature Audit Suite', () 
     assert.equal(directSend.data.status, 'FAILED');
   });
 
-  test('Section L: Razorpay $1 trial verification, USD/INR handling, HMAC verification, idempotency, order integrity & webhook replay protection', async () => {
-    // 0. Requesting discontinued Founding Member Edition is rejected with 403 FOUNDING_ELIGIBILITY_UNAVAILABLE
-    const missingFoundingPlan = await apiJson('/api/billing/trial-verification-order', {
+  test('Section L: Provider-neutral billing entitlement security (Razorpay removed, PAYMENT_GATEWAY_NOT_CONFIGURED, Founding blocked, no client self-activation)', async () => {
+    // 1. Removed Razorpay endpoints must return 404 (no fake compatibility endpoints)
+    for (const [method, endpoint] of [
+      ['GET', '/api/razorpay/config'],
+      ['GET', '/api/razorpay/status'],
+      ['POST', '/api/razorpay/create-order'],
+      ['POST', '/api/razorpay/verify-payment'],
+      ['POST', '/api/razorpay/webhook']
+    ] as const) {
+      const res = await apiJson(endpoint, { method, token: tokenA, body: method === 'POST' ? {} : undefined });
+      assert.equal(res.status, 404, `Removed endpoint ${method} ${endpoint} must return 404`);
+    }
+
+    // 2. Unavailable payment gateway endpoints must return 503 PAYMENT_GATEWAY_NOT_CONFIGURED
+    const unauthUpgrade = await apiJson('/api/billing/upgrade', { method: 'POST', body: { plan: 'enterprise' } });
+    assert.equal(unauthUpgrade.status, 401);
+
+    for (const endpoint of [
+      '/api/billing/trial-verification-order',
+      '/api/billing/verify-trial-payment',
+      '/api/billing/upgrade',
+      '/api/billing/activate-subscription',
+      '/api/create-order',
+      '/api/verify-payment',
+      '/api/create-subscription',
+      '/api/create-checkout-session'
+    ]) {
+      const res = await apiJson(endpoint, {
+        method: 'POST',
+        token: tokenA,
+        body: { tier: 'growth', billing_cycle: 'monthly', plan: 'growth', currency: 'USD', amount: 1 }
+      });
+      assert.equal(res.status, 503, `${endpoint} must return 503 while payment gateway is unconfigured`);
+      assert.equal(res.data.code, 'PAYMENT_GATEWAY_NOT_CONFIGURED');
+      assert.equal(res.data.success, false);
+    }
+
+    // 3. Discontinued Founding Edition cannot be requested or self-activated
+    const foundingAttempt = await apiJson('/api/billing/upgrade-edition', {
       method: 'POST',
       token: tokenA,
-      body: { tier: 'starter', billing_cycle: 'monthly', plan_edition: 'founding', currency: 'USD' }
+      body: { planEdition: 'founding' }
     });
-    assert.equal(missingFoundingPlan.status, 403);
-    assert.equal(missingFoundingPlan.data.code, 'FOUNDING_ELIGIBILITY_UNAVAILABLE');
+    assert.equal(foundingAttempt.status, 403);
+    assert.equal(foundingAttempt.data.code, 'FOUNDING_ELIGIBILITY_UNAVAILABLE');
 
-    // 1. Create $1 USD trial verification order for User A on Standard ($99/mo)
-    const trialOrderUsd = await apiJson('/api/billing/trial-verification-order', {
+    // 4. Unverified trial cannot self-activate paid entitlement via upgrade-edition
+    const editionUpgradeAttempt = await apiJson('/api/billing/upgrade-edition', {
       method: 'POST',
       token: tokenA,
-      body: { tier: 'starter', billing_cycle: 'monthly', plan_edition: 'standard', currency: 'USD' }
+      body: { planEdition: 'standard' }
     });
-    assert.equal(trialOrderUsd.status, 200);
-    assert.equal(trialOrderUsd.data.amount, 100);
-    assert.equal(trialOrderUsd.data.currency, 'USD');
-    const orderIdUsd = trialOrderUsd.data.orderId;
+    assert.equal(editionUpgradeAttempt.status, 402);
+    assert.equal(editionUpgradeAttempt.data.requiresPayment, true);
 
-    // 2. Reject invalid HMAC signature
-    const badSig = await apiJson('/api/billing/verify-trial-payment', {
+    // 5. Raw PAN/CVC rejected and saving masked metadata never marks billing active/paid
+    const rawCardAttempt = await apiJson('/api/billing/payment-method', {
       method: 'POST',
       token: tokenA,
-      body: {
-        razorpay_order_id: orderIdUsd,
-        razorpay_payment_id: 'pay_test_trial_1',
-        razorpay_signature: 'invalid_forged_sig'
-      }
+      body: { cardNumber: '4242424242424242', cvc: '123', cardholderName: 'Alice Audit' }
     });
-    assert.equal(badSig.status, 400);
+    assert.equal(rawCardAttempt.status, 400);
 
-    // 3. Cross-tenant user B CANNOT verify User A's order (403)
-    const validSigA = hmacHex(TEST_RZP_SECRET, `${orderIdUsd}|pay_test_trial_1`);
-    const crossVerify = await apiJson('/api/billing/verify-trial-payment', {
-      method: 'POST',
-      token: tokenB,
-      body: {
-        razorpay_order_id: orderIdUsd,
-        razorpay_payment_id: 'pay_test_trial_1',
-        razorpay_signature: validSigA
-      }
-    });
-    assert.equal(crossVerify.status, 403);
-
-    // 4. User A verifies with valid HMAC
-    const verify1 = await apiJson('/api/billing/verify-trial-payment', {
+    const maskedMeta = await apiJson('/api/billing/payment-method', {
       method: 'POST',
       token: tokenA,
-      body: {
-        razorpay_order_id: orderIdUsd,
-        razorpay_payment_id: 'pay_test_trial_1',
-        razorpay_signature: validSigA
-      }
+      body: { cardNumber: '4242', cardholderName: 'Alice Audit', expMonth: 12, expYear: 2029 }
     });
-    assert.equal(verify1.status, 200);
-    assert.equal(verify1.data.trial_started, true);
-    const firstTrialEndsAt = verify1.data.trial_ends_at;
+    assert.equal(maskedMeta.status, 200);
+    assert.notEqual(maskedMeta.data.user.billingStatus, 'active');
+    assert.notEqual(maskedMeta.data.user.paymentStatus, 'paid');
 
-    // 5. Idempotent replay preserves exact stored trial_ends_at without extending 14 days again
-    await new Promise((r) => setTimeout(r, 25));
-    const verifyReplay = await apiJson('/api/billing/verify-trial-payment', {
-      method: 'POST',
-      token: tokenA,
-      body: {
-        razorpay_order_id: orderIdUsd,
-        razorpay_payment_id: 'pay_test_trial_1',
-        razorpay_signature: validSigA
-      }
-    });
-    assert.equal(verifyReplay.status, 200);
-    assert.equal(verifyReplay.data.already_verified, true);
-    assert.equal(verifyReplay.data.trial_ends_at, firstTrialEndsAt);
-
-    // 6. Unauthenticated guest INR trial order is REJECTED (401); authenticated INR order succeeds
-    const guestInrOrder = await apiJson('/api/billing/trial-verification-order', {
-      method: 'POST',
-      body: { tier: 'growth', billing_cycle: 'monthly', currency: 'INR', email: 'indian.founder@example.com' }
-    });
-    assert.equal(guestInrOrder.status, 401);
-
-    const authInrOrder = await apiJson('/api/billing/trial-verification-order', {
-      method: 'POST',
-      token: tokenA,
-      body: { tier: 'growth', billing_cycle: 'monthly', currency: 'INR', email: 'alice.audit@example.com' }
-    });
-    assert.equal(authInrOrder.status, 200);
-    assert.equal(authInrOrder.data.currency, 'INR');
-    assert.ok(authInrOrder.data.amount >= 5000);
-
-    // 7. Unauthenticated create-order is REJECTED (401)
-    const guestCheckoutOrder = await apiJson('/api/razorpay/create-order', {
-      method: 'POST',
-      body: { plan: 'growth', billingCycle: 'monthly', currency: 'INR' }
-    });
-    assert.equal(guestCheckoutOrder.status, 401);
-
-    // 7b. Authenticated Checkout Order ignores client price tampering and enforces fixed published Standard Growth = $199 / ₹18,913
-    const checkoutOrder = await apiJson('/api/razorpay/create-order', {
-      method: 'POST',
-      token: tokenA,
-      body: {
-        plan: 'growth',
-        billingCycle: 'monthly',
-        currency: 'INR',
-        planEdition: 'standard',
-        amount: 1, // tampered client field must be ignored
-        price: 1
-      }
-    });
-    assert.equal(checkoutOrder.status, 200);
-    assert.equal(checkoutOrder.data.amountUsd, 199);
-    assert.equal(checkoutOrder.data.currency, 'INR');
-    assert.equal(checkoutOrder.data.amount, 1891300);
-    assert.equal(checkoutOrder.data.pricingSource, 'fixed_published_config');
-
-    const checkoutSig = hmacHex(TEST_RZP_SECRET, `${checkoutOrder.data.orderId}|pay_test_upgrade_1`);
-    const verifyCheckout = await apiJson('/api/razorpay/verify-payment', {
-      method: 'POST',
-      token: tokenA,
-      body: {
-        razorpay_order_id: checkoutOrder.data.orderId,
-        razorpay_payment_id: 'pay_test_upgrade_1',
-        razorpay_signature: checkoutSig
-      }
-    });
-    assert.equal(verifyCheckout.status, 200);
-    assert.equal(verifyCheckout.data.plan, 'growth');
-    assert.equal(verifyCheckout.data.billingStatus, 'active');
-
-    // 8. Webhook security & idempotency
-    const missingSigWh = await apiJson('/api/razorpay/webhook', {
-      method: 'POST',
-      body: { event: 'payment.captured', payload: {} }
-    });
-    assert.equal(missingSigWh.status, 401);
-
-    const forgedSigWh = await apiJson('/api/razorpay/webhook', {
-      method: 'POST',
-      headers: { 'x-razorpay-signature': 'deadbeef' },
-      body: { event: 'payment.captured', payload: {} }
-    });
-    assert.equal(forgedSigWh.status, 400);
-
-    const whPayload = {
-      id: 'evt_audit_cancel_001',
-      event: 'subscription.cancelled',
-      payload: {
-        subscription: {
-          entity: {
-            id: 'sub_rzp_audit_001',
-            notes: {
-              workspaceId: workspaceA,
-              customerEmail: 'alice.audit@example.com'
-            }
-          }
-        }
-      }
-    };
-    const whRaw = JSON.stringify(whPayload);
-    const whSig = hmacHex(TEST_RZP_WEBHOOK_SECRET, whRaw);
-
-    const whFirst = await apiJson('/api/razorpay/webhook', {
-      method: 'POST',
-      headers: { 'x-razorpay-signature': whSig, 'x-razorpay-event-id': 'evt_audit_cancel_001' },
-      body: whPayload
-    });
-    assert.equal(whFirst.status, 200);
-
-    // Replay same webhook event ID -> idempotent skip
-    const whReplay = await apiJson('/api/razorpay/webhook', {
-      method: 'POST',
-      headers: { 'x-razorpay-signature': whSig, 'x-razorpay-event-id': 'evt_audit_cancel_001' },
-      body: whPayload
-    });
-    assert.equal(whReplay.status, 200);
-    assert.equal(whReplay.data.message, 'Event already processed');
-
-    // Confirm User A's billing_status is now cancelled
-    const meAfterCancel = await apiJson('/api/auth/me', { token: tokenA });
-    assert.equal(meAfterCancel.status, 200);
-    assert.equal(meAfterCancel.data.user.billingStatus, 'cancelled');
+    // 6. Confirm User A remains trialing (not active/paid) after all attempts
+    const meCheck = await apiJson('/api/auth/me', { token: tokenA });
+    assert.equal(meCheck.status, 200);
+    assert.equal(meCheck.data.user.billingStatus, 'trialing');
+    assert.notEqual(meCheck.data.user.paymentStatus, 'paid');
   });
 
   test('Post-QA Task 3: Server-backed active sessions without fabricated metadata or raw token leakage', async () => {

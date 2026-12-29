@@ -317,7 +317,7 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({ page, initialEma
               <section className="space-y-2">
                 <h2 className="text-sm font-bold text-gray-900">5. Refund Processing Timeline</h2>
                 <p>
-                  Refunds are processed through Razorpay to the original payment method. Depending on your bank or credit card issuer, funds typically reflect in your account within 5 to 10 business days.
+                  Refunds are processed through the original payment processor to the original payment method. Depending on your bank or credit card issuer, funds typically reflect in your account within 5 to 10 business days.
                 </p>
               </section>
             </div>
@@ -470,10 +470,10 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({ page, initialEma
                         <td className="p-2.5">USA / Global Cloud</td>
                       </tr>
                       <tr>
-                        <td className="p-2.5 font-bold text-gray-900">Razorpay Inc.</td>
-                        <td className="p-2.5">Payment gateway & subscriptions</td>
-                        <td className="p-2.5">Customer billing token, plan fee</td>
-                        <td className="p-2.5">PCI-DSS L1 Vault</td>
+                        <td className="p-2.5 font-bold text-gray-900">Payment Processor (Pending Selection)</td>
+                        <td className="p-2.5">Payment gateway &amp; subscriptions (previous gateway removed; new provider pending DPA execution)</td>
+                        <td className="p-2.5">Customer billing token, plan fee (once enabled)</td>
+                        <td className="p-2.5">TBD prior to activation</td>
                       </tr>
                       <tr>
                         <td className="p-2.5 font-bold text-gray-900">Meta (WhatsApp Cloud API)</td>
@@ -482,7 +482,7 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({ page, initialEma
                         <td className="p-2.5">Meta Infrastructure</td>
                       </tr>
                       <tr>
-                        <td className="p-2.5 font-bold text-gray-900">Resend / AWS SES</td>
+                        <td className="p-2.5 font-bold text-gray-900">Resend (Email API)</td>
                         <td className="p-2.5">Outbound retention emails</td>
                         <td className="p-2.5">Recipient email & approved message body</td>
                         <td className="p-2.5">USA / EU</td>
@@ -718,7 +718,9 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({ page, initialEma
                       </label>
                       <input
                         id="contact-name"
+                        name="name"
                         type="text"
+                        autoComplete="name"
                         required
                         value={contactName}
                         onChange={(e) => setContactName(e.target.value)}
@@ -732,7 +734,9 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({ page, initialEma
                       </label>
                       <input
                         id="contact-email"
+                        name="email"
                         type="email"
+                        autoComplete="email"
                         required
                         value={contactEmail}
                         onChange={(e) => setContactEmail(e.target.value)}
@@ -746,7 +750,9 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({ page, initialEma
                       </label>
                       <input
                         id="contact-company"
+                        name="company"
                         type="text"
+                        autoComplete="organization"
                         value={contactCompany}
                         onChange={(e) => setContactCompany(e.target.value)}
                         placeholder="Acme SaaS Inc"
@@ -759,6 +765,7 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({ page, initialEma
                       </label>
                       <textarea
                         id="contact-msg"
+                        name="message"
                         rows={3}
                         required
                         value={contactMessage}
@@ -773,6 +780,7 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({ page, initialEma
                       <label htmlFor="contact-consent-cb" className="flex items-start gap-2 text-[11px] text-gray-600 cursor-pointer select-none">
                         <input
                           id="contact-consent-cb"
+                          name="consent"
                           type="checkbox"
                           required
                           checked={contactConsent}

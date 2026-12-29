@@ -57,16 +57,22 @@ async function migrate() {
     client.removeListener('error', clientErrHandler);
     client.release();
 
-    // 1. Run core schema DDL migrations (workspaces, users, sessions, subscriptions, customers, etc.)
-    await runPostgresMigrations(pool);
-    console.log('✅ [Churnveda Migration] Schema DDL tables and constraints verified.');
+    // 1. Run core schema DDL migrations (advisory-locked + versioned)
+    const migResult = await runPostgresMigrations(pool);
+    if (migResult.applied) {
+      console.log(`✅ [Churnveda Migration] Schema version ${migResult.version} applied cleanly.`);
+    } else {
+      console.log(`ℹ️ [Churnveda Migration] Schema already at version ${migResult.version}; skipping redundant DDL.`);
+    }
 
-    // 1b. Migrate any existing local SQLite data before default/demo seeding (never in staging)
-    if (!isSqliteAutoMigrationDisabled()) {
+    // 1b. Migrate any existing local SQLite data only when schema was newly applied (never in staging)
+    if (migResult.applied && !isSqliteAutoMigrationDisabled()) {
       const sqliteMigration = await migrateSqliteFileToPostgres(pool);
       if (sqliteMigration.migrated) {
         console.log('✅ [Churnveda Migration] Local SQLite data migrated into PostgreSQL:', sqliteMigration.counts);
       }
+    } else if (!migResult.applied) {
+      console.log('ℹ️ [Churnveda Migration] Skipping local SQLite auto-migration on already-versioned schema.');
     } else {
       console.log('ℹ️ [Churnveda Migration] Local SQLite auto-migration disabled (staging safeguard active).');
     }

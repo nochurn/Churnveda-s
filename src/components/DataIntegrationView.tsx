@@ -33,8 +33,6 @@ import {
   Columns
 } from 'lucide-react';
 import { CANONICAL_CSV_FIELDS, inspectCsvText } from '../utils/csvMapper';
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
 import {
   IntegrationStatus,
   IntegrationCategoryKey,
@@ -44,7 +42,6 @@ import {
 import {
   startStripeConnect,
   disconnectStripeIntegration,
-  connectRazorpayClient,
   connectWhatsAppIntegration,
   connectResendIntegration,
   connectIntercomIntegration,
@@ -218,9 +215,6 @@ export const DataIntegrationView: React.FC<DataIntegrationViewProps> = ({
   const [stripeOAuthError, setStripeOAuthError] = useState<string | null>(stripeCallbackError);
 
   // Provider credential form states (cleared immediately on close; never pre-filled with stored secrets)
-  const [rzpKeyId, setRzpKeyId] = useState('');
-  const [rzpKeySecret, setRzpKeySecret] = useState('');
-  const [rzpWebhookSecret, setRzpWebhookSecret] = useState('');
 
   const [waAccessToken, setWaAccessToken] = useState('');
   const [waPhoneNumberId, setWaPhoneNumberId] = useState('');
@@ -427,8 +421,6 @@ export const DataIntegrationView: React.FC<DataIntegrationViewProps> = ({
     switch (id) {
       case 'stripe':
         return <CreditCard className="w-5 h-5 text-indigo-700" />;
-      case 'razorpay':
-        return <CreditCard className="w-5 h-5 text-blue-700" />;
       case 'gmail':
         return <Mail className="w-5 h-5 text-rose-600" />;
       case 'whatsapp':
@@ -450,9 +442,6 @@ export const DataIntegrationView: React.FC<DataIntegrationViewProps> = ({
 
   const resetCredentialInputs = () => {
     setModalError(null);
-    setRzpKeyId('');
-    setRzpKeySecret('');
-    setRzpWebhookSecret('');
     setWaAccessToken('');
     setWaPhoneNumberId('');
     setWaBusinessAccountId('');
@@ -540,27 +529,6 @@ export const DataIntegrationView: React.FC<DataIntegrationViewProps> = ({
       setModalError(err?.message || 'Failed to load Gmail threads');
     } finally {
       setGmailLoadingThreads(false);
-    }
-  };
-
-  const handleRazorpaySubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setModalBusy(true);
-    setModalError(null);
-    try {
-      const res = await connectRazorpayClient({
-        keyId: rzpKeyId,
-        keySecret: rzpKeySecret,
-        webhookSecret: rzpWebhookSecret || undefined
-      });
-      if (onRefreshIntegrations) await onRefreshIntegrations();
-      if (onRefreshCustomers) await onRefreshCustomers();
-      if (onShowToast) onShowToast(res.message || 'Razorpay account connected.', 'success');
-      closeModal();
-    } catch (err: any) {
-      setModalError(err?.message || 'Failed to verify Razorpay credentials.');
-    } finally {
-      setModalBusy(false);
     }
   };
 
@@ -835,8 +803,12 @@ export const DataIntegrationView: React.FC<DataIntegrationViewProps> = ({
     if (onShowToast) onShowToast('Downloaded official Churnveda CSV template.', 'success');
   };
 
-  const handleDownloadSamplePdf = () => {
+  const handleDownloadSamplePdf = async () => {
     try {
+      const [{ default: jsPDF }, { default: autoTable }] = await Promise.all([
+        import('jspdf'),
+        import('jspdf-autotable')
+      ]);
       const doc = new jsPDF();
       doc.setFillColor(15, 23, 42);
       doc.rect(0, 0, 210, 28, 'F');
@@ -1013,11 +985,6 @@ export const DataIntegrationView: React.FC<DataIntegrationViewProps> = ({
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
   };
-
-  const razorpayClientWebhookUrl =
-    typeof window !== 'undefined'
-      ? `${window.location.origin}/api/integrations/razorpay/webhook/${encodeURIComponent(workspaceId)}`
-      : `/api/integrations/razorpay/webhook/${encodeURIComponent(workspaceId)}`;
 
   const renderStatusIndicator = (item: IntegrationStatus) => {
     if (item.connectionType === 'coming_soon' || item.status === 'coming_soon') {
@@ -1216,7 +1183,7 @@ export const DataIntegrationView: React.FC<DataIntegrationViewProps> = ({
           className="px-4 py-2 bg-blue-900 hover:bg-blue-800 text-white rounded-lg text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5"
         >
           <Plug className="w-3.5 h-3.5" />
-          <span>{item.id === 'razorpay' ? 'Connect Razorpay Account' : 'Connect Account'}</span>
+          <span>Connect Account</span>
         </button>
         <span className="text-[11px] text-slate-500">Guided setup</span>
       </div>
@@ -1355,7 +1322,7 @@ export const DataIntegrationView: React.FC<DataIntegrationViewProps> = ({
               </div>
               <h2 className="text-base font-bold">Start with Billing + Communication + Usage Signals</h2>
               <p className="text-xs text-slate-300 max-w-2xl">
-                Connect <strong>Stripe</strong> or <strong>Razorpay</strong> for failed payment alerts, add <strong>Gmail</strong> or{' '}
+                Connect <strong>Stripe</strong> for failed payment alerts, add <strong>Gmail</strong> or{' '}
                 <strong>WhatsApp Cloud API</strong> to reach founders quickly, and pair <strong>Mixpanel</strong> to catch silent inactivity before renewal.
               </p>
             </div>
@@ -1922,113 +1889,6 @@ export const DataIntegrationView: React.FC<DataIntegrationViewProps> = ({
         );
       })()}
 
-      {/* 2. RAZORPAY CLIENT ACCOUNT CONNECT / MANAGE MODAL */}
-      {activeModalProvider === 'razorpay' && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-xl border border-slate-200 max-w-lg w-full p-6 space-y-4 shadow-xl">
-            <div className="flex items-start justify-between border-b border-slate-100 pb-3">
-              <div className="flex items-center gap-2.5">
-                <CreditCard className="w-5 h-5 text-blue-700" />
-                <div>
-                  <h3 className="text-base font-bold text-slate-900">Connect Client Razorpay Account</h3>
-                  <p className="text-xs text-slate-500">Sync your customers, subscriptions &amp; payment failures</p>
-                </div>
-              </div>
-              <button onClick={closeModal} className="text-slate-400 hover:text-slate-600 p-1 cursor-pointer">
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="p-3 bg-blue-50 border border-blue-200 rounded-lg text-xs text-blue-950 space-y-1">
-              <p className="font-semibold">Separate from your Churnveda subscription billing</p>
-              <p className="text-blue-900">
-                In your Razorpay Dashboard, open <strong>Account &amp; Settings → API Keys</strong> to copy your{' '}
-                <strong>Key ID</strong> and <strong>Key Secret</strong>. Credentials are encrypted with AES-256-GCM on our server.
-              </p>
-            </div>
-
-            {modalError && (
-              <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800 flex items-start gap-2">
-                <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-                <span>{modalError}</span>
-              </div>
-            )}
-
-            <form onSubmit={handleRazorpaySubmit} className="space-y-3 text-xs">
-              <div>
-                <label className="font-semibold text-slate-700 block mb-1">Razorpay Key ID</label>
-                <input
-                  type="text"
-                  required
-                  value={rzpKeyId}
-                  onChange={(e) => setRzpKeyId(e.target.value)}
-                  placeholder="rzp_live_..."
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-xs"
-                />
-              </div>
-              <div>
-                <label className="font-semibold text-slate-700 block mb-1">Razorpay Key Secret</label>
-                <input
-                  type="password"
-                  required
-                  value={rzpKeySecret}
-                  onChange={(e) => setRzpKeySecret(e.target.value)}
-                  placeholder="Enter your Razorpay Key Secret"
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-xs"
-                />
-              </div>
-              <div>
-                <label className="font-semibold text-slate-700 block mb-1">
-                  Client Webhook Secret <span className="text-slate-400 font-normal">(optional, recommended for real-time alerts)</span>
-                </label>
-                <input
-                  type="password"
-                  value={rzpWebhookSecret}
-                  onChange={(e) => setRzpWebhookSecret(e.target.value)}
-                  placeholder="Optional webhook signing secret"
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-xs"
-                />
-              </div>
-
-              <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg space-y-1">
-                <span className="text-[11px] font-semibold text-slate-700 block">Your workspace Razorpay webhook URL:</span>
-                <div className="flex items-center justify-between gap-2">
-                  <code className="text-[10px] text-slate-600 truncate font-mono">{razorpayClientWebhookUrl}</code>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(razorpayClientWebhookUrl);
-                      if (onShowToast) onShowToast('Copied webhook URL.', 'info');
-                    }}
-                    className="px-2 py-1 bg-white border border-slate-200 rounded text-[11px] font-semibold text-slate-700 shrink-0 cursor-pointer flex items-center gap-1"
-                  >
-                    <Copy className="w-3 h-3" />
-                    <span>Copy</span>
-                  </button>
-                </div>
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={closeModal}
-                  className="px-3.5 py-2 text-slate-600 hover:bg-slate-100 rounded-lg font-semibold cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={modalBusy}
-                  className="px-4 py-2 bg-blue-900 hover:bg-blue-800 text-white rounded-lg font-semibold flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
-                >
-                  {modalBusy && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
-                  <span>{modalBusy ? 'Verifying & Syncing...' : 'Verify & Connect'}</span>
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
 
       {/* 3. GMAIL MANAGE / INBOX PREVIEW MODAL */}
       {activeModalProvider === 'gmail' && (

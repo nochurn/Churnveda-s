@@ -42,11 +42,11 @@ export const RoadmapMetricsView: React.FC = () => {
     },
     {
       week: 'Week 4',
-      title: 'Razorpay & HubSpot Live Sync & ROI Reports',
+      title: 'Payment Provider & HubSpot Live Sync & ROI Reports',
       status: 'Ready for Rollout',
       statusColor: 'bg-purple-100 text-purple-800 border-purple-300',
       items: [
-        'Razorpay webhooks for payment failed, subscription updated, and smart retry tracking',
+        'Payment provider webhooks for payment failed, subscription updated, and smart retry tracking',
         'HubSpot deal stage & ticket sync to monitor champion departures and open CS issues',
         'Board-ready executive PDF report generator calculating net retained revenue (NRR)',
         'Logical workspace isolation, customer data purge trigger, and privacy disclosures'
@@ -57,51 +57,51 @@ export const RoadmapMetricsView: React.FC = () => {
   const successMetrics = [
     {
       label: 'Time to First Value',
-      current: '7.4 mins',
+      current: 'Not measured yet',
       target: '≤ 8 mins',
-      status: 'On Target',
-      statusType: 'success',
-      desc: 'Time from signup to reviewing first revenue-prioritized retention action.'
+      status: 'Tracking Needed',
+      statusType: 'pending',
+      desc: 'Median time from signup to reviewing a first evidence-backed retention action with an early-access team.'
     },
     {
-      label: 'First-Session Data Ingestion',
-      current: '78.2%',
+      label: 'First-Session Data Connection',
+      current: 'Not measured yet',
       target: '≥ 70%',
-      status: 'On Target',
-      statusType: 'success',
-      desc: 'Percentage of new founders who either load demo dataset or upload a CSV in step 2.'
+      status: 'Tracking Needed',
+      statusType: 'pending',
+      desc: 'Share of new early-access workspaces connecting billing, product analytics, or real CSV data on day 1.'
     },
     {
       label: 'Week-1 Action Execution Rate',
-      current: '66.4%',
+      current: 'Not measured yet',
       target: '≥ 60%',
-      status: 'On Target',
-      statusType: 'success',
-      desc: 'Users who execute at least one outreach email or executive call within 7 days.'
+      status: 'Tracking Needed',
+      statusType: 'pending',
+      desc: 'Teams approving and sending at least one contextual retention follow-up within 7 days.'
     },
     {
-      label: 'Weekly Active Usage (WAU / Total)',
-      current: '49.1%',
+      label: 'Weekly Active Usage',
+      current: 'Not measured yet',
       target: '≥ 45%',
-      status: 'On Target',
-      statusType: 'success',
-      desc: 'Founders and CSMs returning at least once weekly to resolve their Today queue.'
+      status: 'Tracking Needed',
+      statusType: 'pending',
+      desc: 'Early-access teams returning weekly to review risk changes and log intervention outcomes.'
     },
     {
-      label: 'Protected MRR / Customer',
-      current: '$18,450 / mo',
-      target: '≥ $5,000',
-      status: 'Exceeded',
-      statusType: 'exceeded',
-      desc: 'Average recurring revenue actively rescued by customers using Churnveda playbooks.'
+      label: 'Actual Verified Saved MRR',
+      current: 'Live data only',
+      target: 'Track in Outcomes',
+      status: 'Cohort Pending',
+      statusType: 'pending',
+      desc: 'Measured strictly from customer-confirmed rescued accounts in Closed-Loop Learning — never estimated.'
     },
     {
-      label: 'Willingness to Pay (Trial Conversion)',
-      current: '34.0%',
-      target: '≥ 30%',
-      status: 'On Target',
-      statusType: 'success',
-      desc: 'Free trial teams who upgrade to Starter ($99/mo), Growth ($199/mo), or Enterprise ($349/mo) plans.'
+      label: 'Paid Conversion Willingness',
+      current: 'Not measured yet',
+      target: 'Validate with 5–10 teams',
+      status: 'Cohort Pending',
+      statusType: 'pending',
+      desc: 'Validated only after early-access teams confirm retained value and convert to Standard plans ($99 / $199 / $349).'
     }
   ];
 
@@ -113,15 +113,15 @@ export const RoadmapMetricsView: React.FC = () => {
           <div className="flex items-center gap-2">
             <span className="px-2.5 py-1 rounded-full bg-blue-700/60 text-blue-200 border border-blue-400/30 text-xs font-black uppercase tracking-wider flex items-center gap-1.5">
               <Target className="w-3.5 h-3.5 text-blue-300" />
-              Product Strategy & Implementation Roadmap
+              Product Strategy & Early-Access Targets
             </span>
-            <span className="text-xs text-blue-300 font-medium">Version 2.0-PROD</span>
+            <span className="text-xs text-blue-300 font-medium">Evidence-First Tracking</span>
           </div>
           <h1 className="text-2xl font-black tracking-tight">
             From "Churn Prediction Dashboard" to "Retention Operating System"
           </h1>
           <p className="text-xs text-blue-200/90 max-w-2xl leading-relaxed">
-            A concrete execution blueprint designed for SaaS founders and customer success heads who need to protect MRR, streamline daily interventions, and measure verifiable retention outcomes.
+            Target milestones for our first 5–10 early-access SaaS teams. No placeholder validation numbers are displayed here — metrics update only when backed by real customer outcomes.
           </p>
         </div>
       </div>
@@ -130,7 +130,7 @@ export const RoadmapMetricsView: React.FC = () => {
       <div className="space-y-3">
         <h3 className="text-sm font-bold text-gray-900 flex items-center gap-2">
           <TrendingUp className="w-4 h-4 text-emerald-600" />
-          Primary Operational Success Metrics
+          Early-Access Validation Targets (Live Measurement Pending)
         </h3>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -139,21 +139,15 @@ export const RoadmapMetricsView: React.FC = () => {
               key={idx}
               className="bg-white rounded-xl border border-gray-200 p-4 shadow-xs space-y-2"
             >
-              <div className="flex items-center justify-between text-xs">
+              <div className="flex items-center justify-between text-xs gap-2">
                 <span className="font-semibold text-gray-600">{metric.label}</span>
-                <span
-                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                    metric.statusType === 'exceeded'
-                      ? 'bg-purple-100 text-purple-800'
-                      : 'bg-emerald-100 text-emerald-800'
-                  }`}
-                >
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200 shrink-0">
                   {metric.status}
                 </span>
               </div>
 
-              <div className="flex items-baseline gap-2">
-                <span className="text-2xl font-black text-gray-950">{metric.current}</span>
+              <div className="flex items-baseline gap-2 flex-wrap">
+                <span className="text-lg font-black text-gray-900">{metric.current}</span>
                 <span className="text-xs text-gray-500">Target: {metric.target}</span>
               </div>
 

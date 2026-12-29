@@ -26,12 +26,69 @@ export function normalizeSupabaseUrl(_rawUrl?: string, _fallbackAnonKey?: string
   return '';
 }
 
+export const DEFAULT_PRODUCTION_SITE_URL = 'https://churnveda-s-2.onrender.com';
+const VERIFIED_PRODUCTION_HOST = 'churnveda-s-2.onrender.com';
+
+export function resolveCanonicalSiteUrl(): string {
+  const isProd = process.env.NODE_ENV === 'production' && !process.env.AIS_DEV_ENVIRONMENT;
+  const isStaging = String(process.env.STAGING_MODE || '').toLowerCase() === 'true' ||
+    String(process.env.APP_ENV || '').toLowerCase() === 'staging';
+
+  const allowlistedOrigins = new Set<string>([
+    DEFAULT_PRODUCTION_SITE_URL,
+    ...(process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim().replace(/\/+$/, ''))
+      .filter(Boolean)
+  ]);
+
+  const candidates = [
+    process.env.APP_URL,
+    process.env.VITE_SITE_URL,
+    process.env.NEXT_PUBLIC_SITE_URL
+  ];
+
+  for (const raw of candidates) {
+    const trimmed = (raw || '').trim().replace(/\/+$/, '');
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') continue;
+
+      const host = parsed.hostname.toLowerCase();
+      const isLocalhost = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(host);
+      if (isLocalhost) continue;
+
+      const normalized = `${parsed.protocol}//${parsed.host}${parsed.pathname === '/' ? '' : parsed.pathname}`.replace(/\/+$/, '');
+      const origin = `${parsed.protocol}//${parsed.host}`;
+
+      if (host === VERIFIED_PRODUCTION_HOST && parsed.protocol === 'https:') {
+        return normalized;
+      }
+      if (allowlistedOrigins.has(origin) && parsed.protocol === 'https:') {
+        return normalized;
+      }
+      if (isStaging && parsed.protocol === 'https:' && host.endsWith('.onrender.com')) {
+        return normalized;
+      }
+      if (!isProd && parsed.protocol === 'https:' && (host.endsWith('.run.app') || host.endsWith('.onrender.com'))) {
+        return normalized;
+      }
+      // Reject unverified custom domains so canonical/email/referral links cannot be hijacked
+    } catch {
+      continue;
+    }
+  }
+
+  return DEFAULT_PRODUCTION_SITE_URL;
+}
+
 export function getValidatedAuthConfig(): ServerAuthConfig {
   return {
     supabaseUrl: '',
     supabaseAnonKey: '',
     supabaseServiceRoleKey: '',
-    siteUrl: process.env.APP_URL || 'http://localhost:3000',
+    siteUrl: resolveCanonicalSiteUrl(),
     projectRef: 'firebase',
     isConfigured: true,
     oauthProviders: {
@@ -75,17 +132,26 @@ export async function getSupabaseUser(_req: Request): Promise<any | null> {
   return null;
 }
 
-export function setAuthCookies(res: Response, accessToken: string, _refreshToken?: string, maxAgeDays = 30) {
-  const maxAge = maxAgeDays * 24 * 60 * 60 * 1000;
+export function setAuthCookies(res: Response, accessToken: string, _refreshToken?: string, maxAgeDays = 0) {
   const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.APP_URL?.startsWith('https'));
-
-  res.cookie('cs-access-token', accessToken, {
+  const cookieOpts: {
+    httpOnly: boolean;
+    secure: boolean;
+    sameSite: 'lax';
+    path: string;
+    maxAge?: number;
+  } = {
     httpOnly: true,
     secure: isProd,
     sameSite: 'lax',
-    maxAge,
     path: '/'
-  });
+  };
+
+  if (maxAgeDays > 0) {
+    cookieOpts.maxAge = maxAgeDays * 24 * 60 * 60 * 1000;
+  }
+
+  res.cookie('cs-access-token', accessToken, cookieOpts);
 }
 
 export function clearAuthCookies(res: Response) {

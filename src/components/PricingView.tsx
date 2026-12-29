@@ -26,12 +26,9 @@ import {
   INR_FIXED_PAYMENT_DISCLOSURE,
   INR_MONTHLY_PAYMENT_DISCLOSURE,
   ONE_TIME_PAYMENT_DISCLOSURE,
-  USD_RECURRING_CARD_DISCLOSURE,
-  buildRazorpayOneTimeOptions,
-  buildRazorpaySubscriptionOptions,
-  getAuthoritativePlan
-} from '../services/razorpayConfig';
-import { ensureRazorpaySdk } from '../services/razorpaySdk';
+  PAYMENT_UNAVAILABLE_MESSAGE,
+  USD_RECURRING_CARD_DISCLOSURE
+} from '../config/billingDisclosures';
 
 import {
   PlanEdition,
@@ -158,8 +155,11 @@ export const PricingView: React.FC<PricingViewProps> = ({
   // Canonical site URL for referral links (matches backend APP_URL / VITE_SITE_URL config)
   const [canonicalSiteUrl, setCanonicalSiteUrl] = useState<string>(() => {
     const envUrl = ((import.meta as any).env?.VITE_SITE_URL || '').trim().replace(/\/+$/, '');
-    if (envUrl && envUrl.startsWith('http')) return envUrl;
-    return typeof window !== 'undefined' ? window.location.origin.replace(/\/+$/, '') : '';
+    if (envUrl && envUrl.startsWith('http') && !/localhost|127\.0\.0\.1/i.test(envUrl)) return envUrl;
+    if (typeof window !== 'undefined' && !/localhost|127\.0\.0\.1/i.test(window.location.hostname)) {
+      return window.location.origin.replace(/\/+$/, '');
+    }
+    return 'https://churnveda-s-2.onrender.com';
   });
 
   // Referral link state
@@ -263,191 +263,21 @@ export const PricingView: React.FC<PricingViewProps> = ({
     }
   };
 
-  // Instant checkout via Razorpay
+  // Route signed-in users to Billing Settings for Cashfree checkout
   const handleRazorpayCheckout = async (planId: string) => {
     const selectedCycle: 'monthly' | 'annual' = isAnnual ? 'annual' : 'monthly';
-    const isFoundingEligible = false;
-
     if (!authService.isAuthenticated() && !authService.getCurrentUser()) {
       setSelectedPlan(planId);
       authService.setPendingPlan({ tier: planId, billingCycle: selectedCycle, planEdition: offerMode });
-      if (onShowToast) {
-        onShowToast('Please create an account or sign in to complete your Razorpay checkout.', 'info');
-      }
-      handleRedirectToSignup();
+      handleRedirectToSignup(planId);
       return;
     }
-
-    const currentUser = authService.getCurrentUser();
-    const customerName = name.trim() || currentUser?.name || 'SaaS Founder';
-    const customerEmail = email.trim() || currentUser?.email || 'founder@example.com';
-
-    setIsSubmitting(true);
-    try {
-      if (onShowToast) onShowToast('Connecting to Razorpay payment gateway...', 'info');
-
-      if (selectedCycle === 'annual') {
-        // Annual billing uses the One-Time Order Checkout Flow in the selected currency
-        const orderRes = await apiService.createRazorpayOrder({
-          plan: planId,
-          billingCycle: 'annual',
-          currency,
-          customerName,
-          customerEmail,
-          isFoundingOffer: isFoundingEligible,
-          planEdition: offerMode
-        });
-
-        if (!orderRes.success) {
-          throw new Error(orderRes.error || 'Failed to initialize Razorpay order');
-        }
-
-        const sdkReady = await ensureRazorpaySdk();
-        if (!sdkReady || typeof (window as any).Razorpay === 'undefined') {
-          if (onShowToast) {
-            onShowToast('Razorpay Checkout SDK could not load. Please check your internet connection and try again.', 'error');
-          }
-          setIsSubmitting(false);
-          return;
-        }
-
-        const orderCurrency = orderRes.currency || 'INR';
-        const options = buildRazorpayOneTimeOptions({
-          keyId: orderRes.keyId,
-          orderId: orderRes.orderId,
-          amountCents: orderRes.amount,
-          amount: orderRes.amount,
-          currency: orderCurrency,
-          description: `${getAuthoritativePlan(planId, offerMode).name.toUpperCase()} - Annual`,
-          customerName,
-          customerEmail,
-          handler: async (response: any) => {
-            try {
-              const verifyRes = await apiService.verifyRazorpayPayment({
-                razorpay_order_id: response.razorpay_order_id,
-                razorpay_payment_id: response.razorpay_payment_id,
-                razorpay_signature: response.razorpay_signature,
-                plan: planId,
-                billingCycle: 'annual',
-                amount: orderRes.amount,
-                currency: orderCurrency,
-                isFoundingOffer: isFoundingEligible,
-                planEdition: offerMode,
-                email: customerEmail
-              });
-
-              if (verifyRes.success) {
-                authService.updateSubscriptionState('active', planId as 'starter' | 'growth' | 'pro', {
-                  planEdition: offerMode,
-                  autopayStatus: 'not_established'
-                });
-                authService.clearPendingPlan();
-                if (onShowToast) {
-                  onShowToast(`Annual Razorpay payment verified! Upgraded to ${planId.toUpperCase()}.`, 'success');
-                }
-                if (onNavigate) onNavigate('dashboard');
-              } else {
-                if (onShowToast) onShowToast(verifyRes.error || 'Payment signature verification failed.', 'error');
-              }
-            } catch (verErr: any) {
-              if (onShowToast) onShowToast('Verification error: ' + verErr.message, 'error');
-            } finally {
-              setIsSubmitting(false);
-            }
-          },
-          onDismiss: () => {
-            setIsSubmitting(false);
-          }
-        });
-
-        const rzp = new (window as any).Razorpay(options);
-        rzp.on('payment.failed', (resp: any) => {
-          setIsSubmitting(false);
-          if (onShowToast) {
-            onShowToast(resp?.error?.description || 'Razorpay payment failed or was declined.', 'error');
-          }
-        });
-        rzp.open();
-        return;
-      }
-
-      // Monthly billing uses Recurring Subscription Card Mandate Flow
-      const subRes = await apiService.createRazorpaySubscription({
-        tier: planId as 'starter' | 'growth' | 'pro',
-        billing_cycle: 'monthly',
-        isFoundingOffer: isFoundingEligible,
-        planEdition: offerMode,
-        consentAccepted: true
-      });
-
-      if (!subRes.success || !subRes.subscriptionId) {
-        throw new Error(subRes.error || 'Failed to initialize recurring subscription');
-      }
-
-      const sdkReady = await ensureRazorpaySdk();
-      if (!sdkReady || typeof (window as any).Razorpay === 'undefined') {
-        if (onShowToast) {
-          onShowToast('Razorpay Checkout SDK could not load. Please check your internet connection and try again.', 'error');
-        }
-        setIsSubmitting(false);
-        return;
-      }
-
-      const options = buildRazorpaySubscriptionOptions({
-        keyId: subRes.keyId,
-        subscriptionId: subRes.subscriptionId,
-        planName: getAuthoritativePlan(planId, offerMode).name.toUpperCase(),
-        customerName,
-        customerEmail,
-        cardOnly: true,
-        handler: async (response: any) => {
-          try {
-            const verifyRes = await apiService.verifyRazorpaySubscription({
-              razorpay_subscription_id: response.razorpay_subscription_id,
-              razorpay_payment_id: response.razorpay_payment_id,
-              razorpay_signature: response.razorpay_signature,
-              tier: planId,
-              billing_cycle: 'monthly',
-              isFoundingOffer: isFoundingEligible,
-              planEdition: offerMode,
-              email: customerEmail
-            });
-
-            if (verifyRes.success) {
-              authService.updateSubscriptionState('active', planId as 'starter' | 'growth' | 'pro', {
-                planEdition: verifyRes.planEdition || offerMode,
-                autopayStatus: (verifyRes.autopay_status as any) || 'active'
-              });
-              authService.clearPendingPlan();
-              if (onShowToast) {
-                onShowToast(`Monthly recurring subscription activated for ${planId.toUpperCase()}!`, 'success');
-              }
-              if (onNavigate) onNavigate('dashboard');
-            } else {
-              if (onShowToast) onShowToast(verifyRes.error || 'Subscription verification failed.', 'error');
-            }
-          } catch (verErr: any) {
-            if (onShowToast) onShowToast('Verification error: ' + verErr.message, 'error');
-          } finally {
-            setIsSubmitting(false);
-          }
-        },
-        onDismiss: () => {
-          setIsSubmitting(false);
-        }
-      });
-
-      const rzp = new (window as any).Razorpay(options);
-      rzp.on('payment.failed', (resp: any) => {
-        setIsSubmitting(false);
-        if (onShowToast) {
-          onShowToast(resp?.error?.description || 'Subscription mandate authorization failed.', 'error');
-        }
-      });
-      rzp.open();
-    } catch (err: any) {
-      setIsSubmitting(false);
-      if (onShowToast) onShowToast(err.message || 'Razorpay checkout failed.', 'error');
+    if (onNavigate) {
+      onNavigate('billing', { plan: planId, billing: selectedCycle });
+      return;
+    }
+    if (onShowToast) {
+      onShowToast(PAYMENT_UNAVAILABLE_MESSAGE, 'info');
     }
   };
 
@@ -584,7 +414,11 @@ export const PricingView: React.FC<PricingViewProps> = ({
           Save 1 customer, pay for your whole year.
         </h1>
         <p className="text-xs sm:text-sm text-gray-600 max-w-xl mx-auto">
-          All plans include an automated <strong>14-day free trial</strong> with instant Razorpay, Mixpanel, and Intercom telemetry synchronization.
+          {isTrialExpired ? (
+            <>Your 14-day free trial has ended. Select a plan below to restore full access with Mixpanel, PostHog, and Intercom telemetry synchronization.</>
+          ) : (
+            <>All plans include an automated <strong>14-day free trial</strong> with no credit card required at signup and Mixpanel, PostHog, and Intercom telemetry synchronization.</>
+          )}
         </p>
 
         {/* Billing Interval & Currency Switchers */}
@@ -651,7 +485,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
 
         <p className="text-[11px] text-gray-500 max-w-lg mx-auto">
           {currency === 'INR'
-            ? 'Fixed published INR rates for Indian customers via Razorpay. Save ~16% with annual billing.'
+            ? 'Fixed published INR rates for Indian customers processed via Cashfree. Save ~16% with annual billing.'
             : 'Fixed published USD rates for international customers. Save ~16% with annual billing (up to 2 months free on Enterprise).'}
         </p>
       </div>
@@ -769,11 +603,15 @@ export const PricingView: React.FC<PricingViewProps> = ({
                   {dynamicCapacityLabel}
                 </p>
 
-                {/* Annual Savings Badge */}
+                {/* Annual Savings / Trial Status Badge */}
                 <div className="min-h-[26px] mt-1.5">
                   {isAnnual ? (
                     <span className="savings-badge inline-flex items-center text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full">
                       {currency === 'INR' ? tier.annualSavingsBadgeInr : tier.annualSavingsBadge}
+                    </span>
+                  ) : isTrialExpired ? (
+                    <span className="inline-flex items-center text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-0.5 rounded-full">
+                      Trial ended — upgrade to continue
                     </span>
                   ) : (
                     <span className="inline-flex items-center text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full">
@@ -808,17 +646,20 @@ export const PricingView: React.FC<PricingViewProps> = ({
                 <button
                   type="button"
                   id={`select-plan-${tier.id}`}
+                  disabled={tier.id !== 'pro' && isTrialExpired && isSubmitting}
                   onClick={(e) => {
                     e.stopPropagation();
                     if (tier.id === 'pro') {
                       handleSelectPlan('pro');
                       const el = document.getElementById('signup-form');
                       if (el) el.scrollIntoView({ behavior: 'smooth' });
+                    } else if (isTrialExpired) {
+                      handleRazorpayCheckout(tier.id);
                     } else {
                       handleStartTrialVerification(tier.id);
                     }
                   }}
-                  className={`select-btn w-full py-3 rounded-xl text-xs font-bold transition-all shadow-xs cursor-pointer flex items-center justify-center gap-1.5 ${
+                  className={`select-btn w-full py-3 rounded-xl text-xs font-bold transition-all shadow-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-1.5 ${
                     isSelected
                       ? 'bg-[#1E3A8A] text-white hover:bg-blue-800 ring-2 ring-blue-400/30'
                       : tier.isPopular
@@ -831,6 +672,14 @@ export const PricingView: React.FC<PricingViewProps> = ({
                       <Building className="w-3.5 h-3.5 text-blue-900" />
                       <span>Contact Sales</span>
                     </>
+                  ) : isTrialExpired ? (
+                    <span>
+                      {isSubmitting
+                        ? 'Checking Checkout...'
+                        : isAnnual
+                        ? `Upgrade to ${tier.name} (Annual)`
+                        : `Subscribe to ${tier.name}`}
+                    </span>
                   ) : isAnnual ? (
                     <span>Start 14-Day Free Trial (Annual)</span>
                   ) : (
@@ -841,6 +690,8 @@ export const PricingView: React.FC<PricingViewProps> = ({
                 <div className="text-[10px] text-center text-gray-500 mt-2 font-medium">
                   {tier.id === 'pro'
                     ? 'Custom contracts • Dedicated onboarding • SLA'
+                    : isTrialExpired
+                    ? 'Your 14-day free trial has ended • Paid plan required • Cancel anytime'
                     : 'No credit card required at signup • 14-day free trial • Cancel anytime'}
                 </div>
                 <div className="text-[10px] text-center text-gray-500 mt-1">
@@ -882,7 +733,11 @@ export const PricingView: React.FC<PricingViewProps> = ({
               <div className="text-[11px] text-gray-600 font-medium mt-0.5 flex items-center gap-2 flex-wrap">
                 <span>Billing currency: <strong className="text-blue-900">{currency}</strong></span>
                 <span className="text-gray-400">·</span>
-                <span className="text-gray-500">14-day free trial (no card required at signup)</span>
+                <span className={isTrialExpired ? 'text-amber-800 font-semibold' : 'text-gray-500'}>
+                  {isTrialExpired
+                    ? 'Trial ended — paid plan required'
+                    : '14-day free trial (no card required at signup)'}
+                </span>
               </div>
               <div className="text-[10px] text-blue-900/80">
                 {currency === 'INR'
@@ -893,23 +748,47 @@ export const PricingView: React.FC<PricingViewProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => handleRedirectToSignup()}
-              className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#1E3A8A] hover:bg-blue-800 text-white text-xs font-bold rounded-lg transition-colors shadow-2xs cursor-pointer"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>Start Free Trial ({activeFormattedPrice})</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleStartTrialVerification(selectedPlan as any)}
-              className="inline-flex items-center gap-1 px-3 py-2 bg-white hover:bg-gray-50 text-gray-700 border border-gray-200 text-xs font-semibold rounded-lg transition-colors shadow-2xs cursor-pointer"
-            >
-              <CreditCard className="w-3.5 h-3.5 text-gray-500" />
-              <span>{currentUser ? 'Activate Paid Billing' : 'Full Signup'}</span>
-              <ArrowRight className="w-3.5 h-3.5 text-gray-400" />
-            </button>
+            {isTrialExpired && selectedPlan !== 'pro' ? (
+              <>
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={() => handleRazorpayCheckout(selectedPlan)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#1E3A8A] hover:bg-blue-800 disabled:opacity-50 text-white text-xs font-bold rounded-lg transition-colors shadow-2xs cursor-pointer"
+                >
+                  <CreditCard className="w-3.5 h-3.5" />
+                  <span>{isSubmitting ? 'Connecting...' : `Pay ${activeFormattedPrice}`}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigate?.('billing')}
+                  className="inline-flex items-center gap-1 px-3 py-2 bg-white hover:bg-gray-50 text-gray-700 border border-gray-200 text-xs font-semibold rounded-lg transition-colors shadow-2xs cursor-pointer"
+                >
+                  <span>Billing Settings</span>
+                  <ArrowRight className="w-3.5 h-3.5 text-gray-400" />
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => handleRedirectToSignup()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#1E3A8A] hover:bg-blue-800 text-white text-xs font-bold rounded-lg transition-colors shadow-2xs cursor-pointer"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Start Free Trial ({activeFormattedPrice})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleStartTrialVerification(selectedPlan as any)}
+                  className="inline-flex items-center gap-1 px-3 py-2 bg-white hover:bg-gray-50 text-gray-700 border border-gray-200 text-xs font-semibold rounded-lg transition-colors shadow-2xs cursor-pointer"
+                >
+                  <CreditCard className="w-3.5 h-3.5 text-gray-500" />
+                  <span>{currentUser ? 'Activate Paid Billing' : 'Full Signup'}</span>
+                  <ArrowRight className="w-3.5 h-3.5 text-gray-400" />
+                </button>
+              </>
+            )}
           </div>
         </div>
 
@@ -929,13 +808,16 @@ export const PricingView: React.FC<PricingViewProps> = ({
             <form onSubmit={handleSalesContactSubmit} className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                  <label htmlFor="sales-name" className="block text-xs font-semibold text-gray-700 mb-1">
                     Your Name <span className="text-red-500">*</span>
                   </label>
                   <div className="relative">
-                    <User className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <User className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
                     <input
+                      id="sales-name"
+                      name="name"
                       type="text"
+                      autoComplete="name"
                       required
                       value={name}
                       onChange={(e) => setName(e.target.value)}
@@ -946,13 +828,16 @@ export const PricingView: React.FC<PricingViewProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                  <label htmlFor="sales-email" className="block text-xs font-semibold text-gray-700 mb-1">
                     Work Email <span className="text-red-500">*</span>
                   </label>
                   <div className="relative">
-                    <Mail className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <Mail className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
                     <input
+                      id="sales-email"
+                      name="email"
                       type="email"
+                      autoComplete="email"
                       required
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
@@ -965,13 +850,16 @@ export const PricingView: React.FC<PricingViewProps> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                  <label htmlFor="sales-company" className="block text-xs font-semibold text-gray-700 mb-1">
                     Company Name <span className="text-red-500">*</span>
                   </label>
                   <div className="relative">
-                    <Building className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <Building className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
                     <input
+                      id="sales-company"
+                      name="company"
                       type="text"
+                      autoComplete="organization"
                       required
                       value={company}
                       onChange={(e) => setCompany(e.target.value)}
@@ -982,10 +870,14 @@ export const PricingView: React.FC<PricingViewProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                  <label htmlFor="sales-customer-count" className="block text-xs font-semibold text-gray-700 mb-1">
                     Active Customer Count
                   </label>
-                  <select className="w-full px-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-lg text-gray-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]/20 focus:border-[#1E3A8A]">
+                  <select
+                    id="sales-customer-count"
+                    name="customerCount"
+                    className="w-full px-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-lg text-gray-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]/20 focus:border-[#1E3A8A]"
+                  >
                     <option>5,000 - 15,000 Accounts</option>
                     <option>15,000 - 50,000 Accounts</option>
                     <option>50,000+ Accounts</option>
@@ -994,10 +886,12 @@ export const PricingView: React.FC<PricingViewProps> = ({
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-gray-700 mb-1">
+                <label htmlFor="sales-notes" className="block text-xs font-semibold text-gray-700 mb-1">
                   Specific Requirements or Integration Questions
                 </label>
                 <textarea
+                  id="sales-notes"
+                  name="notes"
                   rows={2}
                   value={salesNotes}
                   onChange={(e) => setSalesNotes(e.target.value)}
@@ -1008,8 +902,10 @@ export const PricingView: React.FC<PricingViewProps> = ({
 
               {/* Explicit Consent Checkbox (unchecked by default) */}
               <div className="pt-1">
-                <label className="flex items-start gap-2 text-xs text-gray-600 cursor-pointer select-none">
+                <label htmlFor="sales-consent" className="flex items-start gap-2 text-xs text-gray-600 cursor-pointer select-none">
                   <input
+                    id="sales-consent"
+                    name="salesConsent"
                     type="checkbox"
                     required
                     checked={salesConsent}
@@ -1051,6 +947,55 @@ export const PricingView: React.FC<PricingViewProps> = ({
               </div>
             </form>
           </div>
+        ) : isTrialExpired && currentUser ? (
+          <div className="space-y-4">
+            <div className="border-b border-gray-100 pb-4">
+              <h3 className="text-base font-bold text-gray-900 flex items-center gap-2">
+                <CreditCard className="w-4 h-4 text-[#1E3A8A]" />
+                Upgrade to {activeTier.name} to Restore Access
+              </h3>
+              <p className="text-xs text-gray-600 mt-0.5">
+                Your 14-day free trial has ended. Complete checkout securely via Cashfree to restore access—all your customer data and retention drafts are preserved.
+              </p>
+            </div>
+            <div className="flex flex-col sm:flex-row items-center gap-3">
+              <button
+                type="button"
+                onClick={() => handleRazorpayCheckout(selectedPlan)}
+                disabled={isSubmitting}
+                className="w-full sm:w-auto px-6 py-2.5 bg-[#1E3A8A] hover:bg-blue-800 disabled:opacity-50 text-white text-xs font-bold rounded-xl transition-all shadow-xs flex items-center justify-center gap-2 cursor-pointer"
+              >
+                {currency === 'INR' ? (
+                  <Smartphone className="w-4 h-4 text-emerald-300" aria-hidden="true" />
+                ) : (
+                  <CreditCard className="w-4 h-4 text-cyan-300" aria-hidden="true" />
+                )}
+                <span>
+                  {isSubmitting
+                    ? 'Opening Checkout...'
+                    : `Pay with Cashfree (${activeFormattedPrice})`}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate?.('billing')}
+                className="w-full sm:w-auto px-4 py-2.5 border border-gray-200 hover:bg-gray-50 text-gray-800 text-xs font-semibold rounded-xl transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <span>Open Billing Settings</span>
+                <ArrowRight className="w-3.5 h-3.5 text-gray-400" />
+              </button>
+            </div>
+            {currency === 'INR' && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-gray-600">
+                <span className="font-medium text-gray-500">Pay via:</span>
+                <span className="px-2 py-0.5 bg-gray-50 border border-gray-200 rounded-md font-semibold text-gray-800">GPay</span>
+                <span className="px-2 py-0.5 bg-gray-50 border border-gray-200 rounded-md font-semibold text-gray-800">PhonePe</span>
+                <span className="px-2 py-0.5 bg-gray-50 border border-gray-200 rounded-md font-semibold text-gray-800">Paytm</span>
+                <span className="px-2 py-0.5 bg-gray-50 border border-gray-200 rounded-md font-semibold text-gray-800">UPI</span>
+                <span className="px-2 py-0.5 bg-gray-50 border border-gray-200 rounded-md font-medium text-gray-700">Cards &amp; Netbanking</span>
+              </div>
+            )}
+          </div>
         ) : (
           <div>
             <div className="border-b border-gray-100 pb-4 mb-5">
@@ -1066,13 +1011,16 @@ export const PricingView: React.FC<PricingViewProps> = ({
             <form onSubmit={handleInlineSignupSubmit} className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                  <label htmlFor="trial-name" className="block text-xs font-semibold text-gray-700 mb-1">
                     Full Name <span className="text-red-500">*</span>
                   </label>
                   <div className="relative">
-                    <User className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <User className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
                     <input
+                      id="trial-name"
+                      name="name"
                       type="text"
+                      autoComplete="name"
                       required
                       value={name}
                       onChange={(e) => setName(e.target.value)}
@@ -1083,13 +1031,16 @@ export const PricingView: React.FC<PricingViewProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                  <label htmlFor="trial-email" className="block text-xs font-semibold text-gray-700 mb-1">
                     Work Email <span className="text-red-500">*</span>
                   </label>
                   <div className="relative">
-                    <Mail className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <Mail className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
                     <input
+                      id="trial-email"
+                      name="email"
                       type="email"
+                      autoComplete="email"
                       required
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
@@ -1102,13 +1053,16 @@ export const PricingView: React.FC<PricingViewProps> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                  <label htmlFor="trial-company" className="block text-xs font-semibold text-gray-700 mb-1">
                     Company Name <span className="text-red-500">*</span>
                   </label>
                   <div className="relative">
-                    <Building className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <Building className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
                     <input
+                      id="trial-company"
+                      name="company"
                       type="text"
+                      autoComplete="organization"
                       required
                       value={company}
                       onChange={(e) => setCompany(e.target.value)}
@@ -1119,13 +1073,16 @@ export const PricingView: React.FC<PricingViewProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                  <label htmlFor="trial-password" className="block text-xs font-semibold text-gray-700 mb-1">
                     Password <span className="text-red-500">*</span>
                   </label>
                   <div className="relative">
-                    <Lock className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <Lock className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
                     <input
+                      id="trial-password"
+                      name="password"
                       type="password"
+                      autoComplete="new-password"
                       required
                       value={password}
                       onChange={(e) => {
@@ -1141,13 +1098,16 @@ export const PricingView: React.FC<PricingViewProps> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                  <label htmlFor="trial-confirm-password" className="block text-xs font-semibold text-gray-700 mb-1">
                     Confirm Password <span className="text-red-500">*</span>
                   </label>
                   <div className="relative">
-                    <Lock className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <Lock className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
                     <input
+                      id="trial-confirm-password"
+                      name="confirmPassword"
                       type="password"
+                      autoComplete="new-password"
                       required
                       value={confirmPassword}
                       onChange={(e) => {
@@ -1179,8 +1139,10 @@ export const PricingView: React.FC<PricingViewProps> = ({
 
               {/* Explicit Consent Checkbox (unchecked by default) */}
               <div className="pt-1">
-                <label className="flex items-start gap-2 text-xs text-gray-600 cursor-pointer select-none">
+                <label htmlFor="trial-consent" className="flex items-start gap-2 text-xs text-gray-600 cursor-pointer select-none">
                   <input
+                    id="trial-consent"
+                    name="trialConsent"
                     type="checkbox"
                     required
                     checked={inlineConsent}
@@ -1235,11 +1197,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
                 >
                   <CreditCard className="w-4 h-4 text-cyan-300" />
                   <span>
-                    {isAnnual
-                      ? `Pay ${activeFormattedPrice} via Razorpay`
-                      : currency === 'INR'
-                      ? `Activate Billing (${activeFormattedPrice})`
-                      : 'Authorize USD Card Mandate'}
+                    {`Pay with Cashfree (${activeFormattedPrice})`}
                   </span>
                 </button>
 
@@ -1410,7 +1368,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
           <div className="p-3.5 bg-gray-50 rounded-xl space-y-1 border border-gray-100">
             <span className="font-bold text-gray-900">How does billing and plan switching work?</span>
             <p className="text-gray-600 leading-relaxed">
-              Payments are processed securely via Razorpay. You can upgrade or downgrade anytime; changes are prorated automatically. {TRIAL_CONFIG.annualSavingsDisclosure}
+              Secure payments are processed via Cashfree Payment Gateway. You can upgrade or downgrade anytime from Billing Settings. {TRIAL_CONFIG.annualSavingsDisclosure}
             </p>
           </div>
 
@@ -1424,7 +1382,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
           <div className="p-3.5 bg-gray-50 rounded-xl space-y-1 border border-gray-100">
             <span className="font-bold text-gray-900">Is my customer & billing data secure?</span>
             <p className="text-gray-600 leading-relaxed">
-              Yes. All telemetry is encrypted at rest using AES-256 and in transit via TLS 1.3. We only require read-only permissions for Razorpay, Mixpanel, and Intercom.
+              Yes. All telemetry is encrypted at rest using AES-256 and in transit via TLS 1.3. We only require read-only permissions for connected billing, analytics, and support tools.
             </p>
           </div>
 
@@ -1474,7 +1432,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
           if (onShowToast) {
             onShowToast(
               result.autopay_authorized
-                ? `${currency === 'INR' ? 'INR' : '$1.00 USD'} verification & Autopay authorized for ${result.tier.toUpperCase()}.`
+                ? `Billing authorization recorded for ${result.tier.toUpperCase()}.`
                 : result.message,
               result.autopay_authorized ? 'success' : 'info'
             );

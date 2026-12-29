@@ -12,7 +12,6 @@ export default defineConfig(({ mode }) => {
 
   const siteUrl = env.VITE_SITE_URL || env.NEXT_PUBLIC_SITE_URL || env.APP_URL || env.URL || 'http://localhost:3000';
   const apiUrl = env.VITE_API_URL || env.API_URL || '';
-  const razorpayKey = env.VITE_RAZORPAY_KEY_ID || env.RAZORPAY_KEY_ID || '';
 
   const firebaseDefines = resolvedFirebase.isStaging
     ? {
@@ -71,11 +70,14 @@ export default defineConfig(({ mode }) => {
       'import.meta.env.VITE_SITE_URL': JSON.stringify(siteUrl),
       'process.env.VITE_API_URL': JSON.stringify(apiUrl),
       'import.meta.env.VITE_API_URL': JSON.stringify(apiUrl),
-      'process.env.VITE_RAZORPAY_KEY_ID': JSON.stringify(razorpayKey),
-      'import.meta.env.VITE_RAZORPAY_KEY_ID': JSON.stringify(razorpayKey),
       ...firebaseDefines
     },
     build: {
+      modulePreload: {
+        resolveDependencies: (_filename, deps) => {
+          return deps.filter((dep) => !dep.includes('vendor-pdf'));
+        }
+      },
       rollupOptions: {
         output: {
           manualChunks: {

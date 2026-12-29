@@ -13,7 +13,8 @@ import {
   AlertCircle,
   ShieldCheck,
   Plug,
-  Activity
+  Activity,
+  MessageSquarePlus
 } from 'lucide-react';
 import { authService } from '../services/authService';
 import { getPlanPricing } from '../config/pricing';
@@ -91,6 +92,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
       id: 'usage-intelligence',
       label: 'Usage Intelligence',
       icon: Activity,
+      badge: null
+    },
+    {
+      id: 'feedback',
+      label: 'Feedback Loop',
+      icon: MessageSquarePlus,
       badge: null
     },
     {

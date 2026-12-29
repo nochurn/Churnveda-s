@@ -185,7 +185,7 @@ export const ActionQueueView: React.FC<ActionQueueViewProps> = ({
         <div className="space-y-1">
           <h2 className="text-xl font-bold text-gray-900">Action Queue is empty</h2>
           <p className="text-xs text-gray-600 max-w-sm mx-auto">
-            Connect Stripe, Razorpay, or import customer CSV data to rank your highest-priority retention actions.
+            Connect Stripe or import customer CSV data to rank your highest-priority retention actions.
           </p>
         </div>
         {onNavigate && (
@@ -344,7 +344,7 @@ export const ActionQueueView: React.FC<ActionQueueViewProps> = ({
           >
             <option value="all">All Urgency Triggers</option>
             <option value="renewal">Contract Renewal &lt; 30 Days</option>
-            <option value="payment">Razorpay Payment Failed / Retried</option>
+            <option value="payment">Payment Failed / Retried</option>
             <option value="inactive">User Inactive &gt; 21 Days</option>
           </select>
 

@@ -32,9 +32,8 @@ async function waitForServerReady(timeoutMs = 25000): Promise<void> {
       const res = await fetch(`${baseUrl}/api/health`);
       if (res.ok) {
         const data = await res.json();
-        if (data?.status === 'ok') {
-          const cfgRes = await fetch(`${baseUrl}/api/razorpay/config`);
-          if (cfgRes.ok) return;
+        if (data?.status === 'ok' && data?.dbReady === true) {
+          return;
         }
       }
     } catch {
@@ -249,7 +248,10 @@ describe('Customer Launch Readiness: CSV Mapping, Telemetry Honesty, Sandbox Iso
     assert.equal(northwind.mrr, 1450);
     assert.equal(northwind.openTicketsCount, 3);
     assert.equal(northwind.paymentStatus, 'Failed');
+    // Northwind Co: explicit risk_score 84, Failed (+30), 3 tickets (+25), overdue renewal (+10)
+    // Rule-based score = 30 + 30 + 25 + 10 = 95; combined via max(84, 95) = 95 (no double-counting to 100).
     assert.ok(northwind.riskScore >= 84 && northwind.riskScore <= 99);
+    assert.equal(northwind.riskScore, 95);
     assert.equal(northwind.riskCategory, 'Critical');
     assert.ok(Array.isArray(northwind.topFactors) && northwind.topFactors.some((f: any) => /Failed|tickets|Renewal/i.test(f.factor)));
     assert.equal(northwind.isDemo, false);
@@ -286,7 +288,14 @@ describe('Customer Launch Readiness: CSV Mapping, Telemetry Honesty, Sandbox Iso
     assert.equal(dupOverwrite.data.overwrittenCount, 1);
 
     const afterOverwrite = await apiJson('/api/customers', { token: tokenFounderA });
-    assert.equal(afterOverwrite.data.customers[0].mrr, 1999);
+    const overwrittenNorthwind = afterOverwrite.data.customers[0];
+    assert.equal(overwrittenNorthwind.mrr, 1999);
+    // Partial CSV overwrite omitted telemetry columns, so existing risk & telemetry MUST be preserved
+    assert.equal(overwrittenNorthwind.name, 'Northwind Co');
+    assert.equal(overwrittenNorthwind.paymentStatus, 'Failed');
+    assert.equal(overwrittenNorthwind.openTicketsCount, 3);
+    assert.equal(overwrittenNorthwind.riskScore, 95);
+    assert.equal(overwrittenNorthwind.riskCategory, 'Critical');
   });
 
   test('2. Telemetry completeness distinguishes missing telemetry from healthy low-risk accounts & applies renewal proximity', async () => {
@@ -442,8 +451,230 @@ describe('Customer Launch Readiness: CSV Mapping, Telemetry Honesty, Sandbox Iso
     assert.equal(slackPreview.status, 200);
     assert.equal(slackPreview.data.delivered, false);
     assert.equal(slackPreview.data.simulated, true);
-    assert.match(String(slackPreview.data.payload?.text || ''), /Critical Client Alpha/);
+    // Partial CSV overwrite preserved Northwind Co's overdue renewal & risk 95 ($1,999/mo),
+    // which legitimately outranks Critical Client Alpha (risk 85, $2,800/mo, no renewal date).
+    assert.match(String(slackPreview.data.payload?.text || ''), /Northwind Co/);
+    assert.match(String(slackPreview.data.payload?.text || ''), /Risk 95\/100/);
+    assert.match(String(slackPreview.data.payload?.text || ''), /\$1999\/mo MRR/);
     // Never leaks Founder B's accounts into Founder A's digest preview
     assert.doesNotMatch(String(slackPreview.data.payload?.text || ''), /Liam/);
+  });
+
+  test('4. Risk scoring regression: ceiling cap, duplicate signal protection, MRR tie-breaker, critical override & cross-endpoint consistency', async () => {
+    const signupC = await apiJson('/api/auth/signup', {
+      method: 'POST',
+      headers: { 'x-forwarded-for': '10.20.0.3' },
+      body: {
+        fullName: 'Scoring Tester',
+        companyName: 'Scoring QA',
+        email: 'scoring.qa@example.com',
+        password: 'StrongPassword!30',
+        confirmPassword: 'StrongPassword!30',
+        agreedToTerms: true,
+        selectedPlan: 'growth',
+        billingCycle: 'monthly'
+      }
+    });
+    assert.equal(signupC.status, 201);
+    const tokenC = signupC.data.token;
+
+    const futureRenewal = new Date(Date.now() + 120 * 86400000).toISOString().split('T')[0];
+    const oldLogin = new Date(Date.now() - 45 * 86400000).toISOString().split('T')[0];
+
+    const regressionCsv = [
+      'customer_name,email,mrr,signup_date,open_support_tickets,payment_status,renewal_date,last_login_date,nps_score,risk_score',
+      `Overlap Co,overlap@score.io,1450,2025-11-01,3,Failed,${futureRenewal},,,84`,
+      `Stale Low Co,stale@score.io,2800,2025-11-01,3,Failed,${futureRenewal},,,10`,
+      `Extreme Cap Co,extreme@score.io,500,2025-11-01,6,Failed,2026-01-01,${oldLogin},2,100`
+    ].join('\n');
+
+    const imp = await apiJson('/api/customers/import', {
+      method: 'POST',
+      token: tokenC,
+      body: { rawCsv: regressionCsv, fileName: 'scoring-reg.csv' }
+    });
+    assert.equal(imp.status, 200);
+    assert.equal(imp.data.importedCount, 3);
+
+    const listC = await apiJson('/api/customers', { token: tokenC });
+    assert.equal(listC.status, 200);
+    const byEmail = new Map<string, any>(listC.data.customers.map((c: any) => [c.email, c]));
+
+    // Duplicate/overlapping signals must NOT double-count explicit score 84 + 30 + 25 = 139
+    const overlap = byEmail.get('overlap@score.io');
+    assert.equal(overlap.riskScore, 85);
+    assert.equal(overlap.riskCategory, 'High');
+
+    // Stale low CSV score (10) must NOT mask real Failed payment + 3 tickets (rule-based = 85)
+    const stale = byEmail.get('stale@score.io');
+    assert.equal(stale.riskScore, 85);
+    assert.equal(stale.riskCategory, 'High');
+
+    // Extreme stacked signals + explicit risk_score 100 must cap consistently at 99
+    const extreme = byEmail.get('extreme@score.io');
+    assert.equal(extreme.riskScore, 99);
+    assert.equal(extreme.riskCategory, 'Critical');
+
+    // Digest preview picks highest risk (Extreme Cap Co, 99/100) over tied 85/100 accounts
+    const digest1 = await apiJson('/api/alerts/test-slack', {
+      method: 'POST',
+      token: tokenC,
+      body: { channel: '#retention' }
+    });
+    assert.equal(digest1.status, 200);
+    assert.match(String(digest1.data.payload?.text || ''), /Extreme Cap Co \(Risk 99\/100/);
+
+    // Verify customer list, daily alert digest, and Slack preview agree on exact score
+    const alertSend = await apiJson('/api/alerts/trigger-daily', {
+      method: 'POST',
+      token: tokenC,
+      body: {}
+    });
+    assert.equal(alertSend.status, 200);
+    const alertTop = alertSend.data.alert.customers[0];
+    assert.equal(alertTop.name, 'Extreme Cap Co');
+    assert.equal(alertTop.score, extreme.riskScore);
+
+    // MRR tie-breaker check: remove Extreme Cap Co and confirm Stale Low Co ($2,800) beats Overlap Co ($1,450) at tied risk 85
+    const delExtreme = await apiJson(`/api/customers/${encodeURIComponent(extreme.id)}`, {
+      method: 'DELETE',
+      token: tokenC
+    });
+    assert.equal(delExtreme.status, 200);
+
+    const digestTie = await apiJson('/api/alerts/test-slack', {
+      method: 'POST',
+      token: tokenC,
+      body: { channel: '#retention' }
+    });
+    assert.equal(digestTie.status, 200);
+    assert.match(String(digestTie.data.payload?.text || ''), /Stale Low Co \(Risk 85\/100, \$2800\/mo MRR\)/);
+  });
+
+  test('5. Partial CSV overwrite, explicit blanks, new Insufficient Data & contradictory/external risk-score matrix', async () => {
+    const signupD = await apiJson('/api/auth/signup', {
+      method: 'POST',
+      headers: { 'x-forwarded-for': '10.20.0.4' },
+      body: {
+        fullName: 'Merge Tester',
+        companyName: 'Merge QA',
+        email: 'merge.qa@example.com',
+        password: 'StrongPassword!40',
+        confirmPassword: 'StrongPassword!40',
+        agreedToTerms: true,
+        selectedPlan: 'growth',
+        billingCycle: 'monthly'
+      }
+    });
+    assert.equal(signupD.status, 201);
+    const tokenD = signupD.data.token;
+
+    const futureRenewal = new Date(Date.now() + 90 * 86400000).toISOString().split('T')[0];
+
+    // 1. Seed: high-risk customer, external-score-only customer, contradictory promoter+low-health, and brand-new minimal customer
+    const initialCsv = [
+      'customer_name,email,plan,mrr,signup_date,open_support_tickets,payment_status,renewal_date,nps_score,health_score,risk_score',
+      `High Risk Preserve,hr@merge.io,Pro,3000,2025-06-01,3,Failed,${futureRenewal},,,`,
+      `External Only Co,ext@merge.io,Growth,1500,2025-06-01,,,,,,92`,
+      `Contradictory Co,contra@merge.io,Starter,800,2025-06-01,,,,9,20,`,
+      `Minimal New Co,min@merge.io,,400,2025-06-01,,,,,,`
+    ].join('\n');
+    const imp1 = await apiJson('/api/customers/import', {
+      method: 'POST',
+      token: tokenD,
+      body: { rawCsv: initialCsv, fileName: 'initial-merge.csv' }
+    });
+    assert.equal(imp1.status, 200);
+    assert.equal(imp1.data.importedCount, 4);
+
+    let mapD = new Map<string, any>(
+      (await apiJson('/api/customers', { token: tokenD })).data.customers.map((c: any) => [c.email, c])
+    );
+    assert.equal(mapD.get('hr@merge.io').riskScore, 85); // 30 + 30 + 25
+    assert.equal(mapD.get('ext@merge.io').riskScore, 92); // external score preserved
+    assert.ok(mapD.get('ext@merge.io').topFactors.some((f: any) => /External risk score/i.test(f.factor)));
+    assert.equal(mapD.get('contra@merge.io').riskScore, 80); // max(health 100-20=80, rule 30-15=15) = 80
+    assert.equal(mapD.get('min@merge.io').riskScore, 0);
+    assert.equal(mapD.get('min@merge.io').riskCategory, 'Insufficient Data');
+
+    // 2. Partial CSV overwrite omitting all telemetry columns: MUST preserve telemetry, plan, name, and risk scores
+    const partialCsv = [
+      'email,mrr,signup_date',
+      'hr@merge.io,3500,2025-06-01',
+      'ext@merge.io,1750,2025-06-01'
+    ].join('\n');
+    const impPartial = await apiJson('/api/customers/import', {
+      method: 'POST',
+      token: tokenD,
+      body: { rawCsv: partialCsv, fileName: 'partial-mrr.csv', deduplicationMode: 'overwrite' }
+    });
+    assert.equal(impPartial.status, 200);
+    assert.equal(impPartial.data.overwrittenCount, 2);
+
+    mapD = new Map<string, any>(
+      (await apiJson('/api/customers', { token: tokenD })).data.customers.map((c: any) => [c.email, c])
+    );
+    const hrAfterPartial = mapD.get('hr@merge.io');
+    assert.equal(hrAfterPartial.mrr, 3500);
+    assert.equal(hrAfterPartial.name, 'High Risk Preserve');
+    assert.equal(hrAfterPartial.plan, 'Pro');
+    assert.equal(hrAfterPartial.paymentStatus, 'Failed');
+    assert.equal(hrAfterPartial.openTicketsCount, 3);
+    assert.equal(hrAfterPartial.riskScore, 85);
+
+    const extAfterPartial = mapD.get('ext@merge.io');
+    assert.equal(extAfterPartial.mrr, 1750);
+    assert.equal(extAfterPartial.riskScore, 92); // NOT silently reset to 0
+
+    // 3. Partial CSV adding ONE new signal (last_login_days_ago = 30 -> +25) merges onto existing telemetry
+    const addSignalCsv = [
+      'email,mrr,signup_date,last_login_days_ago',
+      'hr@merge.io,3500,2025-06-01,30'
+    ].join('\n');
+    const impAdd = await apiJson('/api/customers/import', {
+      method: 'POST',
+      token: tokenD,
+      body: { rawCsv: addSignalCsv, fileName: 'add-login.csv', deduplicationMode: 'overwrite' }
+    });
+    assert.equal(impAdd.status, 200);
+    mapD = new Map<string, any>(
+      (await apiJson('/api/customers', { token: tokenD })).data.customers.map((c: any) => [c.email, c])
+    );
+    // Merged rule-based score: 30 + 30 (Failed) + 25 (3 tickets) + 25 (login >21d) = 110 -> capped at 99
+    assert.equal(mapD.get('hr@merge.io').riskScore, 99);
+    assert.equal(mapD.get('hr@merge.io').riskCategory, 'Critical');
+
+    // 4. Full CSV overwrite with explicitly blank optional telemetry columns clears them honestly
+    const explicitClearCsv = [
+      'customer_name,email,plan,mrr,signup_date,open_support_tickets,payment_status,renewal_date,last_login_days_ago,nps_score,health_score,risk_score',
+      ',hr@merge.io,,3500,2025-06-01,,,,,,,'
+    ].join('\n');
+    const impClear = await apiJson('/api/customers/import', {
+      method: 'POST',
+      token: tokenD,
+      body: { rawCsv: explicitClearCsv, fileName: 'explicit-clear.csv', deduplicationMode: 'overwrite' }
+    });
+    assert.equal(impClear.status, 200);
+    mapD = new Map<string, any>(
+      (await apiJson('/api/customers', { token: tokenD })).data.customers.map((c: any) => [c.email, c])
+    );
+    const hrCleared = mapD.get('hr@merge.io');
+    // Identity & plan preserved even when blank
+    assert.equal(hrCleared.name, 'High Risk Preserve');
+    assert.equal(hrCleared.plan, 'Pro');
+    // Optional telemetry explicitly cleared -> recalculated as Insufficient Data (0)
+    assert.equal(hrCleared.paymentStatus, 'Current');
+    assert.equal(hrCleared.openTicketsCount, 0);
+    assert.equal(hrCleared.riskScore, 0);
+    assert.equal(hrCleared.riskCategory, 'Insufficient Data');
+
+    // 5. Digest preview now selects External Only Co (92/100) over Contradictory Co (80/100)
+    const digestD = await apiJson('/api/alerts/test-slack', {
+      method: 'POST',
+      token: tokenD,
+      body: { channel: '#retention' }
+    });
+    assert.equal(digestD.status, 200);
+    assert.match(String(digestD.data.payload?.text || ''), /External Only Co \(Risk 92\/100/);
   });
 });

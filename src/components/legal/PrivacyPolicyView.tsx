@@ -161,10 +161,10 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onNavigate
                   <td className="p-3 text-emerald-800 font-medium">Enterprise API / No training</td>
                 </tr>
                 <tr>
-                  <td className="p-3 font-bold text-gray-900">Razorpay</td>
-                  <td className="p-3">Billing email, customer ID, plan amount</td>
-                  <td className="p-3">Subscription checkout & payment billing</td>
-                  <td className="p-3 text-emerald-800 font-medium">PCI-DSS Level 1 Certified</td>
+                  <td className="p-3 font-bold text-gray-900">Payment Processor (Pending Selection)</td>
+                  <td className="p-3">Billing token &amp; plan amount (once enabled)</td>
+                  <td className="p-3">Subscription checkout &amp; billing (previous gateway removed; new provider pending DPA execution)</td>
+                  <td className="p-3 text-amber-800 font-medium">Pending selection</td>
                 </tr>
                 <tr>
                   <td className="p-3 font-bold text-gray-900">Meta (WhatsApp Cloud API)</td>

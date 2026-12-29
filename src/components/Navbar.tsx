@@ -173,9 +173,12 @@ export const Navbar: React.FC<NavbarProps> = ({
       {currentUser && (
         <div className="flex-1 max-w-md mx-4 lg:mx-8 hidden md:block">
           <div className="relative">
-            <Search className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <Search className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
             <input
-              type="text"
+              id="navbar-global-search"
+              name="globalSearch"
+              type="search"
+              aria-label="Search customers by company, email, or domain"
               placeholder="Search customers by company, email, domain..."
               value={searchValue}
               onChange={(e) => onSearchChange(e.target.value)}
@@ -183,6 +186,8 @@ export const Navbar: React.FC<NavbarProps> = ({
             />
             {searchValue && (
               <button
+                type="button"
+                aria-label="Clear search"
                 onClick={() => onSearchChange('')}
                 className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs text-gray-400 hover:text-gray-600 font-medium"
               >
@@ -479,20 +484,36 @@ export const Navbar: React.FC<NavbarProps> = ({
           </div>
         ) : (
           <div className="flex items-center gap-2">
+            <nav aria-label="Public navigation" className="hidden md:flex items-center gap-1 mr-1">
+              <button
+                type="button"
+                onClick={() => onNavigate('pricing')}
+                className="px-2.5 py-1.5 text-xs font-medium text-gray-600 hover:text-gray-900 rounded-lg hover:bg-gray-50 transition-colors cursor-pointer"
+              >
+                Pricing
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('contact')}
+                className="px-2.5 py-1.5 text-xs font-medium text-gray-600 hover:text-gray-900 rounded-lg hover:bg-gray-50 transition-colors cursor-pointer"
+              >
+                Contact
+              </button>
+            </nav>
             <button
               type="button"
               onClick={() => onNavigate('login')}
-              className="px-3 py-1.5 text-xs font-semibold text-gray-700 hover:text-gray-900 bg-white border border-gray-200 rounded-lg hover:bg-gray-50 transition-colors flex items-center gap-1.5"
+              className="px-3 py-1.5 text-xs font-semibold text-gray-700 hover:text-gray-900 bg-white border border-gray-200 rounded-lg hover:bg-gray-50 transition-colors flex items-center gap-1.5 cursor-pointer"
             >
-              <LogIn className="w-3.5 h-3.5" />
+              <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
               <span>Log in</span>
             </button>
             <button
               type="button"
               onClick={() => onNavigate('signup')}
-              className="px-3 py-1.5 text-xs font-bold text-white bg-blue-900 hover:bg-blue-800 rounded-lg shadow-2xs transition-colors flex items-center gap-1.5"
+              className="px-3 py-1.5 text-xs font-bold text-white bg-blue-900 hover:bg-blue-800 rounded-lg shadow-2xs transition-colors flex items-center gap-1.5 cursor-pointer"
             >
-              <UserPlus className="w-3.5 h-3.5" />
+              <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
               <span>Sign Up</span>
             </button>
           </div>
@@ -535,7 +556,10 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <div className="relative md:hidden">
                   <Search className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
                   <input
-                    type="text"
+                    id="navbar-mobile-search"
+                    name="mobileSearch"
+                    type="search"
+                    aria-label="Search customers"
                     placeholder="Search customers..."
                     value={searchValue}
                     onChange={(e) => onSearchChange(e.target.value)}
@@ -544,6 +568,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                   {searchValue && (
                     <button
                       type="button"
+                      aria-label="Clear search"
                       onClick={() => onSearchChange('')}
                       className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs text-gray-400 hover:text-gray-600"
                     >

@@ -1,0 +1,62 @@
+# Render Production Blueprint — Always-On Starter Service
+# Keeps Churnveda warm (zero 45s+ Free-tier spin-down) while running migrations once per deploy.
+# All secrets use sync: false — configure values directly in the Render Dashboard.
+services:
+  - type: web
+    name: churnveda-production
+    runtime: node
+    plan: starter
+    numInstances: 1
+    healthCheckPath: /health
+    buildCommand: npm ci && npm run build
+    preDeployCommand: npm run db:migrate
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: CHURNVEDA_ENV
+        value: production
+      - key: PORT
+        value: "3000"
+      - key: WEB_CONCURRENCY
+        value: "1"
+      - key: SKIP_STARTUP_MIGRATE
+        value: "true"
+      - key: ENABLE_DOMESTIC_INR_PRICING
+        value: "true"
+      - key: APP_URL
+        sync: false
+      - key: VITE_SITE_URL
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: SESSION_SECRET
+        sync: false
+      - key: INTEGRATION_ENCRYPTION_KEY
+        sync: false
+      - key: STORAGE_SIGNING_SECRET
+        sync: false
+      - key: CRON_SECRET
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: RESEND_FROM_EMAIL
+        sync: false
+      - key: WHATSAPP_ACCESS_TOKEN
+        sync: false
+      - key: WHATSAPP_PHONE_NUMBER_ID
+        sync: false
+      - key: WHATSAPP_BUSINESS_ACCOUNT_ID
+        sync: false
+      - key: WHATSAPP_APP_SECRET
+        sync: false
+      - key: WHATSAPP_VERIFY_TOKEN
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: TURNSTILE_SECRET_KEY
+        sync: false
+      - key: VITE_TURNSTILE_SITE_KEY
+        sync: false

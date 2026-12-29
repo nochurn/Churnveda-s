@@ -175,8 +175,8 @@ export const SecurityTermsView: React.FC<SecurityTermsViewProps> = ({ onNavigate
               <span className="text-[10px] text-blue-800 font-medium">Data Processing Terms</span>
             </div>
             <div className="p-3 bg-blue-50/60 border border-blue-200 rounded-xl">
-              <span className="block text-xs font-bold text-blue-950">PCI-DSS Level 1</span>
-              <span className="text-[10px] text-blue-800 font-medium">via Razorpay Gateway</span>
+              <span className="block text-xs font-bold text-blue-950">No Card Storage</span>
+              <span className="text-[10px] text-blue-800 font-medium">Payment provider pending</span>
             </div>
           </div>
         </section>

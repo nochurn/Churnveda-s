@@ -32,13 +32,30 @@ import {
 import { CHURN_RISK_THRESHOLDS, isAtRiskScore } from './src/config/riskThresholds.ts';
 import { buildAuthoritativeBillingPlans } from './server/billingPlans.ts';
 import {
+  getCashfreeConfig,
+  getCashfreePublicStatus,
+  sanitizeCashfreePhone,
+  isValidCashfreeOrderId,
+  buildCashfreeOrderId,
+  createCashfreeOrder,
+  fetchCashfreeOrder,
+  fetchCashfreeOrderPayments,
+  verifyCashfreeWebhookSignature,
+  resolveCashfreePlanId,
+  isCashfreeCurrencyNotEnabledError,
+  markCashfreeCurrencyUnsupported,
+  type CashfreeCurrency
+} from './server/cashfree.ts';
+import {
   getValidatedAuthConfig,
   getAdminClient,
   getPublicClient,
   setAuthCookies,
   clearAuthCookies,
   validateRedirectDestination,
-  extractAuthToken
+  extractAuthToken,
+  resolveCanonicalSiteUrl,
+  DEFAULT_PRODUCTION_SITE_URL
 } from './server/supabaseServer.ts';
 import {
   ensureStorageBuckets,
@@ -53,7 +70,22 @@ import {
   STORAGE_BUCKET_CONFIG,
   StorageBucketId
 } from './server/storageService.ts';
-import { initDatabase, db, DbSubscriptionPayment, getDatabaseStatusInfo } from './server/db.ts';
+import {
+  initDatabase,
+  db,
+  DbSubscriptionPayment,
+  DbEarlyAccessProfile,
+  DbCustomerFeedbackItem,
+  EarlyAccessOnboardingStage,
+  FeedbackSource,
+  FeedbackEvidenceStrength,
+  FeedbackProductArea,
+  FeedbackPriority,
+  FeedbackStatus,
+  FeedbackReleaseStatus,
+  FeedbackOutcomeStatus,
+  getDatabaseStatusInfo
+} from './server/db.ts';
 import {
   isStagingRuntime,
   validateStagingIsolationOrThrow,
@@ -107,8 +139,6 @@ import {
   fetchStripeAccountDetails,
   deauthorizeStripeConnectAccount,
   syncStripeWorkspaceCustomers,
-  verifyRazorpayClientCredentials,
-  syncRazorpayWorkspaceCustomers,
   verifyIntercomCredentials,
   syncIntercomWorkspaceSignals,
   verifyMixpanelCredentials,
@@ -179,7 +209,15 @@ app.use(cookieParser());
 // ----------------------------------------------------
 app.use((req, res, next) => {
   if (req.method !== 'GET') return next();
-  if (req.path.endsWith('.zip') || req.path.includes('/download/')) return next();
+  if (
+    req.path.endsWith('.zip') ||
+    req.path.includes('/download/') ||
+    req.path.startsWith('/src/') ||
+    req.path.startsWith('/@') ||
+    req.path.startsWith('/node_modules/')
+  ) {
+    return next();
+  }
   const acceptEncoding = String(req.headers['accept-encoding'] || '');
   if (!acceptEncoding.includes('gzip')) return next();
 
@@ -199,7 +237,7 @@ app.use((req, res, next) => {
   const evaluateCompressibility = () => {
     if (decided) return;
     decided = true;
-    if (res.getHeader('Content-Encoding') || res.statusCode === 204 || res.statusCode === 304) {
+    if (res.headersSent || res.getHeader('Content-Encoding') || res.statusCode === 204 || res.statusCode === 304) {
       shouldCompress = false;
       return;
     }
@@ -239,7 +277,8 @@ app.use((req, res, next) => {
       return origEnd(raw, callback);
     }
     zlib.gzip(raw, (err, compressed) => {
-      if (err) {
+      if (res.writableEnded || res.destroyed) return;
+      if (err || res.headersSent) {
         return origEnd(raw, callback);
       }
       res.removeHeader('Content-Length');
@@ -295,6 +334,7 @@ const isAllowedOrigin = (orig?: string, reqHost?: string): boolean => {
     .filter(Boolean);
 
   if (reqHost && origHost === reqHost) return true;
+  if (normalizedOrig === DEFAULT_PRODUCTION_SITE_URL) return true;
   if (siteUrls.includes(normalizedOrig)) return true;
   if (allowedOriginsEnv.includes(normalizedOrig)) return true;
   if (!isProd && (normalizedOrig.startsWith('http://localhost:') || normalizedOrig.startsWith('http://127.0.0.1:'))) {
@@ -327,7 +367,7 @@ app.use((req, res, next) => {
 
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Origin, X-Requested-With, Content-Type, Accept, Authorization, x-session-token, x-workspace-id, x-razorpay-signature, x-razorpay-event-id, x-hub-signature-256'
+    'Origin, X-Requested-With, Content-Type, Accept, Authorization, x-session-token, x-workspace-id, x-hub-signature-256'
   );
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
 
@@ -348,8 +388,8 @@ app.use((req, res, next) => {
         req.cookies['churnveda_session'] ||
         req.cookies['nochurn_session']);
     const isPublicWebhook =
-      req.path.startsWith('/api/razorpay/webhook') ||
-      req.path.startsWith('/api/whatsapp/webhook');
+      req.path.startsWith('/api/whatsapp/webhook') ||
+      req.path === '/api/billing/cashfree/webhook';
 
     if (!hasAuthHeader && hasCookie && !isPublicWebhook) {
       const originHeader = req.headers.origin;
@@ -380,10 +420,10 @@ app.use((req, res, next) => {
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
 
-  // CSP allowing Razorpay, Firebase, Google Identity, Google Analytics, Cloudflare Turnstile, and Vite preview
+  // CSP allowing Firebase, Google Identity, Google Analytics, Cloudflare Turnstile, Cashfree Checkout modal iframes, and Vite preview
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://checkout.razorpay.com https://api.razorpay.com https://challenges.cloudflare.com https://apis.google.com https://*.firebaseapp.com https://www.googletagmanager.com; connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://api.razorpay.com https://api.resend.com https://graph.facebook.com https://challenges.cloudflare.com https://www.google.com https://www.google-analytics.com https://*.google-analytics.com https://*.analytics.google.com wss: ws:; frame-src 'self' https://api.razorpay.com https://challenges.cloudflare.com https://*.firebaseapp.com https://accounts.google.com; img-src 'self' data: blob: https: https://www.google-analytics.com; style-src 'self' 'unsafe-inline' https:; font-src 'self' data: https:; object-src 'none'; base-uri 'self';"
+    "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://challenges.cloudflare.com https://apis.google.com https://*.firebaseapp.com https://www.googletagmanager.com https://sdk.cashfree.com https://*.cashfree.com; connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://api.resend.com https://graph.facebook.com https://challenges.cloudflare.com https://www.google.com https://www.google-analytics.com https://*.google-analytics.com https://*.analytics.google.com https://sdk.cashfree.com https://api.cashfree.com https://sandbox.cashfree.com https://payments.cashfree.com https://payments-test.cashfree.com https://*.cashfree.com wss: ws:; frame-src 'self' https://challenges.cloudflare.com https://*.firebaseapp.com https://accounts.google.com https://sdk.cashfree.com https://api.cashfree.com https://sandbox.cashfree.com https://payments.cashfree.com https://payments-test.cashfree.com https://*.cashfree.com; child-src 'self' https://challenges.cloudflare.com https://*.firebaseapp.com https://accounts.google.com https://sdk.cashfree.com https://api.cashfree.com https://sandbox.cashfree.com https://payments.cashfree.com https://payments-test.cashfree.com https://*.cashfree.com; img-src 'self' data: blob: https: https://www.google-analytics.com; style-src 'self' 'unsafe-inline' https:; font-src 'self' data: https:; object-src 'none'; base-uri 'self';"
   );
 
   // Set HSTS only when served over HTTPS
@@ -399,13 +439,54 @@ const bootReadyPromise = new Promise<void>(resolve => {
   resolveBootReady = resolve;
 });
 let isBootComplete = false;
+let dbBootError: string | null = null;
+let cachedDistIndexHtml: string | null = null;
 
-app.use(async (req, _res, next) => {
-  if (isBootComplete || req.path === '/health' || req.path === '/api/health' || req.path === '/api/auth/config') {
+function isStaticOrPublicBypassPath(reqPath: string): boolean {
+  if (
+    reqPath === '/' ||
+    reqPath === '/index.html' ||
+    reqPath === '/health' ||
+    reqPath === '/healthz' ||
+    reqPath === '/ready' ||
+    reqPath === '/api/health' ||
+    reqPath === '/api/ready' ||
+    reqPath === '/api/auth/config' ||
+    reqPath === '/favicon.svg' ||
+    reqPath === '/og-image.jpg' ||
+    reqPath === '/robots.txt' ||
+    reqPath === '/sitemap.xml' ||
+    reqPath.startsWith('/assets/') ||
+    reqPath.startsWith('/@') ||
+    reqPath.startsWith('/src/') ||
+    reqPath.startsWith('/node_modules/')
+  ) {
+    return true;
+  }
+  if (!reqPath.startsWith('/api/')) {
+    return true;
+  }
+  return false;
+}
+
+app.use(async (req, res, next) => {
+  if (isBootComplete || isStaticOrPublicBypassPath(req.path)) {
     return next();
   }
   try {
-    await bootReadyPromise;
+    const timedOut = await Promise.race([
+      bootReadyPromise.then(() => false),
+      new Promise<boolean>(resolve => setTimeout(() => resolve(true), 12000))
+    ]);
+    if (timedOut) {
+      res.setHeader('Retry-After', '5');
+      return res.status(503).json({
+        success: false,
+        code: 'SERVER_INITIALIZING',
+        error: 'Churnveda is finishing startup. Please retry in a few seconds.',
+        retryAfterSeconds: 5
+      });
+    }
   } catch {
     // Non-fatal
   }
@@ -512,15 +593,27 @@ const cronScanLimiter = createRateLimiter({
 // PUBLIC SEO ASSETS: ROBOTS.TXT, SITEMAP.XML & OG INJECTION
 // ----------------------------------------------------
 function resolvePublicBaseUrl(req: express.Request): string {
-  const configured = (process.env.APP_URL || process.env.VITE_SITE_URL || '').trim().replace(/\/+$/, '');
-  if (configured && configured.startsWith('http')) {
-    return configured;
+  const isProd = process.env.NODE_ENV === 'production' && !process.env.AIS_DEV_ENVIRONMENT;
+  if (isProd) {
+    return resolveCanonicalSiteUrl();
   }
-  const host = req.get('x-forwarded-host') || req.get('host') || 'churnveda.com';
-  const protoHeader = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
-  const isTls = req.secure || protoHeader === 'https' || host.endsWith('.run.app') || host.endsWith('.web.app');
-  const proto = isTls ? 'https' : 'http';
-  return `${proto}://${host}`;
+  const configured = (process.env.APP_URL || process.env.VITE_SITE_URL || '').trim().replace(/\/+$/, '');
+  if (configured && configured.startsWith('http') && !/localhost|127\.0\.0\.1|\[::1\]/i.test(configured)) {
+    return resolveCanonicalSiteUrl();
+  }
+  const host = req.get('x-forwarded-host') || req.get('host');
+  if (host && !/localhost|127\.0\.0\.1|\[::1\]/i.test(host)) {
+    const protoHeader = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+    const isTls =
+      req.secure ||
+      protoHeader === 'https' ||
+      host.endsWith('.run.app') ||
+      host.endsWith('.web.app') ||
+      host.endsWith('.onrender.com');
+    const proto = isTls ? 'https' : 'http';
+    return `${proto}://${host}`;
+  }
+  return resolveCanonicalSiteUrl();
 }
 
 function injectSeoAndAnalytics(html: string, req: express.Request): string {
@@ -745,6 +838,8 @@ export interface DbBillingPlan {
   checkout_label: string;
   checkout_label_inr?: string;
   razorpay_plan_id: string;
+  cashfree_plan_id?: string;
+  cashfree_plan_id_env?: 'sandbox' | 'production';
   is_active: boolean;
   is_founding_offer?: boolean;
   discountDescription: string;
@@ -1212,6 +1307,7 @@ async function resolveAuthUser(req: express.Request): Promise<DbUser | null> {
   if (sess) {
     if (sess.expiresAt < Date.now()) {
       sessionsDatabase.delete(token);
+      await db.sessions.delete(token).catch(() => {});
       return null;
     }
     const inMemUser = usersDatabase.find(u => u.id === sess.userId);
@@ -1221,6 +1317,11 @@ async function resolveAuthUser(req: express.Request): Promise<DbUser | null> {
   // 2. Check persistent DB session if not found in memory
   try {
     const dbSess = await db.sessions.get(token);
+    if (dbSess && dbSess.expires_at <= Date.now()) {
+      sessionsDatabase.delete(token);
+      await db.sessions.delete(token).catch(() => {});
+      return null;
+    }
     if (dbSess && dbSess.expires_at > Date.now()) {
       const dbUser = await db.users.getById(dbSess.user_id);
       if (dbUser) {
@@ -1729,14 +1830,39 @@ function calculateFallbackChurn(customer: Customer) {
 // API ROUTES
 // ----------------------------------------------------
 
-// 1. Health check & Database / Gemini status
-app.get('/health', (_req, res) => {
-  res.status(200).json({ status: 'ok', service: 'churnveda', timestamp: new Date().toISOString() });
+// 1. Health check (fast liveness probe — never touches remote DB)
+app.get(['/health', '/healthz'], (_req, res) => {
+  res.status(200).json({
+    status: 'ok',
+    service: 'churnveda',
+    bootComplete: isBootComplete,
+    timestamp: new Date().toISOString()
+  });
 });
 
 app.get('/api/health', (_req, res) => {
-  res.json({
+  const dbInfo = getDatabaseStatusInfo();
+  res.status(200).json({
     status: 'ok',
+    bootComplete: isBootComplete,
+    dbReady: dbInfo.initialized && !dbBootError,
+    timestamp: new Date().toISOString()
+  });
+});
+
+// Readiness probe reports whether database initialization finished cleanly (zero secrets)
+app.get(['/ready', '/api/ready'], (_req, res) => {
+  const dbInfo = getDatabaseStatusInfo();
+  const ready = isBootComplete && dbInfo.initialized && !dbBootError;
+  res.status(ready ? 200 : 503).json({
+    status: ready ? 'ready' : 'initializing',
+    bootComplete: isBootComplete,
+    db: {
+      initialized: dbInfo.initialized,
+      engine: dbInfo.engine,
+      schemaVersion: dbInfo.schemaVersion,
+      available: Boolean(dbInfo.initialized && !dbBootError)
+    },
     timestamp: new Date().toISOString()
   });
 });
@@ -2596,40 +2722,6 @@ async function syncSingleConnectedIntegration(
     }
   }
 
-  if (integrationId === 'razorpay') {
-    if (!conn || conn.status !== 'connected' || !conn.encrypted_credentials) {
-      throw new Error('Razorpay client account is not connected yet.');
-    }
-    const creds = decryptIntegrationCredentials(conn.encrypted_credentials);
-    if (!creds?.keyId || !creds?.keySecret) {
-      throw new Error('Stored Razorpay credentials are invalid. Please reconnect.');
-    }
-    try {
-      const { syncedCount, customers } = await syncRazorpayWorkspaceCustomers(
-        workspaceId,
-        String(creds.keyId),
-        String(creds.keySecret)
-      );
-      await upsertSyncedWorkspaceCustomers(workspaceId, customers, fbCtx);
-      await db.integrationConnections.upsert({
-        ...conn,
-        status: 'connected',
-        last_sync_at: nowIso,
-        synced_records_count: syncedCount,
-        last_error: null,
-        metadata_json: { ...(conn.metadata_json || {}), statusText: `Synced ${syncedCount} Razorpay customer(s)` }
-      });
-      return { syncedCount, message: `Synced ${syncedCount} Razorpay customer account(s).` };
-    } catch (err: any) {
-      await db.integrationConnections.upsert({
-        ...conn,
-        status: 'error',
-        last_error: sanitizeErrorMessage(err?.message || 'Razorpay sync failed')
-      });
-      throw err;
-    }
-  }
-
   if (integrationId === 'intercom') {
     if (!conn || conn.status !== 'connected' || !conn.encrypted_credentials) {
       throw new Error('Intercom is not connected yet.');
@@ -3017,8 +3109,9 @@ app.post('/api/integrations/stripe/connect', requireAuth, async (req, res) => {
     });
   }
 
-  const forwardedProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
-  const host = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000').split(',')[0].trim();
+  const canonicalUrl = new URL(resolveCanonicalSiteUrl());
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || req.protocol || canonicalUrl.protocol.replace(':', '')).split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.get('host') || canonicalUrl.host).split(',')[0].trim();
   const redirectUri = `${forwardedProto}://${host}/api/stripe/oauth/callback`;
 
   const state = crypto.randomBytes(24).toString('hex');
@@ -3066,129 +3159,6 @@ app.post('/api/integrations/stripe/disconnect', requireAuth, async (req, res) =>
   }).catch(() => {});
 
   return res.json({ success: true, integrations });
-});
-
-// 8C. Razorpay Client Account Connection (Strictly separate from Churnveda SaaS platform billing)
-app.post('/api/integrations/razorpay/connect', requireAuth, async (req, res) => {
-  try {
-    const workspaceId = (req as any).workspaceId as string;
-    const authUser = (req as any).user as DbUser;
-    const fbCtx = getFirebaseCtx(req);
-    const { keyId, keySecret, webhookSecret } = req.body || {};
-
-    if (!keyId || !keySecret) {
-      return res.status(400).json({ success: false, error: 'Razorpay Key ID and Key Secret are required.' });
-    }
-
-    const verified = await verifyRazorpayClientCredentials(String(keyId), String(keySecret));
-    const { syncedCount, customers } = await syncRazorpayWorkspaceCustomers(workspaceId, String(keyId), String(keySecret));
-    await upsertSyncedWorkspaceCustomers(workspaceId, customers, fbCtx);
-
-    await saveEncryptedWorkspaceConnection({
-      workspaceId,
-      providerId: 'razorpay',
-      accountLabel: verified.accountLabel,
-      credentials: {
-        keyId: String(keyId).trim(),
-        keySecret: String(keySecret).trim(),
-        webhookSecret: webhookSecret ? String(webhookSecret).trim() : undefined
-      },
-      syncedRecordsCount: syncedCount,
-      metadata: {
-        webhookStatus: webhookSecret ? 'Webhook Active' : 'Polling Active'
-      },
-      statusText: `Connected (${syncedCount} accounts synced)`
-    });
-
-    const integrations = await buildWorkspaceIntegrationsList(workspaceId);
-    const rzpItem = integrations.find((i) => i.id === 'razorpay');
-    if (fbCtx && rzpItem) {
-      await firebaseBackend.integrations.upsert(fbCtx, rzpItem).catch(() => {});
-    }
-
-    await db.auditLogs.record({
-      workspaceId,
-      actorId: authUser.id,
-      actorEmail: authUser.email,
-      action: 'integration.razorpay_connected',
-      targetType: 'integration',
-      targetId: 'razorpay',
-      metadata: { syncedCount }
-    }).catch(() => {});
-
-    return res.json({
-      success: true,
-      syncedCount,
-      message: `Connected Razorpay merchant account (${verified.accountLabel}) and synced ${syncedCount} customer(s).`,
-      integrations
-    });
-  } catch (err: any) {
-    return res.status(400).json({
-      success: false,
-      error: sanitizeErrorMessage(err?.message || 'Failed to verify Razorpay merchant credentials.')
-    });
-  }
-});
-
-// 8D. Client-Tenant Razorpay Webhook Receiver (isolated from /api/razorpay/webhook SaaS billing!)
-app.post('/api/integrations/razorpay/webhook/:workspaceId', async (req, res) => {
-  try {
-    const workspaceId = String(req.params.workspaceId || '').trim();
-    const sig = String(req.headers['x-razorpay-signature'] || '').trim();
-    if (!workspaceId || !sig) {
-      return res.status(401).json({ success: false, error: 'Missing workspace or Razorpay signature header.' });
-    }
-
-    const conn = await db.integrationConnections.get(workspaceId, 'razorpay');
-    const creds = conn?.encrypted_credentials ? decryptIntegrationCredentials(conn.encrypted_credentials) : null;
-    const clientWebhookSecret = creds?.webhookSecret ? String(creds.webhookSecret) : '';
-    if (!clientWebhookSecret) {
-      return res.status(400).json({ success: false, error: 'Client Razorpay webhook secret is not configured for this workspace.' });
-    }
-
-    const rawBody = (req as any).rawBody || JSON.stringify(req.body);
-    const expectedSig = crypto.createHmac('sha256', clientWebhookSecret).update(rawBody).digest('hex');
-    const expectedBuf = Buffer.from(expectedSig, 'utf8');
-    const sigBuf = Buffer.from(sig, 'utf8');
-    if (expectedBuf.length !== sigBuf.length || !crypto.timingSafeEqual(expectedBuf, sigBuf)) {
-      return res.status(403).json({ success: false, error: 'Invalid Razorpay client webhook signature.' });
-    }
-
-    const eventType = String(req.body?.event || '');
-    const bodyHash = crypto.createHash('sha256').update(String(rawBody)).digest('hex').slice(0, 24);
-    const eventId = String(req.headers['x-razorpay-event-id'] || `client_rzp_${workspaceId}_${bodyHash}`);
-    const isNew = await db.webhookEvents.recordIfNew(eventId, `client_razorpay_${eventType}`, eventId, { workspaceId });
-    if (!isNew) {
-      return res.json({ status: 'ok', message: 'Event already processed' });
-    }
-
-    const payEmail = String(
-      req.body?.payload?.payment?.entity?.email ||
-      req.body?.payload?.subscription?.entity?.customer_email ||
-      ''
-    ).trim().toLowerCase();
-
-    if (['payment.failed', 'subscription.halted', 'subscription.cancelled'].includes(eventType) && payEmail) {
-      const cust = customersDatabase.find(
-        (c) => (c.workspaceId || 'ws-default') === workspaceId && c.email.toLowerCase() === payEmail
-      );
-      if (cust) {
-        cust.paymentStatus = 'Failed';
-        cust.riskScore = Math.min(98, Math.max(cust.riskScore || 50, 75) + 15);
-        cust.riskCategory = getCategory(cust.riskScore);
-        cust.recommendedAction =
-          eventType === 'subscription.cancelled'
-            ? 'Subscription cancelled — launch win-back outreach'
-            : 'Razorpay payment failed — prompt customer to update mandate/card';
-        if (eventType === 'subscription.cancelled') cust.status = 'churned';
-        await db.customers.upsert(workspaceId, cust).catch(() => {});
-      }
-    }
-
-    return res.json({ received: true, eventId, eventType });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: sanitizeErrorMessage(err?.message || 'Client webhook error') });
-  }
 });
 
 // 8E. Workspace WhatsApp Cloud API, Resend, Intercom & Mixpanel Connection Endpoints
@@ -3751,6 +3721,311 @@ app.post('/api/integrations/clarity/connect', requireAuth, async (req, res) => {
       success: false,
       error: sanitizeErrorMessage(err?.message || 'Failed to connect Microsoft Clarity.')
     });
+  }
+});
+
+// ----------------------------------------------------------------------------
+// Early Customer Feedback & Collaboration System (First 5–10 SaaS Teams)
+// Strictly workspace-scoped, zero fabricated feedback, traceable end-to-end loop.
+// ----------------------------------------------------------------------------
+const VALID_EA_STAGES = new Set<EarlyAccessOnboardingStage>([
+  'invited', 'onboarding', 'data_connected', 'first_insight', 'active_collaboration', 'graduated'
+]);
+const VALID_EA_CADENCES = new Set<'weekly' | 'biweekly' | 'async'>(['weekly', 'biweekly', 'async']);
+const VALID_FB_SOURCES = new Set<FeedbackSource>([
+  'in_app', 'linkedin_comment', 'prospect_call', 'onboarding_call', 'email', 'support'
+]);
+const VALID_FB_EVIDENCE = new Set<FeedbackEvidenceStrength>(['strong', 'moderate', 'weak', 'single_mention']);
+const VALID_FB_AREAS = new Set<FeedbackProductArea>([
+  'onboarding', 'data_import', 'integrations', 'risk_scoring', 'ai_employee',
+  'messages', 'reports', 'billing', 'settings', 'mobile', 'other'
+]);
+const VALID_FB_PRIORITIES = new Set<FeedbackPriority>(['P0', 'P1', 'P2']);
+const VALID_FB_STATUSES = new Set<FeedbackStatus>([
+  'captured', 'validated', 'prioritized', 'planned', 'in_progress',
+  'testing', 'released', 'follow_up_sent', 'resolved', 'declined'
+]);
+const VALID_FB_RELEASE_STATUSES = new Set<FeedbackReleaseStatus>(['unreleased', 'beta', 'released']);
+const VALID_FB_OUTCOMES = new Set<FeedbackOutcomeStatus>(['pending', 'yes', 'partial', 'no']);
+
+const cleanBoundedText = (val: unknown, maxLen: number = 2000): string =>
+  typeof val === 'string' ? val.trim().slice(0, maxLen) : '';
+
+app.get('/api/early-access/profile', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const authUser = (req as any).user;
+    const existing = await db.earlyAccessProfiles.getByWorkspace(workspaceId);
+    if (existing) {
+      return res.json({ success: true, profile: existing });
+    }
+    const nowIso = new Date().toISOString();
+    return res.json({
+      success: true,
+      profile: {
+        id: `ea_${workspaceId}`,
+        workspace_id: workspaceId,
+        cohort_label: 'Early Access (First 5–10 Teams)',
+        team_name: authUser?.company_name || '',
+        primary_contact_name: authUser?.full_name || '',
+        primary_contact_email: authUser?.email || '',
+        onboarding_stage: 'onboarding' as EarlyAccessOnboardingStage,
+        retention_workflow_notes: '',
+        primary_churn_pain: '',
+        data_sources_used: '',
+        success_definition: '',
+        check_in_cadence: 'weekly' as const,
+        next_check_in_at: null,
+        created_at: nowIso,
+        updated_at: nowIso
+      }
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: sanitizeErrorMessage(err?.message || 'Failed to load early-access profile.') });
+  }
+});
+
+app.put('/api/early-access/profile', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const authUser = (req as any).user;
+    const existing = await db.earlyAccessProfiles.getByWorkspace(workspaceId);
+    const nowIso = new Date().toISOString();
+    const rawStage = String(req.body?.onboarding_stage || existing?.onboarding_stage || 'onboarding');
+    const stage: EarlyAccessOnboardingStage = VALID_EA_STAGES.has(rawStage as EarlyAccessOnboardingStage)
+      ? (rawStage as EarlyAccessOnboardingStage)
+      : 'onboarding';
+    const rawCadence = String(req.body?.check_in_cadence || existing?.check_in_cadence || 'weekly');
+    const cadence = VALID_EA_CADENCES.has(rawCadence as 'weekly' | 'biweekly' | 'async')
+      ? (rawCadence as 'weekly' | 'biweekly' | 'async')
+      : 'weekly';
+
+    let nextCheckInAt: string | null = existing?.next_check_in_at ?? null;
+    if (req.body?.next_check_in_at === '' || req.body?.next_check_in_at === null) {
+      nextCheckInAt = null;
+    } else if (typeof req.body?.next_check_in_at === 'string' && req.body.next_check_in_at.trim()) {
+      const parsed = Date.parse(req.body.next_check_in_at.trim());
+      if (Number.isFinite(parsed)) nextCheckInAt = new Date(parsed).toISOString();
+    }
+
+    const record: DbEarlyAccessProfile = {
+      id: existing?.id || `ea_${crypto.randomBytes(8).toString('hex')}`,
+      workspace_id: workspaceId,
+      cohort_label: cleanBoundedText(req.body?.cohort_label ?? existing?.cohort_label, 120) || 'Early Access (First 5–10 Teams)',
+      team_name: cleanBoundedText(req.body?.team_name ?? existing?.team_name ?? authUser?.company_name, 160),
+      primary_contact_name: cleanBoundedText(req.body?.primary_contact_name ?? existing?.primary_contact_name ?? authUser?.full_name, 160),
+      primary_contact_email: cleanBoundedText(req.body?.primary_contact_email ?? existing?.primary_contact_email ?? authUser?.email, 200),
+      onboarding_stage: stage,
+      retention_workflow_notes: cleanBoundedText(req.body?.retention_workflow_notes ?? existing?.retention_workflow_notes, 4000),
+      primary_churn_pain: cleanBoundedText(req.body?.primary_churn_pain ?? existing?.primary_churn_pain, 2000),
+      data_sources_used: cleanBoundedText(req.body?.data_sources_used ?? existing?.data_sources_used, 1000),
+      success_definition: cleanBoundedText(req.body?.success_definition ?? existing?.success_definition, 2000),
+      check_in_cadence: cadence,
+      next_check_in_at: nextCheckInAt,
+      created_at: existing?.created_at || nowIso,
+      updated_at: nowIso
+    };
+    const saved = await db.earlyAccessProfiles.upsert(record);
+    return res.json({ success: true, profile: saved });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: sanitizeErrorMessage(err?.message || 'Failed to save early-access profile.') });
+  }
+});
+
+app.get('/api/feedback/export', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const items = await db.customerFeedback.listByWorkspace(workspaceId);
+    const headers = [
+      'id', 'created_at', 'source', 'validated_customer_request', 'exact_statement',
+      'underlying_problem', 'current_limitation', 'expected_outcome', 'proposed_improvement',
+      'evidence_strength', 'product_area', 'priority', 'status', 'decision_rationale',
+      'implementation_notes', 'release_status', 'released_at', 'customer_notified_at',
+      'follow_up_feedback', 'problem_solved'
+    ];
+    const rows = items.map(item => [
+      item.id, item.created_at, item.source, item.is_validated_customer_request ? 'true' : 'false',
+      item.exact_statement, item.underlying_problem, item.current_limitation, item.expected_outcome,
+      item.proposed_improvement, item.evidence_strength, item.product_area, item.priority,
+      item.status, item.decision_rationale, item.implementation_notes, item.release_status,
+      item.released_at || '', item.customer_notified_at || '', item.follow_up_feedback,
+      item.problem_solved
+    ].map(sanitizeCsvValue).join(','));
+    const csv = [headers.join(','), ...rows].join('\n');
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="churnveda_feedback_register_${Date.now()}.csv"`);
+    return res.send(csv);
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: sanitizeErrorMessage(err?.message || 'Failed to export feedback register.') });
+  }
+});
+
+app.get('/api/feedback', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    let items = await db.customerFeedback.listByWorkspace(workspaceId);
+    const statusFilter = req.query.status ? String(req.query.status) : '';
+    const priorityFilter = req.query.priority ? String(req.query.priority) : '';
+    const areaFilter = req.query.product_area ? String(req.query.product_area) : '';
+    const sourceFilter = req.query.source ? String(req.query.source) : '';
+    const validatedFilter = req.query.validated !== undefined ? String(req.query.validated) : '';
+    if (statusFilter && statusFilter !== 'all') items = items.filter(i => i.status === statusFilter);
+    if (priorityFilter && priorityFilter !== 'all') items = items.filter(i => i.priority === priorityFilter);
+    if (areaFilter && areaFilter !== 'all') items = items.filter(i => i.product_area === areaFilter);
+    if (sourceFilter && sourceFilter !== 'all') items = items.filter(i => i.source === sourceFilter);
+    if (validatedFilter === 'true') items = items.filter(i => i.is_validated_customer_request);
+    if (validatedFilter === 'false') items = items.filter(i => !i.is_validated_customer_request);
+
+    return res.json({ success: true, items, total: items.length });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: sanitizeErrorMessage(err?.message || 'Failed to load feedback items.') });
+  }
+});
+
+app.post('/api/feedback', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const authUser = (req as any).user;
+    const exactStatement = cleanBoundedText(req.body?.exact_statement, 3000);
+    if (!exactStatement) {
+      return res.status(400).json({ success: false, error: 'Exact customer statement or assumption note is required.' });
+    }
+    const rawSource = String(req.body?.source || 'in_app');
+    const source: FeedbackSource = VALID_FB_SOURCES.has(rawSource as FeedbackSource) ? (rawSource as FeedbackSource) : 'in_app';
+    const rawEvidence = String(req.body?.evidence_strength || 'single_mention');
+    const evidence: FeedbackEvidenceStrength = VALID_FB_EVIDENCE.has(rawEvidence as FeedbackEvidenceStrength)
+      ? (rawEvidence as FeedbackEvidenceStrength) : 'single_mention';
+    const rawArea = String(req.body?.product_area || 'other');
+    const productArea: FeedbackProductArea = VALID_FB_AREAS.has(rawArea as FeedbackProductArea)
+      ? (rawArea as FeedbackProductArea) : 'other';
+    const rawPriority = String(req.body?.priority || 'P1');
+    const priority: FeedbackPriority = VALID_FB_PRIORITIES.has(rawPriority as FeedbackPriority)
+      ? (rawPriority as FeedbackPriority) : 'P1';
+    const rawStatus = String(req.body?.status || 'captured');
+    const status: FeedbackStatus = VALID_FB_STATUSES.has(rawStatus as FeedbackStatus)
+      ? (rawStatus as FeedbackStatus) : 'captured';
+    const rawRelease = String(req.body?.release_status || 'unreleased');
+    const releaseStatus: FeedbackReleaseStatus = VALID_FB_RELEASE_STATUSES.has(rawRelease as FeedbackReleaseStatus)
+      ? (rawRelease as FeedbackReleaseStatus) : 'unreleased';
+
+    const nowIso = new Date().toISOString();
+    const item: DbCustomerFeedbackItem = {
+      id: `fb_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+      workspace_id: workspaceId,
+      submitted_by_user_id: String(authUser?.id || 'unknown'),
+      submitted_by_name: cleanBoundedText(req.body?.submitted_by_name || authUser?.full_name, 160),
+      submitted_by_email: cleanBoundedText(req.body?.submitted_by_email || authUser?.email, 200),
+      source,
+      exact_statement: exactStatement,
+      underlying_problem: cleanBoundedText(req.body?.underlying_problem, 2000),
+      current_limitation: cleanBoundedText(req.body?.current_limitation, 2000),
+      expected_outcome: cleanBoundedText(req.body?.expected_outcome, 2000),
+      proposed_improvement: cleanBoundedText(req.body?.proposed_improvement, 2000),
+      evidence_strength: evidence,
+      is_validated_customer_request: req.body?.is_validated_customer_request !== false,
+      product_area: productArea,
+      priority,
+      status,
+      decision_rationale: cleanBoundedText(req.body?.decision_rationale, 2000),
+      implementation_notes: cleanBoundedText(req.body?.implementation_notes, 2000),
+      release_status: releaseStatus,
+      released_at: null,
+      customer_notified_at: null,
+      follow_up_feedback: '',
+      problem_solved: 'pending',
+      created_at: nowIso,
+      updated_at: nowIso
+    };
+    const created = await db.customerFeedback.create(item);
+    return res.status(201).json({ success: true, item: created });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: sanitizeErrorMessage(err?.message || 'Failed to save feedback item.') });
+  }
+});
+
+app.patch('/api/feedback/:id', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const id = String(req.params.id || '').trim();
+    const existing = await db.customerFeedback.getById(workspaceId, id);
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Feedback item not found in this workspace.' });
+    }
+    const nowIso = new Date().toISOString();
+    const nextStatusRaw = req.body?.status !== undefined ? String(req.body.status) : existing.status;
+    const nextStatus: FeedbackStatus = VALID_FB_STATUSES.has(nextStatusRaw as FeedbackStatus)
+      ? (nextStatusRaw as FeedbackStatus) : existing.status;
+    const nextReleaseRaw = req.body?.release_status !== undefined ? String(req.body.release_status) : existing.release_status;
+    const nextRelease: FeedbackReleaseStatus = VALID_FB_RELEASE_STATUSES.has(nextReleaseRaw as FeedbackReleaseStatus)
+      ? (nextReleaseRaw as FeedbackReleaseStatus) : existing.release_status;
+    const nextOutcomeRaw = req.body?.problem_solved !== undefined ? String(req.body.problem_solved) : existing.problem_solved;
+    const nextOutcome: FeedbackOutcomeStatus = VALID_FB_OUTCOMES.has(nextOutcomeRaw as FeedbackOutcomeStatus)
+      ? (nextOutcomeRaw as FeedbackOutcomeStatus) : existing.problem_solved;
+    const nextPriorityRaw = req.body?.priority !== undefined ? String(req.body.priority) : existing.priority;
+    const nextPriority: FeedbackPriority = VALID_FB_PRIORITIES.has(nextPriorityRaw as FeedbackPriority)
+      ? (nextPriorityRaw as FeedbackPriority) : existing.priority;
+    const nextEvidenceRaw = req.body?.evidence_strength !== undefined ? String(req.body.evidence_strength) : existing.evidence_strength;
+    const nextEvidence: FeedbackEvidenceStrength = VALID_FB_EVIDENCE.has(nextEvidenceRaw as FeedbackEvidenceStrength)
+      ? (nextEvidenceRaw as FeedbackEvidenceStrength) : existing.evidence_strength;
+    const nextAreaRaw = req.body?.product_area !== undefined ? String(req.body.product_area) : existing.product_area;
+    const nextArea: FeedbackProductArea = VALID_FB_AREAS.has(nextAreaRaw as FeedbackProductArea)
+      ? (nextAreaRaw as FeedbackProductArea) : existing.product_area;
+    const nextSourceRaw = req.body?.source !== undefined ? String(req.body.source) : existing.source;
+    const nextSource: FeedbackSource = VALID_FB_SOURCES.has(nextSourceRaw as FeedbackSource)
+      ? (nextSourceRaw as FeedbackSource) : existing.source;
+
+    const releasedAt =
+      req.body?.release_status === 'released' && !existing.released_at
+        ? nowIso
+        : existing.released_at;
+    const customerNotifiedAt =
+      req.body?.mark_customer_notified === true
+        ? nowIso
+        : existing.customer_notified_at;
+
+    const updated = await db.customerFeedback.update({
+      ...existing,
+      source: nextSource,
+      exact_statement: req.body?.exact_statement !== undefined
+        ? (cleanBoundedText(req.body.exact_statement, 3000) || existing.exact_statement)
+        : existing.exact_statement,
+      underlying_problem: req.body?.underlying_problem !== undefined ? cleanBoundedText(req.body.underlying_problem, 2000) : existing.underlying_problem,
+      current_limitation: req.body?.current_limitation !== undefined ? cleanBoundedText(req.body.current_limitation, 2000) : existing.current_limitation,
+      expected_outcome: req.body?.expected_outcome !== undefined ? cleanBoundedText(req.body.expected_outcome, 2000) : existing.expected_outcome,
+      proposed_improvement: req.body?.proposed_improvement !== undefined ? cleanBoundedText(req.body.proposed_improvement, 2000) : existing.proposed_improvement,
+      evidence_strength: nextEvidence,
+      is_validated_customer_request: typeof req.body?.is_validated_customer_request === 'boolean'
+        ? req.body.is_validated_customer_request
+        : existing.is_validated_customer_request,
+      product_area: nextArea,
+      priority: nextPriority,
+      status: nextStatus,
+      decision_rationale: req.body?.decision_rationale !== undefined ? cleanBoundedText(req.body.decision_rationale, 2000) : existing.decision_rationale,
+      implementation_notes: req.body?.implementation_notes !== undefined ? cleanBoundedText(req.body.implementation_notes, 2000) : existing.implementation_notes,
+      release_status: nextRelease,
+      released_at: releasedAt,
+      customer_notified_at: customerNotifiedAt,
+      follow_up_feedback: req.body?.follow_up_feedback !== undefined ? cleanBoundedText(req.body.follow_up_feedback, 2000) : existing.follow_up_feedback,
+      problem_solved: nextOutcome,
+      updated_at: nowIso
+    });
+    return res.json({ success: true, item: updated });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: sanitizeErrorMessage(err?.message || 'Failed to update feedback item.') });
+  }
+});
+
+app.delete('/api/feedback/:id', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const id = String(req.params.id || '').trim();
+    const deleted = await db.customerFeedback.delete(workspaceId, id);
+    if (!deleted) {
+      return res.status(404).json({ success: false, error: 'Feedback item not found in this workspace.' });
+    }
+    return res.json({ success: true, deleted: true });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: sanitizeErrorMessage(err?.message || 'Failed to delete feedback item.') });
   }
 });
 
@@ -4551,19 +4826,32 @@ Return a strictly valid JSON object matching this schema:
       });
     }
   } else if (Array.isArray(customers) && customers.length > 0) {
-    // Process array of customer objects
+    // Process array of customer objects (preserve key presence so omitted fields are not treated as explicit blanks)
+    const copyIfPresent = (src: any, std: Record<string, string>, stdKey: string, ...aliases: string[]) => {
+      for (const alias of aliases) {
+        if (Object.prototype.hasOwnProperty.call(src, alias)) {
+          const val = src[alias];
+          std[stdKey] = (val !== undefined && val !== null && String(val) !== 'null') ? String(val).trim() : '';
+          return;
+        }
+      }
+    };
     records = customers.map(c => {
       const std: Record<string, string> = {};
-      std['customer_id'] = String(c.customer_id || c.customerId || c.id || '').trim();
-      std['customer_name'] = String(c.customer_name || c.customerName || c.name || '').trim();
-      std['email'] = String(c.email || '').trim();
-      std['plan'] = String(c.plan || '').trim();
-      std['mrr'] = (c.mrr !== undefined && c.mrr !== null && String(c.mrr) !== 'null') ? String(c.mrr).trim() : '';
-      std['signup_date'] = String(c.signup_date || c.signupDate || c.start_date || c.customerSince || '').trim();
-      std['last_login'] = String(c.last_login || c.lastLogin || c.lastLoginDate || '').trim();
-      std['health_score'] = (c.health_score !== undefined && c.health_score !== null && String(c.health_score) !== 'null') ? String(c.health_score).trim() : '';
-      std['support_tickets_30d'] = (c.support_tickets_30d !== undefined && c.support_tickets_30d !== null && String(c.support_tickets_30d) !== 'null') ? String(c.support_tickets_30d).trim() : '';
-      std['nps_score'] = (c.nps_score !== undefined && c.nps_score !== null && String(c.nps_score) !== 'null') ? String(c.nps_score).trim() : '';
+      copyIfPresent(c, std, 'customer_id', 'customer_id', 'customerId', 'id');
+      copyIfPresent(c, std, 'customer_name', 'customer_name', 'customerName', 'name');
+      copyIfPresent(c, std, 'email', 'email');
+      copyIfPresent(c, std, 'plan', 'plan');
+      copyIfPresent(c, std, 'mrr', 'mrr');
+      copyIfPresent(c, std, 'signup_date', 'signup_date', 'signupDate', 'start_date', 'customerSince');
+      copyIfPresent(c, std, 'last_login', 'last_login', 'lastLogin', 'lastLoginDate');
+      copyIfPresent(c, std, 'health_score', 'health_score');
+      copyIfPresent(c, std, 'risk_score', 'risk_score');
+      copyIfPresent(c, std, 'support_tickets_30d', 'support_tickets_30d', 'open_support_tickets', 'openTicketsCount');
+      copyIfPresent(c, std, 'nps_score', 'nps_score', 'npsScore');
+      copyIfPresent(c, std, 'payment_status', 'payment_status', 'paymentStatus');
+      copyIfPresent(c, std, 'renewal_date', 'renewal_date', 'renewalDate');
+      copyIfPresent(c, std, 'usage_score_percent', 'usage_score_percent', 'usageScorePercent');
       return std;
     });
   } else {
@@ -4592,6 +4880,8 @@ Return a strictly valid JSON object matching this schema:
 
   records.forEach((row, idx) => {
     const rowNum = idx + 1;
+    const hasCol = (...keys: string[]) => keys.some(k => Object.prototype.hasOwnProperty.call(row, k));
+
     const rawCustId = (row['customer_id'] || '').trim();
     const rawCustName = (row['customer_name'] || row['company_name'] || '').trim();
     const rawEmail = (row['email'] || '').trim();
@@ -4612,13 +4902,10 @@ Return a strictly valid JSON object matching this schema:
     const recActionRaw = (row['recommended_action'] || '').trim();
     const ownerRaw = (row['account_owner'] || '').trim();
 
-    // 1. Resolve customer_name with fallback
-    const custName = rawCustName || (rawEmail ? rawEmail.split('@')[0].replace(/[._-]/g, ' ').replace(/\b\w/g, l => l.toUpperCase()) : '') || `Account #${rowNum}`;
+    // 1. Resolve deterministic customer_id candidate for lookup
+    const tentativeCustId = rawCustId || (rawEmail ? `cust_${rawEmail.toLowerCase().replace(/[^a-z0-9]/g, '_').slice(0, 28)}` : '') || `cust_imp_${rowNum}`;
 
-    // 2. Resolve customer_id with deterministic fallback
-    const custId = rawCustId || (rawEmail ? `cust_${rawEmail.toLowerCase().replace(/[^a-z0-9]/g, '_').slice(0, 28)}` : '') || `cust_imp_${rowNum}`;
-
-    // 3. Strictly validate email (reject missing/malformed addresses instead of fabricating example.com)
+    // 2. Strictly validate email (reject missing/malformed addresses instead of fabricating example.com)
     if (!rawEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
       invalidRows.push({
         row: rowNum,
@@ -4630,9 +4917,9 @@ Return a strictly valid JSON object matching this schema:
     }
     const email = rawEmail;
 
-    // 4. Strictly validate MRR (require valid non-negative numeric amount)
+    // 3. Strictly validate MRR (require valid non-negative numeric amount)
     const cleanedMrr = String(mrrRaw ?? '').replace(/[\$,€₹,\s]/g, '');
-    let numMrr = Number(cleanedMrr);
+    const numMrr = Number(cleanedMrr);
     if (cleanedMrr === '' || isNaN(numMrr) || !Number.isFinite(numMrr) || numMrr < 0) {
       invalidRows.push({
         row: rowNum,
@@ -4643,18 +4930,8 @@ Return a strictly valid JSON object matching this schema:
       return;
     }
 
-    // 5. Map plan ONLY when explicitly provided (never infer or default missing/invalid plan to Growth)
-    const preExistingIndex = customersDatabase.findIndex(
-      c => (c.workspaceId || 'ws-default') === targetWorkspace &&
-        (c.customerId === custId || c.id === custId || c.email.toLowerCase() === email.toLowerCase())
-    );
-    const mappedPlan: Customer['plan'] =
-      planRaw === '' && preExistingIndex >= 0 && deduplicationMode === 'overwrite'
-        ? customersDatabase[preExistingIndex].plan || 'Unassigned'
-        : normalizeExplicitCustomerPlan(planRaw);
-
-    // 6. Strictly validate signup_date when provided or in CSV import
-    let signupDate = signupDateRaw;
+    // 4. Strictly validate signup_date when provided or in CSV import
+    const signupDate = signupDateRaw;
     if (!signupDate || isNaN(Date.parse(signupDate))) {
       invalidRows.push({
         row: rowNum,
@@ -4665,10 +4942,52 @@ Return a strictly valid JSON object matching this schema:
       return;
     }
 
-    // 7. Parse optional last_login / last_login_days ONLY if provided
+    // Check Deduplication early so overwrite can preserve omitted columns
+    const existingIndex = customersDatabase.findIndex(
+      c => (c.workspaceId || 'ws-default') === targetWorkspace &&
+        (c.customerId === tentativeCustId || c.id === tentativeCustId || c.email.toLowerCase() === email.toLowerCase())
+    );
+
+    if (existingIndex >= 0 && deduplicationMode === 'skip') {
+      skippedDuplicatesCount++;
+      return; // Skip duplicate customer
+    }
+
+    const existingCustomer: Customer | null =
+      existingIndex >= 0 && deduplicationMode === 'overwrite'
+        ? customersDatabase[existingIndex]
+        : null;
+
+    /**
+     * PARTIAL CSV OVERWRITE CLEARING POLICY (deduplicationMode = 'overwrite'):
+     * - Omitted CSV column (!hasCol): PRESERVE the existing customer field value.
+     * - Explicitly supplied blank cell (hasCol && value === ''):
+     *   - Optional telemetry/metadata fields -> CLEARED (undefined, or 'Current' for payment_status).
+     *   - Identity/plan fields (customer_name, plan) -> PRESERVED to prevent accidental blanking.
+     * - New customers with missing telemetry remain 'Insufficient Data' (riskScore = 0).
+     */
+    const custId = existingCustomer ? (rawCustId || existingCustomer.customerId || existingCustomer.id) : tentativeCustId;
+    const fallbackName = rawEmail ? rawEmail.split('@')[0].replace(/[._-]/g, ' ').replace(/\b\w/g, l => l.toUpperCase()) : `Account #${rowNum}`;
+    const custName = rawCustName || (existingCustomer?.name || fallbackName);
+    const mergedCompanyName = rawCustName || (existingCustomer?.company_name || custName);
+
+    // 5. Map plan ONLY when explicitly provided (never infer or default missing/invalid plan to Growth)
+    const mappedPlan: Customer['plan'] =
+      planRaw === '' && existingCustomer
+        ? existingCustomer.plan || 'Unassigned'
+        : normalizeExplicitCustomerPlan(planRaw);
+
+    // 6. Merge optional last_login / last_login_days
+    const hasLoginCol = hasCol('last_login', 'last_activity_date', 'last_login_date', 'last_login_days_ago', 'last_login_days');
     let daysSinceLogin: number | undefined = undefined;
     let resolvedLastLoginDate: string | undefined = undefined;
-    if (lastLoginDaysRaw && !isNaN(Number(lastLoginDaysRaw))) {
+    if (!hasLoginCol && existingCustomer) {
+      daysSinceLogin = existingCustomer.last_login_days_ago;
+      resolvedLastLoginDate = existingCustomer.last_login_date || existingCustomer.last_activity_date;
+      if (daysSinceLogin === undefined && resolvedLastLoginDate && !isNaN(Date.parse(resolvedLastLoginDate))) {
+        daysSinceLogin = Math.max(0, Math.floor((Date.now() - Date.parse(resolvedLastLoginDate)) / 86400000));
+      }
+    } else if (lastLoginDaysRaw && !isNaN(Number(lastLoginDaysRaw))) {
       daysSinceLogin = Math.max(0, Math.round(Number(lastLoginDaysRaw)));
       resolvedLastLoginDate = new Date(Date.now() - daysSinceLogin * 86400000).toISOString().split('T')[0];
     } else if (lastLoginRaw) {
@@ -4679,92 +4998,178 @@ Return a strictly valid JSON object matching this schema:
       }
     }
 
-    // 8. Parse optional health_score (0-100) OR explicit risk_score (0-100)
+    // 7. Merge optional health_score & explicit risk_score
+    const hasHealthCol = hasCol('health_score');
+    const hasRiskCol = hasCol('risk_score');
     let parsedHealthScore: number | null = null;
-    if (healthScoreRaw !== '' && healthScoreRaw !== 'null' && healthScoreRaw !== 'undefined') {
+    if (hasHealthCol && healthScoreRaw !== '' && healthScoreRaw !== 'null' && healthScoreRaw !== 'undefined') {
       const hVal = Number(healthScoreRaw);
       if (!isNaN(hVal) && hVal >= 0 && hVal <= 100) {
         parsedHealthScore = Math.round(hVal);
       }
     }
     let parsedExplicitRisk: number | null = null;
-    if (explicitRiskScoreRaw !== '' && explicitRiskScoreRaw !== 'null' && explicitRiskScoreRaw !== 'undefined') {
+    if (hasRiskCol && explicitRiskScoreRaw !== '' && explicitRiskScoreRaw !== 'null' && explicitRiskScoreRaw !== 'undefined') {
       const rVal = Number(explicitRiskScoreRaw);
       if (!isNaN(rVal) && rVal >= 0 && rVal <= 100) {
         parsedExplicitRisk = Math.round(rVal);
       }
     }
 
-    // 9. Parse optional support_tickets (>= 0)
+    // 8. Merge optional support_tickets (>= 0)
+    const hasTicketsCol = hasCol('open_support_tickets', 'support_tickets_30d', 'open_tickets_count', 'support_tickets');
     let parsedTickets: number | undefined = undefined;
-    if (supportTicketsRaw !== '' && supportTicketsRaw !== 'null' && supportTicketsRaw !== 'undefined') {
+    if (!hasTicketsCol && existingCustomer) {
+      const prevTickets = existingCustomer.open_support_tickets ?? existingCustomer.support_tickets;
+      if (prevTickets !== undefined && !isNaN(Number(prevTickets))) {
+        parsedTickets = Math.round(Number(prevTickets));
+      }
+    } else if (supportTicketsRaw !== '' && supportTicketsRaw !== 'null' && supportTicketsRaw !== 'undefined') {
       const tVal = Number(supportTicketsRaw);
       if (!isNaN(tVal) && tVal >= 0) {
         parsedTickets = Math.round(tVal);
       }
     }
 
-    // 10. Parse optional nps_score (0-10)
+    // 9. Merge optional nps_score (0-10)
+    const hasNpsCol = hasCol('nps_score');
     let parsedNps: number | null = null;
-    if (npsScoreRaw !== '' && npsScoreRaw !== 'null' && npsScoreRaw !== 'undefined') {
+    if (!hasNpsCol && existingCustomer) {
+      if (existingCustomer.npsScore !== undefined && existingCustomer.npsScore !== null && !isNaN(Number(existingCustomer.npsScore))) {
+        parsedNps = Math.round(Number(existingCustomer.npsScore));
+      }
+    } else if (npsScoreRaw !== '' && npsScoreRaw !== 'null' && npsScoreRaw !== 'undefined') {
       const nVal = Number(npsScoreRaw);
       if (!isNaN(nVal) && nVal >= 0 && nVal <= 10) {
         parsedNps = Math.round(nVal);
       }
     }
 
-    // 11. Parse optional payment_status, renewal_date, and usage_score_percent
+    // 10. Merge optional payment_status, renewal_date, usage_score_percent, active_users_7d
+    const hasPaymentCol = hasCol('payment_status');
     let mappedPaymentStatus: 'Current' | 'Retried' | 'Failed' | 'Disputed' = 'Current';
-    const pLow = paymentStatusRaw.toLowerCase();
-    if (pLow.includes('fail') || pLow.includes('past_due') || pLow.includes('overdue') || pLow.includes('unpaid')) {
-      mappedPaymentStatus = 'Failed';
-    } else if (pLow.includes('retr')) {
-      mappedPaymentStatus = 'Retried';
-    } else if (pLow.includes('disput') || pLow.includes('chargeback')) {
-      mappedPaymentStatus = 'Disputed';
+    let mergedPaymentStatusRaw: string | undefined = undefined;
+    if (!hasPaymentCol && existingCustomer) {
+      const prevP = existingCustomer.paymentStatus;
+      if (prevP === 'Failed' || prevP === 'Retried' || prevP === 'Disputed' || prevP === 'Current') {
+        mappedPaymentStatus = prevP;
+      }
+      mergedPaymentStatusRaw = existingCustomer.payment_status;
+    } else if (paymentStatusRaw !== '') {
+      mergedPaymentStatusRaw = paymentStatusRaw;
+      const pLow = paymentStatusRaw.toLowerCase();
+      if (pLow.includes('fail') || pLow.includes('past_due') || pLow.includes('overdue') || pLow.includes('unpaid')) {
+        mappedPaymentStatus = 'Failed';
+      } else if (pLow.includes('retr')) {
+        mappedPaymentStatus = 'Retried';
+      } else if (pLow.includes('disput') || pLow.includes('chargeback')) {
+        mappedPaymentStatus = 'Disputed';
+      }
     }
 
+    const hasRenewalCol = hasCol('renewal_date');
+    let mergedRenewalDate: string | undefined = undefined;
     let renewalDaysLeft: number | undefined = undefined;
-    if (renewalDateRaw && !isNaN(Date.parse(renewalDateRaw))) {
+    if (!hasRenewalCol && existingCustomer) {
+      mergedRenewalDate = existingCustomer.renewal_date;
+      if (mergedRenewalDate && !isNaN(Date.parse(mergedRenewalDate))) {
+        renewalDaysLeft = Math.max(0, Math.round((Date.parse(mergedRenewalDate) - Date.now()) / 86400000));
+      } else if (existingCustomer.renewalDaysLeft !== undefined) {
+        renewalDaysLeft = existingCustomer.renewalDaysLeft;
+      }
+    } else if (renewalDateRaw && !isNaN(Date.parse(renewalDateRaw))) {
+      mergedRenewalDate = renewalDateRaw;
       renewalDaysLeft = Math.max(0, Math.round((Date.parse(renewalDateRaw) - Date.now()) / 86400000));
     }
 
+    const hasUsageCol = hasCol('usage_score_percent');
+    let mergedUsageScore: number | undefined = undefined;
+    if (!hasUsageCol && existingCustomer) {
+      mergedUsageScore = existingCustomer.usage_score_percent;
+    } else if (usageScoreRaw !== '' && !isNaN(Number(usageScoreRaw))) {
+      mergedUsageScore = Number(usageScoreRaw);
+    }
+
+    const hasActiveUsersCol = hasCol('active_users_7d');
+    let mergedActiveUsers: number | undefined = undefined;
+    if (!hasActiveUsersCol && existingCustomer) {
+      mergedActiveUsers = existingCustomer.active_users_7d;
+    } else if (activeUsersRaw !== '' && !isNaN(Number(activeUsersRaw))) {
+      mergedActiveUsers = Number(activeUsersRaw);
+    }
+
     let usageTrend = 0;
-    if (usageScoreRaw !== '' && !isNaN(Number(usageScoreRaw))) {
-      const uVal = Number(usageScoreRaw);
-      usageTrend = uVal < 50 ? -(50 - uVal) : Math.min(40, uVal - 50);
+    if (mergedUsageScore !== undefined) {
+      usageTrend = mergedUsageScore < 50 ? -(50 - mergedUsageScore) : Math.min(40, mergedUsageScore - 50);
     } else if (daysSinceLogin !== undefined) {
       usageTrend = daysSinceLogin > 14 ? -35 : 0;
+    } else if (existingCustomer && !hasUsageCol && !hasLoginCol) {
+      usageTrend = existingCustomer.usageTrendPercentage ?? 0;
     }
 
-    // Check Deduplication
-    const existingIndex = customersDatabase.findIndex(
-      c => (c.workspaceId || 'ws-default') === targetWorkspace &&
-        (c.customerId === custId || c.id === custId || c.email.toLowerCase() === email.toLowerCase())
+    // Merge optional contact/owner/narrative metadata (omitted -> preserve; blank -> clear)
+    const mergedPhone = hasCol('phone') ? ((row['phone'] || '').trim() || undefined) : existingCustomer?.phone;
+    const mergedLastPurchase = hasCol('last_purchase_date') ? ((row['last_purchase_date'] || '').trim() || undefined) : existingCustomer?.last_purchase_date;
+    const mergedTotalSpent = hasCol('total_spent')
+      ? (!isNaN(Number(row['total_spent'])) && Number(row['total_spent']) > 0 ? Number(row['total_spent']) : undefined)
+      : existingCustomer?.total_spent;
+    const mergedTotalOrders = hasCol('total_orders')
+      ? (!isNaN(Number(row['total_orders'])) && Number(row['total_orders']) > 0 ? Number(row['total_orders']) : undefined)
+      : existingCustomer?.total_orders;
+    const mergedOwner = hasCol('account_owner') ? (ownerRaw || undefined) : (existingCustomer?.account_owner || existingCustomer?.owner);
+    const mergedCity = hasCol('city') ? ((row['city'] || '').trim() || undefined) : existingCustomer?.city;
+    const mergedCountry = hasCol('country') ? ((row['country'] || '').trim() || undefined) : existingCustomer?.country;
+    const mergedRiskReason = hasCol('risk_reason') ? (riskReasonRaw || undefined) : existingCustomer?.risk_reason;
+    const mergedRecActionInput = hasCol('recommended_action') ? (recActionRaw || undefined) : existingCustomer?.recommended_action;
+
+    // Detect if any telemetry column was explicitly cleared on overwrite
+    const clearedAnyTelemetryCol = Boolean(
+      existingCustomer && (
+        (hasLoginCol && daysSinceLogin === undefined) ||
+        (hasTicketsCol && parsedTickets === undefined) ||
+        (hasNpsCol && parsedNps === null) ||
+        (hasPaymentCol && paymentStatusRaw === '') ||
+        (hasRenewalCol && mergedRenewalDate === undefined) ||
+        (hasUsageCol && mergedUsageScore === undefined) ||
+        (hasRiskCol && parsedExplicitRisk === null) ||
+        (hasHealthCol && parsedHealthScore === null)
+      )
     );
 
-    if (existingIndex >= 0 && deduplicationMode === 'skip') {
-      skippedDuplicatesCount++;
-      return; // Skip duplicate customer
-    }
+    // If risk_score/health_score were omitted on a partial overwrite of an already-scored customer
+    // and no telemetry column was explicitly cleared, preserve the prior external/computed score floor
+    // so an external-score-only account is never silently reset to 0.
+    const preservedExternalRisk: number | null =
+      !hasRiskCol &&
+      !hasHealthCol &&
+      !clearedAnyTelemetryCol &&
+      existingCustomer &&
+      existingCustomer.riskScore > 0 &&
+      existingCustomer.scoringSource !== 'insufficient-data'
+        ? existingCustomer.riskScore
+        : null;
 
-    // Transparent Rule-Based Churn Risk Scoring (never fabricate missing behavioral signals)
-    const hasTelemetrySignal =
-      parsedExplicitRisk !== null ||
-      parsedHealthScore !== null ||
+    // Transparent Rule-Based Churn Risk Scoring computed on the MERGED customer record
+    const hasRuleTelemetry =
       daysSinceLogin !== undefined ||
       parsedTickets !== undefined ||
       parsedNps !== null ||
       mappedPaymentStatus !== 'Current' ||
       renewalDaysLeft !== undefined ||
-      (usageScoreRaw !== '' && !isNaN(Number(usageScoreRaw)));
+      mergedUsageScore !== undefined;
+
+    const hasTelemetrySignal =
+      hasRuleTelemetry ||
+      parsedExplicitRisk !== null ||
+      parsedHealthScore !== null ||
+      preservedExternalRisk !== null;
 
     let riskScore = 0;
     let riskCategory: RiskCategory = 'Insufficient Data';
     let riskConfidence: 'High' | 'Medium' | 'Low' | 'Insufficient Data' = 'Insufficient Data';
     let scoringSource: 'insufficient-data' | 'rule-based-fallback' = 'insufficient-data';
     const factors: Array<{ factor: string; points: number; description: string; category: any }> = [];
-    let recommendedAction = recActionRaw || 'Connect billing or product analytics to establish a usage baseline';
+    let recommendedAction = mergedRecActionInput || 'Connect billing or product analytics to establish a usage baseline';
 
     if (!hasTelemetrySignal) {
       factors.push({
@@ -4776,18 +5181,21 @@ Return a strictly valid JSON object matching this schema:
     } else {
       scoringSource = 'rule-based-fallback';
       const signalCount =
-        (daysSinceLogin !== undefined || (usageScoreRaw !== '' && !isNaN(Number(usageScoreRaw))) ? 1 : 0) +
+        (daysSinceLogin !== undefined || mergedUsageScore !== undefined ? 1 : 0) +
         (parsedTickets !== undefined ? 1 : 0) +
-        (parsedNps !== null || parsedHealthScore !== null || parsedExplicitRisk !== null ? 1 : 0) +
+        (parsedNps !== null || parsedHealthScore !== null || parsedExplicitRisk !== null || preservedExternalRisk !== null ? 1 : 0) +
         (mappedPaymentStatus !== 'Current' || renewalDaysLeft !== undefined ? 1 : 0);
       riskConfidence = signalCount >= 3 ? 'High' : signalCount === 2 ? 'Medium' : 'Low';
 
-      riskScore =
+      // Combine external risk_score / health_score with rule-based score via max() to avoid
+      // double-counting overlapping signals already baked into the imported score.
+      const externalBaseRisk: number | null =
         parsedExplicitRisk !== null
           ? parsedExplicitRisk
           : parsedHealthScore !== null
           ? Math.max(5, Math.min(95, 100 - parsedHealthScore))
-          : 30;
+          : preservedExternalRisk;
+      riskScore = 30;
 
       if (mappedPaymentStatus === 'Failed' || mappedPaymentStatus === 'Disputed') {
         riskScore += 30;
@@ -4873,12 +5281,27 @@ Return a strictly valid JSON object matching this schema:
         });
       }
 
+      if (externalBaseRisk !== null && externalBaseRisk > riskScore) {
+        const label = hasRiskCol
+          ? `External risk score (${externalBaseRisk}/100)`
+          : hasHealthCol
+          ? `Health-derived risk score (${externalBaseRisk}/100)`
+          : `Preserved prior risk score (${externalBaseRisk}/100)`;
+        factors.push({
+          factor: label,
+          points: Math.max(0, externalBaseRisk - riskScore),
+          description: `Prior/imported score exceeds rule-based sum (${riskScore}/100); preserved without double-counting.`,
+          category: 'usage'
+        });
+        riskScore = externalBaseRisk;
+      }
+
       if (factors.length === 0) {
-        if (riskReasonRaw) {
+        if (mergedRiskReason) {
           factors.push({
-            factor: riskReasonRaw,
+            factor: mergedRiskReason,
             points: Math.max(5, Math.round(riskScore * 0.4)),
-            description: riskReasonRaw,
+            description: mergedRiskReason,
             category: 'usage'
           });
         } else {
@@ -4891,10 +5314,10 @@ Return a strictly valid JSON object matching this schema:
         }
       }
 
-      riskScore = Math.max(5, Math.min(100, riskScore));
+      riskScore = Math.max(5, Math.min(99, riskScore));
       riskCategory = getCategory(riskScore);
 
-      if (!recActionRaw) {
+      if (!mergedRecActionInput) {
         recommendedAction = 'Monitor health signals and maintain proactive touchpoint';
         if (riskScore >= CHURN_RISK_THRESHOLDS.CRITICAL_MIN) {
           recommendedAction = 'Execute urgent founder/CS outreach & resolve blockers';
@@ -4911,35 +5334,36 @@ Return a strictly valid JSON object matching this schema:
     const effectiveLoginDays = daysSinceLogin ?? 0;
 
     const newCustomer: Customer = {
+      ...(existingCustomer || {}),
       id: custId,
       customerId: custId,
       workspaceId: targetWorkspace,
       name: custName,
-      company_name: rawCustName || custName,
+      company_name: mergedCompanyName,
       email,
-      phone: (row['phone'] || '').trim() || undefined,
-      last_purchase_date: (row['last_purchase_date'] || '').trim() || undefined,
-      total_spent: !isNaN(Number(row['total_spent'])) && Number(row['total_spent']) > 0 ? Number(row['total_spent']) : undefined,
-      total_orders: !isNaN(Number(row['total_orders'])) && Number(row['total_orders']) > 0 ? Number(row['total_orders']) : undefined,
+      phone: mergedPhone,
+      last_purchase_date: mergedLastPurchase,
+      total_spent: mergedTotalSpent,
+      total_orders: mergedTotalOrders,
       last_login_date: resolvedLastLoginDate,
       last_login_days_ago: daysSinceLogin,
       last_activity_date: resolvedLastLoginDate,
-      active_users_7d: activeUsersRaw && !isNaN(Number(activeUsersRaw)) ? Number(activeUsersRaw) : undefined,
-      usage_score_percent: usageScoreRaw && !isNaN(Number(usageScoreRaw)) ? Number(usageScoreRaw) : undefined,
+      active_users_7d: mergedActiveUsers,
+      usage_score_percent: mergedUsageScore,
       open_support_tickets: parsedTickets,
       support_tickets: parsedTickets,
-      payment_status: paymentStatusRaw || undefined,
-      renewal_date: renewalDateRaw || undefined,
+      payment_status: mergedPaymentStatusRaw,
+      renewal_date: mergedRenewalDate,
       renewalDaysLeft,
       risk_score: riskScore,
       risk_level: riskCategory,
-      risk_reason: riskReasonRaw || factors[0]?.factor,
+      risk_reason: mergedRiskReason || factors[0]?.factor,
       recommended_action: recommendedAction,
-      account_owner: ownerRaw || undefined,
-      owner: ownerRaw || undefined,
-      city: (row['city'] || '').trim() || undefined,
-      country: (row['country'] || '').trim() || undefined,
-      companyCity: (row['city'] || '').trim() || undefined,
+      account_owner: mergedOwner,
+      owner: mergedOwner,
+      city: mergedCity,
+      country: mergedCountry,
+      companyCity: mergedCity,
       companyDomain: domain,
       plan: mappedPlan,
       mrr: numMrr,
@@ -4949,7 +5373,7 @@ Return a strictly valid JSON object matching this schema:
       openTicketsCount: effectiveTickets,
       paymentStatus: mappedPaymentStatus,
       usageTrendPercentage: usageTrend,
-      emailOpenRate: parsedNps !== null && parsedNps >= 8 ? 65 : (parsedNps !== null ? 30 : 40),
+      emailOpenRate: parsedNps !== null && parsedNps >= 8 ? 65 : (parsedNps !== null ? 30 : (existingCustomer?.emailOpenRate ?? 40)),
       npsScore: parsedNps ?? undefined,
       riskScore,
       riskCategory,
@@ -4964,13 +5388,17 @@ Return a strictly valid JSON object matching this schema:
         : { day30: 0, day60: 0, day90: 0 },
       recommendedAction,
       lastAnalyzedAt: new Date().toISOString(),
-      isAiAnalyzed: false,
-      scoringSource,
-      supportTickets: [],
-      paymentHistory: [],
-      loginHistory: [],
-      riskTrend: [{ month: 'Current', score: riskScore }],
-      status: 'active',
+      isAiAnalyzed: existingCustomer && !hasTelemetrySignal ? false : Boolean(existingCustomer?.isAiAnalyzed && !hasRuleTelemetry),
+      scoringSource: existingCustomer && existingCustomer.isAiAnalyzed && !hasRuleTelemetry && !hasRiskCol && !hasHealthCol && !clearedAnyTelemetryCol
+        ? existingCustomer.scoringSource
+        : scoringSource,
+      supportTickets: existingCustomer?.supportTickets || [],
+      paymentHistory: existingCustomer?.paymentHistory || [],
+      loginHistory: existingCustomer?.loginHistory || [],
+      riskTrend: existingCustomer?.riskTrend
+        ? [...existingCustomer.riskTrend.slice(-11), { month: 'Current', score: riskScore }]
+        : [{ month: 'Current', score: riskScore }],
+      status: existingCustomer?.status || 'active',
       isDemo: false,
       is_demo_data: false
     };
@@ -5568,25 +5996,7 @@ app.post('/api/auth/delete-account', requireAuth, async (req, res) => {
   const gracePeriodEnd = new Date(Date.now() + 30 * 86400000).toISOString();
   const servicesCleaned: string[] = [];
 
-  // 1. Cancel any active Razorpay subscription if credentials & subscription ID exist
-  const rzpKey = (process.env.RAZORPAY_KEY_ID || '').trim();
-  const rzpSecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
-  const activeSubId = authUser.razorpay_subscription_id;
-  if (rzpKey && rzpSecret && activeSubId && activeSubId.startsWith('sub_') && !activeSubId.startsWith('sub_sim')) {
-    try {
-      const authHeader = `Basic ${Buffer.from(`${rzpKey}:${rzpSecret}`).toString('base64')}`;
-      const cancelResp = await fetch(`https://api.razorpay.com/v1/subscriptions/${encodeURIComponent(activeSubId)}/cancel`, {
-        method: 'POST',
-        headers: { Authorization: authHeader, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cancel_at_cycle_end: 0 })
-      });
-      if (cancelResp.ok) servicesCleaned.push('Razorpay Subscription Cancelled');
-    } catch (rzpErr: any) {
-      console.warn('[Account Deletion] Razorpay cancel skipped:', rzpErr?.message || 'error');
-    }
-  }
-
-  // 2. Clean up private workspace storage files & outbound queue
+  // 1. Clean up private workspace storage files & outbound queue
   try {
     await deleteWorkspaceStorageFiles(targetWorkspace);
     servicesCleaned.push('Workspace File Storage');
@@ -6348,13 +6758,13 @@ app.post('/api/auth/signup', authRateLimiter, async (req, res) => {
     }
   }
 
-  // Generate session token
-  const token = `sess_${Date.now()}_${crypto.randomBytes(16).toString('hex')}`;
+  // Generate session token (256-bit CSPRNG entropy)
+  const token = `sess_${Date.now()}_${crypto.randomBytes(32).toString('hex')}`;
   const sessObj = {
     userId: newUser.id,
     email: newUser.email,
     workspaceId: newUser.workspace_id,
-    expiresAt: Date.now() + 30 * 86400000
+    expiresAt: Date.now() + 86400000
   };
   sessionsDatabase.set(token, sessObj);
   try {
@@ -6398,7 +6808,7 @@ app.post('/api/auth/signup', authRateLimiter, async (req, res) => {
     earnedRewardDays: 0
   };
 
-  setAuthCookies(res, token);
+  setAuthCookies(res, token, undefined, 0);
 
   // Audit log new user registration (Area 5)
   await db.auditLogs.record({
@@ -6425,7 +6835,8 @@ app.post('/api/auth/signup', authRateLimiter, async (req, res) => {
 
 // 14B. Login Endpoint (/api/auth/login) (Area 2, 4, 5, 19)
 app.post('/api/auth/login', authRateLimiter, async (req, res) => {
-  const { email, password, rememberMe = true } = req.body;
+  const { email, password, rememberMe = false } = req.body;
+  const isRememberMe = rememberMe === true;
 
   // Anti-Bot & CAPTCHA validation (Area 19)
   const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.socket.remoteAddress;
@@ -6476,9 +6887,20 @@ app.post('/api/auth/login', authRateLimiter, async (req, res) => {
     return res.status(401).json({ error: 'Invalid email or password.' });
   }
 
-  // Session duration: 30 days if rememberMe, 1 day otherwise
-  const durationMs = rememberMe ? 30 * 86400000 : 86400000;
-  const token = `sess_${Date.now()}_${crypto.randomBytes(16).toString('hex')}`;
+  // Rotate any pre-existing session presented with this login request to prevent session fixation
+  const priorToken = extractAuthToken(req);
+  if (priorToken && priorToken.startsWith('sess_')) {
+    sessionsDatabase.delete(priorToken);
+    try {
+      await db.sessions.delete(priorToken);
+    } catch {
+      // ignore cleanup error
+    }
+  }
+
+  // Session duration: 30 days only when explicitly opted in via rememberMe, 24 hours otherwise
+  const durationMs = isRememberMe ? 30 * 86400000 : 86400000;
+  const token = `sess_${Date.now()}_${crypto.randomBytes(32).toString('hex')}`;
 
   sessionsDatabase.set(token, {
     userId: user.id,
@@ -6499,19 +6921,20 @@ app.post('/api/auth/login', authRateLimiter, async (req, res) => {
     console.error('[Churnveda DB Error] Failed to persist login session:', e.message);
   }
 
-  setAuthCookies(res, token);
+  setAuthCookies(res, token, undefined, isRememberMe ? 30 : 0);
 
-  // Audit log successful authentication (Area 5)
+  // Audit log successful authentication (Area 5) — never persist raw bearer session tokens
+  const sessionTokenFingerprint = `sha256:${crypto.createHash('sha256').update(token).digest('hex').slice(0, 16)}`;
   await db.auditLogs.record({
     workspaceId: user.workspace_id,
     actorId: user.id,
     actorEmail: user.email,
     action: 'auth.login_success',
     targetType: 'session',
-    targetId: token,
+    targetId: sessionTokenFingerprint,
     ipAddress: clientIp,
     userAgent: req.headers['user-agent'] as string,
-    metadata: { rememberMe: Boolean(rememberMe) }
+    metadata: { rememberMe: isRememberMe, sessionDurationHours: isRememberMe ? 720 : 24 }
   });
 
   const userProfile = {
@@ -6629,15 +7052,30 @@ app.get('/api/auth/me', async (req, res) => {
 // 14D. Logout Endpoint (/api/auth/logout)
 app.post('/api/auth/logout', async (req, res) => {
   const token = extractAuthToken(req);
+  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.socket.remoteAddress;
   clearAuthCookies(res);
 
   if (token) {
+    const existingSession = sessionsDatabase.get(token) || (await db.sessions.get(token).catch(() => null));
     sessionsDatabase.delete(token);
     try {
       await db.sessions.delete(token);
     } catch (e: any) {
       console.warn('[Churnveda DB Error] Failed to delete session on logout:', e.message);
     }
+    const actorId = (existingSession as any)?.userId || (existingSession as any)?.user_id || 'unknown';
+    const workspaceId = (existingSession as any)?.workspaceId || (existingSession as any)?.workspace_id || 'global';
+    const actorEmail = (existingSession as any)?.email || undefined;
+    await db.auditLogs.record({
+      workspaceId,
+      actorId,
+      actorEmail,
+      action: 'auth.logout',
+      targetType: 'session',
+      targetId: hashSessionId(token),
+      ipAddress: clientIp,
+      userAgent: req.headers['user-agent'] as string
+    }).catch(() => {});
   }
 
   res.json({ success: true, message: 'Logged out successfully.' });
@@ -6827,7 +7265,7 @@ app.post('/api/auth/forgot-password', authRateLimiter, async (req, res) => {
     // Dispatch reset email via Resend if configured
     const resendKey = process.env.RESEND_API_KEY?.trim();
     const resendFrom = process.env.RESEND_FROM_EMAIL?.trim() || 'Churnveda <onboarding@resend.dev>';
-    const appBase = (process.env.APP_URL || process.env.VITE_SITE_URL || 'https://churnveda.com').trim().replace(/\/+$/, '');
+    const appBase = resolveCanonicalSiteUrl();
     const resetLink = `${appBase}/#reset-password?token=${encodeURIComponent(generatedToken)}`;
     const forgotMailGate = checkStagingEmailRecipientAllowed(cleanEmail);
     if (resendKey && forgotMailGate.allowed) {
@@ -6969,8 +7407,8 @@ app.get('/api/referrals/my-code', requireAuth, (req, res) => {
   }
 
   const referralCode = (dbUser as any).referral_code;
-  const baseUrl = (process.env.APP_URL || process.env.NEXT_PUBLIC_SITE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
-  const referralLink = `${baseUrl}/signup?ref=${referralCode}`;
+  const baseUrl = resolveCanonicalSiteUrl();
+  const referralLink = `${baseUrl}/signup?ref=${encodeURIComponent(String(referralCode))}`;
 
   const myReferrals = referralsDatabase.filter(
     r => r.referrer_user_id === user.id || r.referrer_workspace_id === workspaceId
@@ -7037,11 +7475,19 @@ app.get('/api/referrals/validate', (req, res) => {
 // ----------------------------------------------------
 // 15. RAZORPAY BILLING PLANS & RECURRING SUBSCRIPTIONS
 // ----------------------------------------------------
-const rawKeyId = process.env.RAZORPAY_KEY_ID?.trim();
-export const RAZORPAY_KEY_ID = rawKeyId || '';
-export const RAZORPAY_KEY_SECRET = process.env.RAZORPAY_KEY_SECRET?.trim() || '';
-export const RAZORPAY_WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET?.trim() || '';
-export const STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET?.trim() || '';
+function sanitizeEnvSecret(value?: string): string {
+  if (!value) return '';
+  let cleaned = value.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned;
+}
+
+export const STRIPE_WEBHOOK_SECRET = sanitizeEnvSecret(process.env.STRIPE_WEBHOOK_SECRET);
 
 /**
  * Synchronize subscription status to Firestore (/users/{userId} and /workspaces/{workspaceId})
@@ -7147,7 +7593,7 @@ export let trialVerificationsDatabase: DbTrialVerification[] = [
     tier: 'growth',
     billing_cycle: 'monthly',
     billing_plan_id: 'plan_tier_growth_monthly',
-    razorpay_plan_id: process.env.RAZORPAY_GROWTH_MONTHLY_PLAN_ID || process.env.RAZORPAY_PLAN_GROWTH_MONTHLY || (isStagingRuntime() ? 'plan_test_staging_unconfigured' : ''),
+    razorpay_plan_id: '',
     razorpay_order_id: 'order_test_init_001',
     amount_cents: 100,
     amount_paise: 100,
@@ -7169,7 +7615,7 @@ export let subscriptionsDatabase: DbSubscription[] = [
     tier: 'growth',
     billing_cycle: 'monthly',
     billing_plan_id: 'plan_tier_growth_monthly',
-    razorpay_plan_id: process.env.RAZORPAY_GROWTH_MONTHLY_PLAN_ID || process.env.RAZORPAY_PLAN_GROWTH_MONTHLY || (isStagingRuntime() ? 'plan_test_staging_unconfigured' : ''),
+    razorpay_plan_id: '',
     status: 'trialing',
     trial_started_at: new Date(Date.now() - 2 * 86400000).toISOString(),
     trial_ends_at: new Date(Date.now() + 12 * 86400000).toISOString(),
@@ -7622,1479 +8068,558 @@ export function getWorkspaceAccessStatus(workspaceId: string): {
   };
 }
 
-// 15A. Create Razorpay Subscription (Server-Side Authoritative Plan Validation)
-const createSubscriptionHandler = async (req: express.Request, res: express.Response) => {
-  try {
-    const {
-      tier,
-      billing_cycle,
-      plan,
-      billingCycle,
-      customerName,
-      isFoundingOffer,
-      is_founding_offer,
-      offer,
-      plan_edition,
-      planEdition,
-      edition,
-      start_at,
-      includeTrialVerificationAddon,
-      consentAccepted
-    } = req.body;
-    const selectedTier = normalizePlanTier(tier || plan);
-    const selectedCycle = String(billing_cycle || billingCycle || 'monthly').toLowerCase() === 'annual' ? 'annual' : 'monthly';
-    const requestedEdition = normalizePlanEdition(
-      planEdition ?? plan_edition ?? edition ?? (offer === 'standard' ? 'standard' : offer === 'founding' ? 'founding' : isFoundingOffer ?? is_founding_offer),
-      'standard'
-    );
-    const selectedEdition: PlanEdition = requestedEdition;
-
-    if (consentAccepted === false) {
-      return res.status(400).json({
-        success: false,
-        error: 'Explicit customer authorization for recurring USD card billing is required.'
-      });
-    }
-
-    const authUser = (req as any).user || (await resolveAuthUser(req));
-    if (!authUser) {
-      return res.status(401).json({
-        success: false,
-        error: 'Authentication required. Please sign in to create a subscription.',
-        code: 'UNAUTHORIZED'
-      });
-    }
-
-    const workspaceId = (req as any).workspaceId || authUser.workspace_id || 'ws-default';
-    if (selectedEdition === 'founding') {
-      const eligibility = getFoundingEligibility(workspaceId);
-      if (!eligibility.eligible) {
-        return res.status(403).json({
-          success: false,
-          code: 'FOUNDING_ELIGIBILITY_UNAVAILABLE',
-          error: 'Founding Member Edition pricing has been discontinued. Standard plans are available at regular pricing.'
-        });
-      }
-    }
-
-    // Query authoritative billing plan by tier, cycle, and edition (USD recurring plan IDs)
-    const billingPlan = getAuthoritativeBillingPlan(selectedTier, selectedCycle, selectedEdition);
-
-    if (!billingPlan) {
-      return res.status(404).json({
-        success: false,
-        error: `No active billing plan found for tier "${selectedTier}" (${getEditionLabel(selectedEdition)}, "${selectedCycle}").`
-      });
-    }
-
-    // Strict requirement: Never fall back between monthly/annual or reuse Standard Plan IDs for Founding $19/$59 plans
-    if (!billingPlan.razorpay_plan_id || billingPlan.razorpay_plan_id.trim() === '') {
-      return res.status(400).json({
-        success: false,
-        code: 'RAZORPAY_PLAN_NOT_CONFIGURED',
-        error: `Razorpay plan ID for ${selectedTier} (${getEditionLabel(selectedEdition)}, ${selectedCycle}) is not configured yet.`
-      });
-    }
-
-    const targetEmail = authUser.email.toLowerCase();
-    const targetName = customerName || authUser.full_name || 'SaaS Founder';
-    const userId = authUser.id;
-    const nowIso = new Date().toISOString();
-
-    let razorpaySubscriptionId = `sub_${crypto.randomBytes(8).toString('hex')}`;
-    let isProviderLive = false;
-    const providerNote = 'Razorpay USD recurring subscription initialized with authoritative pricing.';
-
-    const deferredStartAt = typeof start_at === 'number' && start_at > Math.floor(Date.now() / 1000) + 60
-      ? Math.floor(start_at)
-      : undefined;
-
-    // Call official Razorpay Subscriptions API if configured
-    if (billingPlan.razorpay_plan_id && RAZORPAY_KEY_ID && RAZORPAY_KEY_SECRET) {
-      try {
-        const authHeader = 'Basic ' + Buffer.from(`${RAZORPAY_KEY_ID}:${RAZORPAY_KEY_SECRET}`).toString('base64');
-        const subscriptionPayload: Record<string, any> = {
-          plan_id: billingPlan.razorpay_plan_id,
-          total_count: selectedCycle === 'annual' ? 5 : 12,
-          quantity: 1,
-          customer_notify: 1,
-          ...(deferredStartAt ? { start_at: deferredStartAt } : {}),
-          ...(includeTrialVerificationAddon
-            ? {
-                addons: [
-                  {
-                    item: {
-                      name: 'Churnveda $1.00 USD Refundable Card Verification',
-                      amount: 100,
-                      currency: 'USD'
-                    }
-                  }
-                ]
-              }
-            : {}),
-          notes: {
-            userId: authUser.id,
-            firebaseUid: authUser.id,
-            workspaceId,
-            tier: selectedTier,
-            plan_edition: selectedEdition,
-            billing_cycle: selectedCycle,
-            billing_plan_id: billingPlan.id,
-            customerEmail: targetEmail,
-            customerName: targetName,
-            currency: 'USD',
-            amountUsd: String(billingPlan.amount_usd)
-          }
-        };
-
-        const rzpRes = await fetch('https://api.razorpay.com/v1/subscriptions', {
-          method: 'POST',
-          signal: AbortSignal.timeout(8000),
-          headers: {
-            'Authorization': authHeader,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify(subscriptionPayload)
-        });
-
-        if (rzpRes.ok) {
-          const rzpData = await rzpRes.json();
-          if (rzpData && rzpData.id) {
-            razorpaySubscriptionId = rzpData.id;
-            isProviderLive = true;
-          }
-        } else {
-          const errJson = await rzpRes.json().catch(() => ({}));
-          const desc = (errJson as any)?.error?.description || 'Razorpay subscription API rejected plan creation';
-          return res.status(400).json({
-            success: false,
-            error: `Razorpay Error: ${desc}`
-          });
-        }
-      } catch (apiErr: any) {
-        return res.status(502).json({
-          success: false,
-          error: `Failed to connect to payment provider: ${apiErr?.message || 'Network error'}`
-        });
-      }
-    } else if (!billingPlan.razorpay_plan_id) {
-      return res.status(400).json({
-        success: false,
-        error: `No Razorpay plan ID configured for ${selectedTier} (${selectedCycle}).`
-      });
-    }
-
-    const nextBillingAt = deferredStartAt
-      ? new Date(deferredStartAt * 1000).toISOString()
-      : new Date(Date.now() + (selectedCycle === 'annual' ? 365 : 30) * 86400000).toISOString();
-
-    const existingSubIdx = subscriptionsDatabase.findIndex(s => s.workspace_id === workspaceId);
-    const prevSub = existingSubIdx >= 0 ? subscriptionsDatabase[existingSubIdx] : undefined;
-
-    // Record subscription in authoritative database with initial status 'pending'
-    const newSubscription: DbSubscription = {
-      id: prevSub?.id || `subrec_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-      workspace_id: workspaceId,
-      user_id: userId,
-      email: targetEmail,
-      tier: selectedTier,
-      plan_edition: selectedEdition,
-      billing_cycle: selectedCycle,
-      billing_interval: selectedCycle,
-      billing_plan_id: billingPlan.id,
-      razorpay_plan_id: billingPlan.razorpay_plan_id,
-      razorpay_subscription_id: razorpaySubscriptionId,
-      currency: 'USD',
-      amount: billingPlan.amount_usd,
-      amount_usd: billingPlan.amount_usd,
-      amount_inr: billingPlan.amount_inr,
-      status: prevSub?.status === 'trialing' ? 'trialing' : 'pending',
-      subscription_status: 'pending',
-      autopay_status: 'pending',
-      payment_method_type: 'card',
-      billing_frequency: selectedCycle,
-      next_billing_at: nextBillingAt,
-      consent_accepted_at: consentAccepted ? nowIso : prevSub?.consent_accepted_at,
-      trial_started_at: prevSub?.trial_started_at,
-      trial_ends_at: prevSub?.trial_ends_at,
-      payment_verification_status: prevSub?.payment_verification_status || 'pending',
-      created_at: prevSub?.created_at || nowIso,
-      updated_at: nowIso
-    };
-    if (existingSubIdx >= 0) {
-      subscriptionsDatabase[existingSubIdx] = newSubscription;
-    } else {
-      subscriptionsDatabase.push(newSubscription);
-    }
-    try {
-      await db.subscriptions.upsert(newSubscription as any);
-    } catch (e: any) {
-      console.error('[Churnveda DB Error] Failed to persist subscription:', e.message);
-    }
-
-    // Update user state
-    const matchedUser = usersDatabase.find(u => u.email.toLowerCase() === targetEmail);
-    if (matchedUser) {
-      if (matchedUser.billing_status !== 'trialing') {
-        matchedUser.billing_status = 'pending_payment';
-      }
-      matchedUser.selected_plan = selectedTier;
-      matchedUser.plan_edition = selectedEdition;
-      matchedUser.plan_price = billingPlan.amount_usd;
-      matchedUser.razorpay_subscription_id = razorpaySubscriptionId;
-      matchedUser.razorpay_plan_id = billingPlan.razorpay_plan_id;
-      matchedUser.billing_plan_id = billingPlan.id;
-      matchedUser.updated_at = nowIso;
-      try {
-        await db.users.upsert(matchedUser as any);
-      } catch (e: any) {
-        console.error('[Churnveda DB Error] Failed to persist user billing state:', e.message);
-      }
-    }
-
-    res.status(201).json({
-      success: true,
-      subscriptionId: razorpaySubscriptionId,
-      planId: billingPlan.razorpay_plan_id,
-      keyId: RAZORPAY_KEY_ID,
-      tier: selectedTier,
-      plan_edition: selectedEdition,
-      edition_label: getEditionLabel(selectedEdition),
-      billing_cycle: selectedCycle,
-      amountCents: billingPlan.amount_cents,
-      amountUsd: billingPlan.amount_usd,
-      currency: 'USD',
-      formattedAmount: billingPlan.formatted,
-      checkoutLabel: billingPlan.checkout_label,
-      next_billing_at: nextBillingAt,
-      allowed_methods: ['card'],
-      amountPaise: billingPlan.amount_cents,
-      amountInr: billingPlan.amount_usd,
-      paymentProvider: {
-        isLive: isProviderLive,
-        supportsUsd: isProviderLive,
-        note: providerNote
-      },
-      status: 'pending'
-    });
-  } catch (error: any) {
-    res.status(500).json({ success: false, error: error?.message || 'Failed to create Razorpay subscription' });
-  }
+// 15A. Payment gateway integration removed — ready for PayU or another provider
+const paymentGatewayDisabledHandler = (_req: express.Request, res: express.Response) => {
+  return res.status(503).json({
+    success: false,
+    code: 'PAYMENT_GATEWAY_NOT_CONFIGURED',
+    error: 'Online payment checkout is currently unavailable while a new payment provider is configured.'
+  });
 };
 
-app.post('/api/razorpay/create-subscription', requireAuth, createSubscriptionHandler);
-app.post('/api/create-subscription', requireAuth, createSubscriptionHandler);
-app.post('/api/create-checkout-session', requireAuth, createSubscriptionHandler);
+app.post('/api/create-order', requireAuth, paymentGatewayDisabledHandler);
+app.post('/api/verify-payment', requireAuth, paymentGatewayDisabledHandler);
+app.post('/api/create-subscription', requireAuth, paymentGatewayDisabledHandler);
+app.post('/api/create-checkout-session', requireAuth, paymentGatewayDisabledHandler);
+app.post('/api/billing/trial-verification-order', paymentGatewayDisabledHandler);
+app.post('/api/billing/verify-trial-payment', paymentGatewayDisabledHandler);
+app.post('/api/billing/retry-mandate', requireAuth, paymentGatewayDisabledHandler);
+app.post('/api/billing/activate-subscription', requireAuth, paymentGatewayDisabledHandler);
 
-// 15B0. Rate Limiter for Trial Verification Orders (6 requests/minute per client)
-const trialOrderRateLimitMap = new Map<string, { count: number; resetAt: number }>();
-function checkTrialOrderRateLimit(key: string): boolean {
-  const now = Date.now();
-  const record = trialOrderRateLimitMap.get(key);
-  if (!record || now > record.resetAt) {
-    trialOrderRateLimitMap.set(key, { count: 1, resetAt: now + 60000 });
-    return true;
+// 15A2. Cashfree Payment Gateway (PG v2025-01-01) — Ready when CASHFREE_APP_ID & CASHFREE_SECRET_KEY are set
+const pendingCashfreeOrders = new Map<
+  string,
+  {
+    orderId: string;
+    workspaceId: string;
+    userId: string;
+    tier: 'starter' | 'growth' | 'pro';
+    billingCycle: 'monthly' | 'annual';
+    planId: string;
+    currency: CashfreeCurrency;
+    expectedAmount: number;
+    expectedUsd: number;
+    expectedInr: number;
+    createdAt: string;
   }
-  if (record.count >= 6) {
-    return false;
+>();
+
+async function activateWorkspaceFromCashfreePayment(params: {
+  orderId: string;
+  cfPaymentId?: string;
+  workspaceId: string;
+  userId?: string;
+  tier: 'starter' | 'growth' | 'pro';
+  billingCycle: 'monthly' | 'annual';
+  currency: CashfreeCurrency;
+  paidAmount: number;
+  paymentMethodType?: string;
+  rawEvent?: any;
+  source: 'verify_endpoint' | 'webhook';
+}): Promise<{ alreadyProcessed: boolean; subscription: DbSubscription; paymentId: string }> {
+  const billingPlan = getAuthoritativeBillingPlan(params.tier, params.billingCycle, 'standard');
+  const paymentRef = params.cfPaymentId ? `cf_pay_${params.cfPaymentId}` : `cf_ord_${params.orderId}`;
+  const idempotencyKey = `cashfree_paid:${params.orderId}`;
+
+  const isNew = await db.webhookEvents.recordIfNew(
+    paymentRef,
+    params.source === 'webhook' ? 'CASHFREE_PAYMENT_SUCCESS_WEBHOOK' : 'CASHFREE_ORDER_VERIFIED',
+    idempotencyKey,
+    {
+      orderId: params.orderId,
+      cfPaymentId: params.cfPaymentId || null,
+      tier: params.tier,
+      billingCycle: params.billingCycle,
+      currency: params.currency,
+      paidAmount: params.paidAmount,
+      source: params.source
+    },
+    params.workspaceId
+  );
+
+  const existingSub = subscriptionsDatabase.find(s => s.workspace_id === params.workspaceId);
+  if (!isNew && existingSub && existingSub.payment_verification_status === 'verified' && existingSub.payment_id === paymentRef) {
+    return { alreadyProcessed: true, subscription: existingSub, paymentId: paymentRef };
   }
-  record.count++;
-  return true;
+
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const periodDays = params.billingCycle === 'annual' ? 365 : 30;
+  const nextBillingIso = new Date(now.getTime() + periodDays * 86400000).toISOString();
+
+  let userRecord =
+    (params.userId ? usersDatabase.find(u => u.id === params.userId) : undefined) ||
+    usersDatabase.find(u => u.workspace_id === params.workspaceId);
+  if (!userRecord && params.userId) {
+    userRecord = ((await db.users.getById(params.userId).catch(() => null)) as DbUser | null) || undefined;
+  }
+
+  const updatedSub: DbSubscription = {
+    ...(existingSub || {
+      id: `sub_cf_${params.workspaceId}`,
+      created_at: nowIso
+    }),
+    id: existingSub?.id || `sub_cf_${params.workspaceId}`,
+    workspace_id: params.workspaceId,
+    user_id: userRecord?.id || params.userId || existingSub?.user_id || '',
+    email: userRecord?.email || existingSub?.email || '',
+    tier: params.tier,
+    plan_edition: 'standard',
+    billing_cycle: params.billingCycle,
+    billing_interval: params.billingCycle,
+    billing_plan_id: billingPlan.id,
+    razorpay_plan_id: '',
+    currency: params.currency,
+    amount: params.paidAmount,
+    amount_usd: billingPlan.amount_usd,
+    amount_inr: billingPlan.amount_inr,
+    payment_id: paymentRef,
+    status: 'active',
+    subscription_status: 'active',
+    autopay_status: 'active',
+    payment_method_type: params.paymentMethodType || 'cashfree',
+    billing_frequency: params.billingCycle,
+    next_billing_at: nextBillingIso,
+    mandate_authorized_at: nowIso,
+    payment_verification_status: 'verified',
+    razorpay_verification_order_id: params.orderId,
+    razorpay_verification_payment_id: paymentRef,
+    consent_accepted_at: existingSub?.consent_accepted_at || nowIso,
+    updated_at: nowIso
+  };
+
+  const subIdx = subscriptionsDatabase.findIndex(s => s.workspace_id === params.workspaceId);
+  if (subIdx >= 0) subscriptionsDatabase[subIdx] = updatedSub;
+  else subscriptionsDatabase.push(updatedSub);
+  await db.subscriptions.upsert(updatedSub as any).catch(() => {});
+
+  if (userRecord) {
+    userRecord.selected_plan = params.tier;
+    userRecord.plan_edition = 'standard';
+    userRecord.plan_price = billingPlan.amount_usd;
+    userRecord.billing_plan_id = billingPlan.id;
+    userRecord.billing_status = 'active';
+    userRecord.payment_status = 'paid';
+    userRecord.updated_at = nowIso;
+    await db.users.upsert(userRecord as any).catch(() => {});
+  }
+
+  const paymentRow: DbSubscriptionPayment = {
+    id: `pay_${crypto.randomBytes(8).toString('hex')}`,
+    workspace_id: params.workspaceId,
+    user_id: userRecord?.id || params.userId,
+    subscription_id: updatedSub.id,
+    razorpay_payment_id: paymentRef,
+    currency: params.currency,
+    amount_usd: billingPlan.amount_usd,
+    amount_cents: billingPlan.amount_cents,
+    converted_inr_amount: params.currency === 'INR' ? params.paidAmount : billingPlan.amount_inr,
+    settlement_status: 'settled',
+    raw_event: params.rawEvent || { provider: 'cashfree', orderId: params.orderId, source: params.source },
+    created_at: nowIso,
+    updated_at: nowIso
+  };
+
+  const existingPayIdx = subscriptionPaymentsDatabase.findIndex(p => p.razorpay_payment_id === paymentRef);
+  if (existingPayIdx >= 0) subscriptionPaymentsDatabase[existingPayIdx] = paymentRow;
+  else subscriptionPaymentsDatabase.push(paymentRow);
+  await db.subscriptionPayments.recordPayment(paymentRow).catch(() => {});
+
+  await syncSubscriptionToFirestore({
+    userId: userRecord?.id || params.userId || '',
+    workspaceId: params.workspaceId,
+    tier: params.tier,
+    billingCycle: params.billingCycle,
+    status: 'active'
+  }).catch(() => {});
+
+  await db.auditLogs.record({
+    workspaceId: params.workspaceId,
+    actorId: userRecord?.id || params.userId || 'cashfree_webhook',
+    actorEmail: userRecord?.email || 'system@cashfree.webhook',
+    action: 'billing.cashfree_payment_verified',
+    targetType: 'subscription',
+    targetId: params.orderId,
+    metadata: {
+      provider: 'cashfree',
+      orderId: params.orderId,
+      paymentRef,
+      tier: params.tier,
+      billingCycle: params.billingCycle,
+      currency: params.currency,
+      paidAmount: params.paidAmount,
+      source: params.source
+    }
+  });
+
+  pendingCashfreeOrders.delete(params.orderId);
+  return { alreadyProcessed: false, subscription: updatedSub, paymentId: paymentRef };
 }
 
-// 15B1. Create $1.00 USD Trial Verification + Recurring Subscription Mandate Setup
-// POST /api/billing/trial-verification-order
-app.post('/api/billing/trial-verification-order', async (req, res) => {
-  try {
-    const rateLimitKey = (req.headers['x-forwarded-for'] as string) || req.ip || 'client';
-    if (!checkTrialOrderRateLimit(rateLimitKey)) {
-      return res.status(429).json({
-        success: false,
-        error: 'Too many verification attempts. Please wait 60 seconds and try again.'
-      });
-    }
-
-    const {
-      tier,
-      billing_cycle,
-      plan,
-      billingCycle,
-      isFoundingOffer,
-      is_founding_offer,
-      offer,
-      plan_edition,
-      planEdition,
-      edition,
-      currency,
-      consentAccepted
-    } = req.body;
-
-    if (consentAccepted === false) {
-      return res.status(400).json({
-        success: false,
-        error: 'You must authorize recurring post-trial billing before starting card verification.'
-      });
-    }
-
-    const selectedTier = String(tier || plan || '').toLowerCase() as 'starter' | 'growth' | 'pro';
-    const selectedCycle = String(billing_cycle || billingCycle || '').toLowerCase() as 'monthly' | 'annual';
-    const requestedEdition = normalizePlanEdition(
-      planEdition ?? plan_edition ?? edition ?? (offer === 'standard' ? 'standard' : offer === 'founding' ? 'founding' : isFoundingOffer ?? is_founding_offer),
-      'standard'
-    );
-    const selectedEdition: PlanEdition = requestedEdition;
-
-    const requestedCurrencyRaw = typeof currency === 'string' ? currency.trim().toUpperCase() : '';
-    const defaultDomesticInr = process.env.ENABLE_DOMESTIC_INR_PRICING === 'true';
-    // Preserve $1.00 USD verification strictly unless caller explicitly requests INR
-    const preferredCurrency: 'USD' | 'INR' =
-      requestedCurrencyRaw === 'INR'
-        ? 'INR'
-        : requestedCurrencyRaw === 'USD'
-        ? 'USD'
-        : defaultDomesticInr
-        ? 'INR'
-        : 'USD';
-
-    if (!['starter', 'growth', 'pro'].includes(selectedTier)) {
-      return res.status(400).json({
-        success: false,
-        error: `Invalid tier: "${selectedTier}". Allowed options: starter, growth, pro.`
-      });
-    }
-
-    if (!['monthly', 'annual'].includes(selectedCycle)) {
-      return res.status(400).json({
-        success: false,
-        error: `Invalid billing_cycle: "${selectedCycle}". Allowed options: monthly, annual.`
-      });
-    }
-
-    const authUser = await resolveAuthUser(req);
-    if (!authUser) {
-      return res.status(401).json({
-        success: false,
-        error: 'Authentication required to start billing verification.'
-      });
-    }
-    const workspaceId = await resolveAuthorizedWorkspace(req, authUser);
-    const userId = authUser.id;
-    const userEmail = authUser.email.toLowerCase();
-
-    if (selectedEdition === 'founding') {
-      const eligibility = getFoundingEligibility(workspaceId);
-      if (!eligibility.eligible) {
-        return res.status(403).json({
-          success: false,
-          code: 'FOUNDING_ELIGIBILITY_UNAVAILABLE',
-          error: 'Founding Member Edition pricing has been discontinued. Standard plans are available at regular pricing.'
-        });
-      }
-    }
-
-    // Prevent authenticated workspace from repeatedly starting new free trials with extra days
-    const alreadyVerifiedTrial = trialVerificationsDatabase.find(t => t.workspace_id === workspaceId && t.status === 'verified');
-    const existingActiveSubscription = subscriptionsDatabase.find(s => s.workspace_id === workspaceId && (s.status === 'trialing' || s.status === 'active'));
-
-    if (
-      alreadyVerifiedTrial &&
-      existingActiveSubscription?.status === 'trialing' &&
-      (existingActiveSubscription.autopay_status === 'authenticated' || existingActiveSubscription.autopay_status === 'active')
-    ) {
-      return res.status(400).json({
-        success: false,
-        error: 'A 14-day trial with active Autopay is already configured for this workspace.'
-      });
-    }
-
-    const billingPlan = getAuthoritativeBillingPlan(selectedTier, selectedCycle, selectedEdition);
-    if (!billingPlan) {
-      return res.status(404).json({
-        success: false,
-        error: `No active billing plan found for ${selectedTier} (${selectedCycle}).`
-      });
-    }
-
-    if (preferredCurrency === 'USD' && (!billingPlan.razorpay_plan_id || !billingPlan.razorpay_plan_id.trim())) {
-      return res.status(400).json({
-        success: false,
-        code: 'RAZORPAY_PLAN_NOT_CONFIGURED',
-        error: `Razorpay plan ID for ${selectedTier} (${getEditionLabel(selectedEdition)}, ${selectedCycle}) is not configured yet.`
-      });
-    }
-
-    const isProd = process.env.NODE_ENV === 'production' && !process.env.AIS_DEV_ENVIRONMENT;
-    const hasRazorpayKeys = Boolean(RAZORPAY_KEY_ID && RAZORPAY_KEY_SECRET);
-    const hasLiveGatewayApi = Boolean(
-      hasRazorpayKeys &&
-      !RAZORPAY_KEY_ID.startsWith('rzp_test_placeholder') &&
-      RAZORPAY_KEY_ID !== 'rzp_test_audit_only'
-    );
-
-    if (!hasRazorpayKeys && isProd) {
-      return res.status(503).json({
-        success: false,
-        error: 'Payment gateway is temporarily unavailable. Please try again shortly.'
-      });
-    }
-
-    const nowIso = new Date().toISOString();
-    const existingTrialEndsMs = existingActiveSubscription?.trial_ends_at ? Date.parse(existingActiveSubscription.trial_ends_at) : NaN;
-    const trialEndsDate = !Number.isNaN(existingTrialEndsMs) && existingTrialEndsMs > Date.now() + 3600000
-      ? new Date(existingTrialEndsMs)
-      : new Date(Date.now() + 14 * 86400000);
-    const trialEndsIso = trialEndsDate.toISOString();
-    const trialStartAtUnix = Math.floor(trialEndsDate.getTime() / 1000);
-
-    let orderAmount = 100; // Strictly 100 cents = $1.00 USD
-    let orderCurrency: 'USD' | 'INR' = preferredCurrency;
-    let exchangeRateUsed: number | undefined;
-    let razorpaySubscriptionId: string | undefined;
-    let razorpayOrderId = `order_trial_${crypto.randomBytes(8).toString('hex')}`;
-    let authMode: 'subscription_mandate' | 'one_time_order' = 'subscription_mandate';
-
-    if (preferredCurrency === 'USD') {
-      // $1.00 USD verification + deferred 14-day Razorpay Subscription Mandate
-      razorpaySubscriptionId = `sub_trial_${crypto.randomBytes(8).toString('hex')}`;
-      razorpayOrderId = razorpaySubscriptionId;
-      authMode = 'subscription_mandate';
-
-      if (hasLiveGatewayApi || (isProd && hasRazorpayKeys)) {
-        const authHeader = 'Basic ' + Buffer.from(`${RAZORPAY_KEY_ID}:${RAZORPAY_KEY_SECRET}`).toString('base64');
-        try {
-          const rzpRes = await fetch('https://api.razorpay.com/v1/subscriptions', {
-            method: 'POST',
-            signal: AbortSignal.timeout(8000),
-            headers: {
-              'Authorization': authHeader,
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-              plan_id: billingPlan.razorpay_plan_id,
-              total_count: selectedCycle === 'annual' ? 5 : 12,
-              quantity: 1,
-              start_at: trialStartAtUnix,
-              customer_notify: 1,
-              addons: [
-                {
-                  item: {
-                    name: 'Churnveda $1.00 USD Refundable Card Verification',
-                    amount: 100,
-                    currency: 'USD'
-                  }
-                }
-              ],
-              notes: {
-                workspace_id: workspaceId,
-                user_id: userId,
-                tier: selectedTier,
-                plan_edition: selectedEdition,
-                billing_cycle: selectedCycle,
-                billing_plan_id: billingPlan.id,
-                purpose: 'trial_verification_autopay',
-                verification_amount_cents: '100',
-                currency: 'USD',
-                customer_email: userEmail
-              }
-            })
-          });
-
-          if (rzpRes.ok) {
-            const rzpData: any = await rzpRes.json();
-            if (rzpData?.id) {
-              razorpaySubscriptionId = String(rzpData.id);
-              razorpayOrderId = razorpaySubscriptionId;
-            }
-          } else {
-            const errJson: any = await rzpRes.json().catch(() => ({}));
-            const errDesc = String(errJson?.error?.description || errJson?.message || 'Razorpay rejected USD subscription mandate initialization.');
-            console.warn('[Razorpay Subscription Trial Mandate Error]:', errJson);
-            // Never silently fall back from $1 USD subscription to INR
-            return res.status(400).json({
-              success: false,
-              error: `USD recurring Autopay setup failed on Razorpay: ${errDesc}`,
-              code: 'USD_RECURRING_INIT_FAILED'
-            });
-          }
-        } catch (apiErr: any) {
-          console.warn('[Razorpay API Subscription Mandate Network Error]:', apiErr?.message || apiErr);
-          return res.status(502).json({
-            success: false,
-            error: 'Unable to reach Razorpay Subscriptions API to initialize $1.00 USD verification and Autopay.'
-          });
-        }
-      }
-    } else {
-      // Explicit INR flow (Indian Rupee domestic one-time verification check; never for USD recurring Autopay)
-      authMode = 'one_time_order';
-      try {
-        const conv = await convertUsdToInr(1.0);
-        orderAmount = conv.amountPaise;
-        orderCurrency = 'INR';
-        exchangeRateUsed = conv.rate;
-      } catch (rateErr: any) {
-        console.error('[Trial Verification INR Rate Error]:', rateErr?.message || rateErr);
-        if (isProd) {
-          return res.status(503).json({
-            success: false,
-            error: 'Unable to retrieve current USD to INR exchange rate. Please try again shortly.'
-          });
-        }
-        orderAmount = 8700;
-        orderCurrency = 'INR';
-        exchangeRateUsed = 87;
-      }
-
-      const receiptId = `rcpt_trial_${Date.now().toString().slice(-8)}_${crypto.randomBytes(3).toString('hex')}`;
-      if (hasLiveGatewayApi || (isProd && hasRazorpayKeys)) {
-        const authHeader = 'Basic ' + Buffer.from(`${RAZORPAY_KEY_ID}:${RAZORPAY_KEY_SECRET}`).toString('base64');
-        try {
-          const rzpRes = await fetch('https://api.razorpay.com/v1/orders', {
-            method: 'POST',
-            signal: AbortSignal.timeout(8000),
-            headers: {
-              'Authorization': authHeader,
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-              amount: orderAmount,
-              currency: 'INR',
-              receipt: receiptId,
-              notes: {
-                workspace_id: workspaceId,
-                user_id: userId,
-                tier: selectedTier,
-                plan_edition: selectedEdition,
-                billing_cycle: selectedCycle,
-                billing_plan_id: billingPlan.id,
-                purpose: 'trial_verification_inr',
-                currency: 'INR',
-                customer_email: userEmail
-              }
-            })
-          });
-          if (rzpRes.ok) {
-            const rzpData: any = await rzpRes.json();
-            if (rzpData?.id) razorpayOrderId = rzpData.id;
-          } else {
-            const errJson: any = await rzpRes.json().catch(() => ({}));
-            const errDesc = String(errJson?.error?.description || 'Failed to create INR verification order.');
-            return res.status(502).json({ success: false, error: errDesc });
-          }
-        } catch {
-          return res.status(502).json({ success: false, error: 'Unable to reach Razorpay API.' });
-        }
-      }
-    }
-
-    // Persist guest workspace row before FK insert into trial_verifications
-    if (!authUser && !workspacesDatabase.some(w => w.id === workspaceId)) {
-      const guestWs = {
-        id: workspaceId,
-        name: 'Trial Verification Checkout',
-        owner_id: userId,
-        created_at: nowIso,
-        updated_at: nowIso
-      };
-      workspacesDatabase.push(guestWs);
-      await db.workspaces.upsert(guestWs).catch(() => {});
-    }
-
-    // Authoritative trial verification record (pending state)
-    const verificationRecord: DbTrialVerification = {
-      id: `tvr_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
-      workspace_id: workspaceId,
-      user_id: userId,
-      email: userEmail,
-      tier: selectedTier,
-      plan_edition: selectedEdition,
-      billing_cycle: selectedCycle,
-      billing_plan_id: billingPlan.id,
-      razorpay_plan_id: billingPlan.razorpay_plan_id,
-      razorpay_order_id: razorpayOrderId,
-      razorpay_subscription_id: razorpaySubscriptionId,
-      amount_cents: 100,
-      amount_paise: orderCurrency === 'INR' ? orderAmount : 100,
-      currency: orderCurrency,
-      status: 'pending',
-      autopay_status: authMode === 'subscription_mandate' ? 'pending' : 'not_established',
-      consent_accepted_at: consentAccepted ? nowIso : undefined,
-      created_at: nowIso,
-      updated_at: nowIso
-    };
-    trialVerificationsDatabase.push(verificationRecord);
-    try {
-      await db.trialVerifications.upsert(verificationRecord as any);
-    } catch (e: any) {
-      console.error('[Churnveda DB Error] Failed to persist trial verification:', e.message);
-    }
-
-    // Associate pending Razorpay Subscription with workspace subscription row if authenticated
-    if (authUser && authMode === 'subscription_mandate') {
-      const subIdx = subscriptionsDatabase.findIndex(s => s.workspace_id === workspaceId);
-      const prevSub = subIdx >= 0 ? subscriptionsDatabase[subIdx] : undefined;
-      const pendingSub: DbSubscription = {
-        ...(prevSub || {}),
-        id: prevSub?.id || `sub_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
-        workspace_id: workspaceId,
-        user_id: userId,
-        email: userEmail,
-        tier: selectedTier,
-        plan_edition: selectedEdition,
-        billing_cycle: selectedCycle,
-        billing_interval: selectedCycle,
-        billing_plan_id: billingPlan.id,
-        razorpay_plan_id: billingPlan.razorpay_plan_id,
-        razorpay_subscription_id: razorpaySubscriptionId,
-        status: prevSub?.status === 'trialing' ? 'trialing' : 'pending',
-        autopay_status: 'pending',
-        payment_method_type: 'card',
-        billing_frequency: selectedCycle,
-        next_billing_at: trialEndsIso,
-        verification_amount_cents: 100,
-        verification_currency: 'USD',
-        consent_accepted_at: consentAccepted ? nowIso : prevSub?.consent_accepted_at,
-        trial_started_at: prevSub?.trial_started_at,
-        trial_ends_at: prevSub?.trial_ends_at || trialEndsIso,
-        payment_verification_status: prevSub?.payment_verification_status || 'pending',
-        created_at: prevSub?.created_at || nowIso,
-        updated_at: nowIso
-      };
-      if (subIdx >= 0) subscriptionsDatabase[subIdx] = pendingSub;
-      else subscriptionsDatabase.push(pendingSub);
-      await db.subscriptions.upsert(pendingSub as any).catch(() => {});
-    }
-
-    res.json({
-      success: true,
-      authMode,
-      keyId: RAZORPAY_KEY_ID,
-      subscriptionId: razorpaySubscriptionId,
-      planId: billingPlan.razorpay_plan_id,
-      orderId: razorpayOrderId,
-      amount: orderAmount,
-      amountCents: 100,
-      amountUsd: 1,
-      currency: orderCurrency,
-      exchange_rate: exchangeRateUsed,
-      tier: selectedTier,
-      plan_edition: selectedEdition,
-      edition_label: getEditionLabel(selectedEdition),
-      billing_cycle: selectedCycle,
-      plan_name: billingPlan.name,
-      formatted_amount: orderCurrency === 'INR' ? `₹${(orderAmount / 100).toFixed(0)}` : '$1.00',
-      future_plan_price: billingPlan.amount_usd,
-      recurring_frequency: selectedCycle,
-      next_billing_at: trialEndsIso,
-      trial_days: 14,
-      allowed_methods: orderCurrency === 'USD' ? ['card'] : ['card', 'upi']
-    });
-  } catch (error: any) {
-    if (error instanceof ForbiddenWorkspaceError || error?.status === 403) {
-      return res.status(403).json({ success: false, error: error.message, code: 'FORBIDDEN' });
-    }
-    console.error('[Trial Verification Order Error]:', error);
-    res.status(500).json({ success: false, error: error?.message || 'Failed to create trial verification order' });
-  }
+// Public safe status (never leaks credentials)
+app.get('/api/billing/cashfree/status', (_req, res) => {
+  res.json({
+    success: true,
+    ...getCashfreePublicStatus()
+  });
 });
 
-// 15B2. Verify $1.00 USD Trial Verification Payment + Recurring Autopay Mandate Authorization
-// POST /api/billing/verify-trial-payment
-app.post('/api/billing/verify-trial-payment', async (req, res) => {
+// Create server-verified Cashfree PG order (never trusts client-supplied amount)
+app.post('/api/billing/cashfree/create-order', requireAuth, async (req, res) => {
   try {
-    // 0. Require authentication BEFORE any parameter/DB lookup to prevent order ID enumeration
-    const authUser = await resolveAuthUser(req);
-    if (!authUser) {
-      return res.status(401).json({
+    const cfg = getCashfreeConfig();
+    if (!cfg.configured) {
+      return res.status(503).json({
         success: false,
-        error: 'Authentication required to verify this workspace trial order.'
-      });
-    }
-    const currentWorkspaceId = await resolveAuthorizedWorkspace(req, authUser);
-
-    const {
-      razorpay_payment_id,
-      razorpay_subscription_id,
-      razorpay_order_id,
-      razorpay_signature
-    } = req.body || {};
-
-    const lookupId = razorpay_subscription_id || razorpay_order_id;
-    if (!razorpay_payment_id || !lookupId) {
-      return res.status(400).json({
-        success: false,
-        error: 'Missing required parameters: razorpay_payment_id and razorpay_subscription_id (or razorpay_order_id).'
+        code: 'PAYMENT_GATEWAY_NOT_CONFIGURED',
+        provider: 'cashfree',
+        error: 'Cashfree credentials (CASHFREE_APP_ID and CASHFREE_SECRET_KEY) are not configured yet.'
       });
     }
 
-    // 1. Locate trial verification record (memory + DB fallback across restarts)
-    let verification = trialVerificationsDatabase.find(
-      v => (razorpay_subscription_id && v.razorpay_subscription_id === razorpay_subscription_id) ||
-           (razorpay_order_id && v.razorpay_order_id === razorpay_order_id) ||
-           v.razorpay_order_id === lookupId
-    );
-    if (!verification) {
-      const dbTv =
-        (razorpay_subscription_id ? await db.trialVerifications.getBySubscriptionId(String(razorpay_subscription_id)).catch(() => null) : null) ||
-        (await db.trialVerifications.getByOrderId(String(lookupId)).catch(() => null));
-      if (dbTv) {
-        verification = {
-          ...(dbTv as any),
-          amount_paise: Number((dbTv as any).amount_paise || 100),
-          amount_cents: Number((dbTv as any).amount_cents || (dbTv as any).amount_paise || 100)
-        };
-        trialVerificationsDatabase.push(verification);
-      }
-    }
-    if (!verification) {
-      return res.status(404).json({
-        success: false,
-        error: 'Trial verification order/subscription record not found.'
-      });
-    }
+    const authUser = (req as any).user as DbUser;
+    const workspaceId = (req as any).workspaceId as string;
 
-    // 2. Tenant isolation check: Confirm row belongs to authenticated user's authorized workspace
-    if (verification.workspace_id !== currentWorkspaceId && verification.user_id !== authUser.id) {
+    const requestedEdition = req.body?.planEdition ?? req.body?.plan_edition;
+    if (requestedEdition && normalizePlanEdition(requestedEdition, 'standard') === 'founding') {
       return res.status(403).json({
         success: false,
-        error: 'Access denied: Order belongs to a different workspace.'
+        code: 'FOUNDING_ELIGIBILITY_UNAVAILABLE',
+        error: 'Founding Member Edition pricing has been discontinued. Standard plans are available at regular pricing.'
       });
     }
 
-    // 3. Idempotent check: If already verified AND Autopay established (or same payment replayed)
-    const existingSubBefore =
-      subscriptionsDatabase.find(s => s.workspace_id === verification.workspace_id) ||
-      (await db.subscriptions.getByWorkspace(verification.workspace_id).catch(() => null));
-
-    if (
-      verification.status === 'verified' &&
-      (!razorpay_subscription_id || existingSubBefore?.autopay_status === 'authenticated' || existingSubBefore?.autopay_status === 'active')
-    ) {
-      const baseMs = verification.verified_at ? Date.parse(verification.verified_at) : Date.now();
-      const storedTrialEndsAt =
-        existingSubBefore?.trial_ends_at ||
-        new Date((isNaN(baseMs) ? Date.now() : baseMs) + 14 * 86400000).toISOString();
-      return res.json({
-        success: true,
-        verified: true,
-        already_verified: true,
-        payment_captured: true,
-        autopay_authorized: existingSubBefore?.autopay_status === 'authenticated' || existingSubBefore?.autopay_status === 'active',
-        autopay_status: existingSubBefore?.autopay_status || verification.autopay_status || 'not_established',
-        mandate_status: existingSubBefore?.autopay_status || verification.autopay_status || 'not_established',
-        retry_required: !(existingSubBefore?.autopay_status === 'authenticated' || existingSubBefore?.autopay_status === 'active'),
-        message: existingSubBefore?.autopay_status === 'authenticated' || existingSubBefore?.autopay_status === 'active'
-          ? 'Verification complete — your 14-day Churnveda trial and recurring Autopay are active.'
-          : 'Verification payment already recorded; recurring Autopay authorization is still required.',
-        trial_started: true,
-        tier: verification.tier,
-        plan_edition: normalizePlanEdition(verification.plan_edition, 'standard'),
-        billing_cycle: verification.billing_cycle,
-        trial_ends_at: storedTrialEndsAt,
-        next_billing_at: existingSubBefore?.next_billing_at || storedTrialEndsAt
-      });
+    const rawTier = String(req.body?.tier || authUser.selected_plan || 'starter').trim().toLowerCase();
+    const tier = normalizePlanTier(rawTier);
+    if (!['starter', 'growth', 'pro'].includes(tier)) {
+      return res.status(400).json({ success: false, error: 'Invalid plan tier.' });
     }
 
-    // 4. Server-Side HMAC-SHA256 Signature Verification
-    if (!razorpay_signature) {
-      verification.status = 'failed';
-      verification.updated_at = new Date().toISOString();
+    const rawCycle = String(req.body?.billingCycle || req.body?.billing_cycle || 'monthly').trim().toLowerCase();
+    const billingCycle: 'monthly' | 'annual' = rawCycle === 'annual' || rawCycle === 'yearly' ? 'annual' : 'monthly';
+
+    const rawCurrency = String(req.body?.currency || 'INR').trim().toUpperCase();
+    const currency: CashfreeCurrency = rawCurrency === 'USD' ? 'USD' : 'INR';
+
+    const customerPhone = sanitizeCashfreePhone(req.body?.customerPhone ?? req.body?.phone ?? (authUser as any).phone);
+    if (!customerPhone) {
       return res.status(400).json({
         success: false,
-        error: 'Missing Razorpay signature.'
+        code: 'CUSTOMER_PHONE_REQUIRED',
+        error: 'Please enter a valid phone number (10–15 digits) for Cashfree checkout verification.'
       });
     }
 
-    const isProd = process.env.NODE_ENV === 'production' && !process.env.AIS_DEV_ENVIRONMENT;
-    if (!RAZORPAY_KEY_SECRET) {
-      return res.status(503).json({
-        success: false,
-        error: 'Payment verification secret is not configured on the server.'
-      });
-    }
+    const billingPlan = getAuthoritativeBillingPlan(tier, billingCycle, 'standard');
+    const cashfreePlanId = resolveCashfreePlanId(tier, billingCycle, cfg.mode);
+    const orderAmount = currency === 'INR' ? billingPlan.amount_inr : billingPlan.amount_usd;
+    const orderId = buildCashfreeOrderId(workspaceId, tier, billingCycle);
+    const canonicalBase = resolveCanonicalSiteUrl();
+    const returnUrl = `${canonicalBase}/?view=billing&cf_order_id={order_id}`;
+    const notifyUrl = `${canonicalBase}/api/billing/cashfree/webhook`;
 
-    // Razorpay Subscription Checkout signs `payment_id|subscription_id`; Order Checkout signs `order_id|payment_id`
-    const candidates: string[] = [];
-    if (razorpay_subscription_id) {
-      candidates.push(`${razorpay_payment_id}|${razorpay_subscription_id}`);
-    }
-    if (razorpay_order_id) {
-      candidates.push(`${razorpay_order_id}|${razorpay_payment_id}`);
-    }
-
-    let isValidSignature = false;
-    for (const payloadStr of candidates) {
-      const expectedSignature = crypto
-        .createHmac('sha256', RAZORPAY_KEY_SECRET)
-        .update(payloadStr)
-        .digest('hex');
-      try {
-        const expectedBuf = Buffer.from(expectedSignature, 'utf8');
-        const sigBuf = Buffer.from(String(razorpay_signature), 'utf8');
-        if (expectedBuf.length === sigBuf.length && crypto.timingSafeEqual(expectedBuf, sigBuf)) {
-          isValidSignature = true;
-          break;
-        }
-      } catch {
-        // try next candidate
+    const cfOrder = await createCashfreeOrder({
+      orderId,
+      orderAmount,
+      orderCurrency: currency,
+      customerId: authUser.id,
+      customerEmail: authUser.email,
+      customerName: authUser.full_name || authUser.company_name || 'Churnveda Customer',
+      customerPhone,
+      returnUrl,
+      notifyUrl,
+      orderNote: `Churnveda ${tier.toUpperCase()} (${billingCycle})`,
+      orderTags: {
+        workspace_id: workspaceId,
+        user_id: authUser.id,
+        tier,
+        billing_cycle: billingCycle,
+        plan_id: billingPlan.id,
+        ...(cashfreePlanId ? { cashfree_plan_id: cashfreePlanId } : {}),
+        currency
       }
-    }
-
-    if (
-      !isValidSignature &&
-      !isProd &&
-      (!RAZORPAY_KEY_ID || RAZORPAY_KEY_ID.startsWith('rzp_test_placeholder')) &&
-      (razorpay_signature === 'test_bypass_token' ||
-        String(razorpay_signature).startsWith('sig_mock_') ||
-        String(razorpay_signature).startsWith('test_'))
-    ) {
-      isValidSignature = true;
-    }
-
-    if (!isValidSignature) {
-      verification.status = 'failed';
-      verification.updated_at = new Date().toISOString();
-      await db.trialVerifications.upsert(verification as any).catch(() => {});
-      return res.status(400).json({
-        success: false,
-        error: 'Invalid Razorpay payment or subscription signature.'
-      });
-    }
-
-    const subIdToInspect = String(razorpay_subscription_id || verification.razorpay_subscription_id || '');
-    const nowIso = new Date().toISOString();
-    let paymentMethodType: string | undefined = verification.currency === 'USD' ? 'card' : undefined;
-    let realCardLast4: string | undefined;
-    let realCardBrand: string | undefined;
-    let razorpayTokenId: string | undefined;
-    let razorpayMandateId: string | undefined;
-    let rzpSubStatus: string | undefined;
-    let mandateFailureReason: string | undefined;
-    let nextBillingAt: string | undefined;
-
-    // Preserve existing trial_ends_at so re-verification or retry-mandate never extends the 14-day trial window
-    const existingTrialEndMs = existingSubBefore?.trial_ends_at ? Date.parse(existingSubBefore.trial_ends_at) : NaN;
-    const hasPriorVerifiedTrial =
-      verification.status === 'verified' ||
-      existingSubBefore?.payment_verification_status === 'verified' ||
-      trialVerificationsDatabase.some(t => t.workspace_id === verification.workspace_id && t.status === 'verified');
-    const trialEndsAt = !Number.isNaN(existingTrialEndMs) && hasPriorVerifiedTrial
-      ? existingSubBefore!.trial_ends_at!
-      : new Date(Date.now() + 14 * 86400000).toISOString();
-
-    let autopayStatus: AutopayStatus = razorpay_subscription_id ? 'authenticated' : 'not_established';
-    let autopayAuthorized = Boolean(razorpay_subscription_id);
-
-    // 5. Server-side validation with Razorpay REST API (/v1/payments/:id and /v1/subscriptions/:id)
-    const hasLiveGateway = Boolean(
-      RAZORPAY_KEY_ID &&
-      RAZORPAY_KEY_SECRET &&
-      !RAZORPAY_KEY_ID.startsWith('rzp_test_placeholder') &&
-      RAZORPAY_KEY_ID !== 'rzp_test_audit_only' &&
-      !String(razorpay_payment_id).startsWith('pay_test_') &&
-      !String(razorpay_payment_id).startsWith('pay_mock_')
-    );
-
-    if (hasLiveGateway) {
-      const authHeader = 'Basic ' + Buffer.from(`${RAZORPAY_KEY_ID}:${RAZORPAY_KEY_SECRET}`).toString('base64');
-      try {
-        const payRes = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(razorpay_payment_id)}`, {
-          headers: { 'Authorization': authHeader },
-          signal: AbortSignal.timeout(8000)
-        });
-        if (!payRes.ok) {
-          return res.status(400).json({
-            success: false,
-            error: 'Unable to confirm verification payment with Razorpay.'
-          });
-        }
-        const paymentData: any = await payRes.json();
-        if (paymentData?.status && !['captured', 'authorized'].includes(String(paymentData.status).toLowerCase())) {
-          verification.status = 'failed';
-          verification.updated_at = nowIso;
-          await db.trialVerifications.upsert(verification as any).catch(() => {});
-          return res.status(400).json({
-            success: false,
-            error: `Payment status "${paymentData.status}" is not authorized or captured.`
-          });
-        }
-        const expectedVerificationAmount = verification.currency === 'INR' ? verification.amount_paise : 100;
-        if (paymentData?.amount && expectedVerificationAmount && Number(paymentData.amount) !== Number(expectedVerificationAmount)) {
-          verification.status = 'failed';
-          verification.updated_at = nowIso;
-          return res.status(400).json({
-            success: false,
-            error: `Payment amount mismatch: Expected ${expectedVerificationAmount} (${verification.currency}), got ${paymentData.amount}.`
-          });
-        }
-        if (paymentData?.currency && paymentData.currency.toUpperCase() !== verification.currency) {
-          verification.status = 'failed';
-          verification.updated_at = nowIso;
-          return res.status(400).json({
-            success: false,
-            error: `Payment currency mismatch: Expected ${verification.currency}, got ${paymentData.currency}.`
-          });
-        }
-
-        if (paymentData?.method) paymentMethodType = String(paymentData.method).toLowerCase();
-        if (paymentData?.card?.last4) realCardLast4 = String(paymentData.card.last4);
-        if (paymentData?.card?.network) realCardBrand = String(paymentData.card.network).toLowerCase();
-        if (paymentData?.token_id) razorpayTokenId = String(paymentData.token_id);
-
-        // Inspect actual Razorpay Subscription state to verify whether recurring mandate was authorized!
-        if (subIdToInspect) {
-          const subRes = await fetch(`https://api.razorpay.com/v1/subscriptions/${encodeURIComponent(subIdToInspect)}`, {
-            headers: { 'Authorization': authHeader },
-            signal: AbortSignal.timeout(8000)
-          });
-          if (!subRes.ok) {
-            autopayStatus = 'pending';
-            autopayAuthorized = false;
-            mandateFailureReason = 'Unable to confirm subscription mandate status with Razorpay.';
-          } else {
-            const rzpSub: any = await subRes.json();
-            rzpSubStatus = String(rzpSub?.status || '').toLowerCase();
-            if (rzpSub?.token_id) razorpayTokenId = String(rzpSub.token_id);
-            if (rzpSub?.mandate_id) razorpayMandateId = String(rzpSub.mandate_id);
-            if (rzpSub?.charge_at || rzpSub?.start_at) {
-              const unixTs = Number(rzpSub.charge_at || rzpSub.start_at);
-              if (!Number.isNaN(unixTs) && unixTs > 0) {
-                nextBillingAt = new Date(unixTs * 1000).toISOString();
-              }
-            }
-
-            if (rzpSubStatus === 'authenticated') {
-              autopayStatus = 'authenticated';
-              autopayAuthorized = true;
-            } else if (rzpSubStatus === 'active') {
-              autopayStatus = 'active';
-              autopayAuthorized = true;
-            } else if (rzpSubStatus === 'created' || rzpSubStatus === 'pending') {
-              autopayStatus = 'pending';
-              autopayAuthorized = false;
-              mandateFailureReason = 'Verification payment succeeded, but recurring card mandate is still pending customer authorization.';
-            } else if (rzpSubStatus === 'cancelled') {
-              autopayStatus = 'cancelled';
-              autopayAuthorized = false;
-              mandateFailureReason = 'Subscription mandate was cancelled before completion.';
-            } else if (rzpSubStatus === 'expired' || rzpSubStatus === 'completed') {
-              autopayStatus = 'expired';
-              autopayAuthorized = false;
-              mandateFailureReason = 'Subscription mandate expired.';
-            } else {
-              autopayStatus = 'failed';
-              autopayAuthorized = false;
-              mandateFailureReason = rzpSub?.error_description || `Razorpay subscription status is "${rzpSubStatus}".`;
-            }
-          }
-        } else {
-          autopayStatus = 'not_established';
-          autopayAuthorized = false;
-        }
-      } catch (fetchErr: any) {
-        console.warn('[Razorpay Payment Verify Network Warning]:', fetchErr?.message || fetchErr);
-        return res.status(502).json({
-          success: false,
-          error: 'Payment gateway verification temporarily unavailable.'
-        });
-      }
-    }
-
-    // 6. Mark verification outcome truthfully (payment captured vs autopay authorized)
-    const effectiveNextBilling = nextBillingAt || trialEndsAt;
-    const effectiveEdition: PlanEdition = normalizePlanEdition(verification.plan_edition, 'standard');
-    const agreedPlanPrice = getExpectedPlanAmount(verification.tier, verification.billing_cycle, effectiveEdition).amountUsd;
-    verification.status = 'verified';
-    verification.payment_id = razorpay_payment_id;
-    verification.razorpay_subscription_id = subIdToInspect || verification.razorpay_subscription_id;
-    verification.autopay_status = autopayStatus;
-    verification.mandate_failure_reason = mandateFailureReason;
-    verification.verified_at = verification.verified_at || nowIso;
-    verification.updated_at = nowIso;
-
-    // 7. Update or create subscriptions record
-    const subIndex = subscriptionsDatabase.findIndex(s => s.workspace_id === verification.workspace_id);
-    const prevSub = subIndex >= 0 ? subscriptionsDatabase[subIndex] : existingSubBefore;
-    const updatedSubRecord: DbSubscription = {
-      id: prevSub?.id || `sub_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
-      workspace_id: verification.workspace_id,
-      user_id: verification.user_id,
-      email: verification.email,
-      tier: verification.tier,
-      plan_edition: effectiveEdition,
-      billing_cycle: verification.billing_cycle,
-      billing_interval: verification.billing_cycle,
-      billing_plan_id: verification.billing_plan_id,
-      razorpay_plan_id: verification.razorpay_plan_id,
-      amount_usd: (prevSub as any)?.amount_usd || agreedPlanPrice,
-      razorpay_subscription_id: subIdToInspect || prevSub?.razorpay_subscription_id,
-      razorpay_mandate_id: razorpayMandateId || prevSub?.razorpay_mandate_id,
-      razorpay_token_id: razorpayTokenId || prevSub?.razorpay_token_id,
-      status: rzpSubStatus === 'active' ? 'active' : 'trialing',
-      autopay_status: autopayStatus,
-      payment_method_type: paymentMethodType || prevSub?.payment_method_type || (verification.currency === 'USD' ? 'card' : undefined),
-      billing_frequency: verification.billing_cycle,
-      next_billing_at: effectiveNextBilling,
-      mandate_authorized_at: autopayAuthorized ? nowIso : prevSub?.mandate_authorized_at,
-      mandate_failure_reason: autopayAuthorized ? undefined : mandateFailureReason,
-      verification_amount_cents: verification.amount_cents || 100,
-      verification_currency: verification.currency,
-      consent_accepted_at: verification.consent_accepted_at || prevSub?.consent_accepted_at,
-      trial_started_at: prevSub?.trial_started_at || nowIso,
-      trial_ends_at: trialEndsAt,
-      payment_verification_status: 'verified',
-      razorpay_verification_order_id: razorpay_order_id || verification.razorpay_order_id,
-      razorpay_verification_payment_id: razorpay_payment_id,
-      created_at: prevSub?.created_at || nowIso,
-      updated_at: nowIso
-    };
-
-    if (subIndex >= 0) {
-      subscriptionsDatabase[subIndex] = updatedSubRecord;
-    } else {
-      subscriptionsDatabase.push(updatedSubRecord);
-    }
-
-    try {
-      await db.trialVerifications.upsert(verification as any);
-      await db.subscriptions.upsert(updatedSubRecord as any);
-    } catch (e: any) {
-      console.error('[Churnveda DB Error] Failed to persist trial verification & subscription:', e.message);
-    }
-
-    // 8. Update user state in usersDatabase (NEVER fabricate fake card digits)
-    const userToUpdate = usersDatabase.find(
-      u => u.id === verification.user_id || u.email.toLowerCase() === verification.email.toLowerCase()
-    ) || authUser;
-
-    if (userToUpdate) {
-      userToUpdate.selected_plan = verification.tier;
-      userToUpdate.plan_edition = effectiveEdition;
-      userToUpdate.plan_price = agreedPlanPrice;
-      userToUpdate.billing_status = rzpSubStatus === 'active' ? 'active' : 'trialing';
-      userToUpdate.trial_start_date = userToUpdate.trial_start_date || nowIso;
-      userToUpdate.trial_end_date = trialEndsAt;
-      userToUpdate.payment_status = 'paid';
-      userToUpdate.billing_plan_id = verification.billing_plan_id;
-      userToUpdate.razorpay_plan_id = verification.razorpay_plan_id;
-      if (subIdToInspect) userToUpdate.razorpay_subscription_id = subIdToInspect;
-      if (realCardLast4) userToUpdate.card_last4 = realCardLast4;
-      if (realCardBrand) userToUpdate.card_brand = realCardBrand;
-      userToUpdate.updated_at = nowIso;
-      try {
-        await db.users.upsert(userToUpdate as any);
-      } catch (e: any) {
-        console.error('[Churnveda DB Error] Failed to persist user trial state:', e.message);
-      }
-    }
-
-    await syncSubscriptionToFirestore({
-      userId: userToUpdate?.id || verification.user_id,
-      workspaceId: verification.workspace_id,
-      tier: verification.tier,
-      billingCycle: verification.billing_cycle,
-      status: rzpSubStatus === 'active' ? 'active' : 'trialing',
-      razorpaySubscriptionId: subIdToInspect || undefined,
-      currentPeriodEnd: trialEndsAt,
-      ctx: getFirebaseCtx(req)
-    }).catch(() => {});
-
-    console.log(
-      `[Trial Verification]: Workspace ${verification.workspace_id} | payment=${razorpay_payment_id} | autopayStatus=${autopayStatus} | subId=${subIdToInspect || 'none'}`
-    );
-
-    res.json({
-      success: true,
-      verified: true,
-      payment_captured: true,
-      autopay_authorized: autopayAuthorized,
-      autopay_status: autopayStatus,
-      mandate_status: rzpSubStatus || autopayStatus,
-      retry_required: !autopayAuthorized,
-      mandate_id: razorpayMandateId || null,
-      token_id: razorpayTokenId || null,
-      subscription_id: subIdToInspect || null,
-      mandate_failure_reason: mandateFailureReason || null,
-      message: autopayAuthorized
-        ? 'Verification complete — your 14-day Churnveda trial and recurring Autopay mandate are authorized.'
-        : 'Verification charge captured, but recurring Autopay authorization was not completed. Please authorize Autopay to enable automatic renewal.',
-      trial_started: true,
-      tier: verification.tier,
-      plan_edition: effectiveEdition,
-      billing_cycle: verification.billing_cycle,
-      trial_ends_at: trialEndsAt,
-      next_billing_at: effectiveNextBilling,
-      subscription: updatedSubRecord
     });
-  } catch (error: any) {
-    if (error instanceof ForbiddenWorkspaceError || error?.status === 403) {
-      return res.status(403).json({ success: false, error: error.message, code: 'FORBIDDEN' });
-    }
-    console.error('[Trial Verification Error]:', error);
-    res.status(500).json({ success: false, error: error?.message || 'Payment verification failed' });
-  }
-});
 
-// 15B2b. Retry Recurring Autopay Mandate Authorization (Does NOT duplicate $1 charge if already verified)
-app.post('/api/billing/retry-mandate', requireAuth, async (req, res) => {
-  try {
-    const authUser = (req as any).user as DbUser;
-    const workspaceId = (req as any).workspaceId as string;
+    pendingCashfreeOrders.set(orderId, {
+      orderId,
+      workspaceId,
+      userId: authUser.id,
+      tier,
+      billingCycle,
+      planId: billingPlan.id,
+      currency,
+      expectedAmount: orderAmount,
+      expectedUsd: billingPlan.amount_usd,
+      expectedInr: billingPlan.amount_inr,
+      createdAt: new Date().toISOString()
+    });
 
-    if (req.body?.consentAccepted !== true) {
-      return res.status(400).json({
-        success: false,
-        error: 'Explicit customer authorization for recurring USD billing is required before retrying Autopay.'
-      });
-    }
-
-    const existingSub =
-      subscriptionsDatabase.find(s => s.workspace_id === workspaceId) ||
-      ((await db.subscriptions.getByWorkspace(workspaceId).catch(() => null)) as DbSubscription | null);
-
-    const existingVerification =
-      trialVerificationsDatabase.find(t => t.workspace_id === workspaceId && t.status === 'verified') ||
-      (await db.trialVerifications.getByWorkspace(workspaceId).catch(() => [])).find((t: any) => t.status === 'verified');
-
-    const selectedTier = normalizePlanTier(req.body?.tier || existingSub?.tier || authUser.selected_plan || 'growth');
-    const selectedCycle = String(req.body?.billing_cycle || existingSub?.billing_cycle || 'monthly').toLowerCase() === 'annual' ? 'annual' : 'monthly';
-    const requestedEdition = normalizePlanEdition(
-      req.body?.plan_edition ?? req.body?.planEdition ?? existingSub?.plan_edition ?? authUser.plan_edition,
-      'standard'
-    );
-    const selectedEdition: PlanEdition = requestedEdition;
-
-    if (selectedEdition === 'founding') {
-      const eligibility = getFoundingEligibility(workspaceId);
-      if (!eligibility.eligible) {
-        return res.status(403).json({
-          success: false,
-          code: 'FOUNDING_ELIGIBILITY_UNAVAILABLE',
-          error: 'Founding Member Edition pricing has been discontinued. Standard plans are available at regular pricing.'
-        });
+    await db.auditLogs.record({
+      workspaceId,
+      actorId: authUser.id,
+      actorEmail: authUser.email,
+      action: 'billing.cashfree_order_created',
+      targetType: 'order',
+      targetId: orderId,
+      metadata: {
+        provider: 'cashfree',
+        mode: cfg.mode,
+        tier,
+        billingCycle,
+        planId: billingPlan.id,
+        currency,
+        amount: orderAmount
       }
-    }
+    });
 
-    const billingPlan = getAuthoritativeBillingPlan(selectedTier, selectedCycle, selectedEdition);
-    if (!billingPlan) {
-      return res.status(404).json({ success: false, error: `No billing plan found for ${selectedTier} (${selectedCycle}).` });
-    }
-
-    // Preserve grandfathered Founding subscriber Razorpay Plan ID & agreed price when retrying same tier+cycle+edition
-    const canKeepGrandfatheredPlan = Boolean(
-      existingSub &&
-      existingSub.tier === selectedTier &&
-      existingSub.billing_cycle === selectedCycle &&
-      normalizePlanEdition(existingSub.plan_edition, 'standard') === selectedEdition &&
-      existingSub.razorpay_plan_id
-    );
-    const effectiveRazorpayPlanId = canKeepGrandfatheredPlan ? existingSub!.razorpay_plan_id : billingPlan.razorpay_plan_id;
-    const effectiveAgreedUsd = canKeepGrandfatheredPlan
-      ? resolveAgreedWorkspacePriceUsd(workspaceId, selectedCycle)
-      : billingPlan.amount_usd;
-
-    if (!effectiveRazorpayPlanId || !effectiveRazorpayPlanId.trim()) {
-      return res.status(400).json({
-        success: false,
-        code: 'RAZORPAY_PLAN_NOT_CONFIGURED',
-        error: `Razorpay plan ID for ${selectedTier} (${getEditionLabel(selectedEdition)}, ${selectedCycle}) is not configured yet.`
-      });
-    }
-
-    const nowIso = new Date().toISOString();
-    const existingEndsMs = existingSub?.trial_ends_at ? Date.parse(existingSub.trial_ends_at) : NaN;
-    const startAtDate = !Number.isNaN(existingEndsMs) && existingEndsMs > Date.now() + 3600000
-      ? new Date(existingEndsMs)
-      : new Date(Date.now() + 3600000);
-    const startAtUnix = Math.floor(startAtDate.getTime() / 1000);
-
-    const alreadyPaidVerification = Boolean(existingVerification && existingVerification.status === 'verified');
-    let razorpaySubscriptionId = `sub_retry_${crypto.randomBytes(8).toString('hex')}`;
-
-    const hasLiveGatewayApi = Boolean(
-      RAZORPAY_KEY_ID &&
-      RAZORPAY_KEY_SECRET &&
-      !RAZORPAY_KEY_ID.startsWith('rzp_test_placeholder') &&
-      RAZORPAY_KEY_ID !== 'rzp_test_audit_only'
-    );
-
-    if (hasLiveGatewayApi) {
-      const authHeader = 'Basic ' + Buffer.from(`${RAZORPAY_KEY_ID}:${RAZORPAY_KEY_SECRET}`).toString('base64');
-      try {
-        const rzpPayload: Record<string, any> = {
-          plan_id: effectiveRazorpayPlanId,
-          total_count: selectedCycle === 'annual' ? 5 : 12,
-          quantity: 1,
-          start_at: startAtUnix,
-          customer_notify: 1,
-          ...(alreadyPaidVerification
-            ? {}
-            : {
-                addons: [
-                  {
-                    item: {
-                      name: 'Churnveda $1.00 USD Refundable Card Verification',
-                      amount: 100,
-                      currency: 'USD'
-                    }
-                  }
-                ]
-              }),
-          notes: {
-            workspace_id: workspaceId,
-            user_id: authUser.id,
-            tier: selectedTier,
-            plan_edition: selectedEdition,
-            billing_cycle: selectedCycle,
-            billing_plan_id: billingPlan.id,
-            purpose: 'retry_autopay_mandate',
-            currency: 'USD',
-            amountUsd: String(effectiveAgreedUsd),
-            customer_email: authUser.email.toLowerCase()
-          }
-        };
-
-        const rzpRes = await fetch('https://api.razorpay.com/v1/subscriptions', {
-          method: 'POST',
-          signal: AbortSignal.timeout(8000),
-          headers: {
-            'Authorization': authHeader,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify(rzpPayload)
-        });
-        if (!rzpRes.ok) {
-          const errJson: any = await rzpRes.json().catch(() => ({}));
-          return res.status(400).json({
-            success: false,
-            error: errJson?.error?.description || 'Failed to create retry Autopay subscription on Razorpay.'
-          });
-        }
-        const rzpData: any = await rzpRes.json();
-        if (rzpData?.id) razorpaySubscriptionId = String(rzpData.id);
-      } catch {
-        return res.status(502).json({ success: false, error: 'Unable to reach Razorpay API.' });
-      }
-    }
-
-    const tvRetry: DbTrialVerification = {
-      id: `tvr_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
-      workspace_id: workspaceId,
-      user_id: authUser.id,
-      email: authUser.email.toLowerCase(),
-      tier: selectedTier,
-      plan_edition: selectedEdition,
-      billing_cycle: selectedCycle,
-      billing_plan_id: billingPlan.id,
-      razorpay_plan_id: effectiveRazorpayPlanId,
-      razorpay_order_id: razorpaySubscriptionId,
-      razorpay_subscription_id: razorpaySubscriptionId,
-      amount_cents: alreadyPaidVerification ? 0 : 100,
-      amount_paise: alreadyPaidVerification ? 0 : 100,
-      currency: 'USD',
-      status: 'pending',
-      autopay_status: 'pending',
-      consent_accepted_at: nowIso,
-      created_at: nowIso,
-      updated_at: nowIso
-    };
-    trialVerificationsDatabase.push(tvRetry);
-    await db.trialVerifications.upsert(tvRetry as any).catch(() => {});
-
-    const updatedSub: DbSubscription = {
-      ...(existingSub || {}),
-      id: existingSub?.id || `sub_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
-      workspace_id: workspaceId,
-      user_id: authUser.id,
-      email: authUser.email.toLowerCase(),
-      tier: selectedTier,
-      plan_edition: selectedEdition,
-      billing_cycle: selectedCycle,
-      billing_interval: selectedCycle,
-      billing_plan_id: billingPlan.id,
-      razorpay_plan_id: effectiveRazorpayPlanId,
-      razorpay_subscription_id: razorpaySubscriptionId,
-      amount_usd: effectiveAgreedUsd,
-      status: existingSub?.status === 'trialing' ? 'trialing' : 'pending',
-      autopay_status: 'pending',
-      payment_method_type: 'card',
-      billing_frequency: selectedCycle,
-      next_billing_at: startAtDate.toISOString(),
-      mandate_failure_reason: undefined,
-      verification_amount_cents: alreadyPaidVerification ? 0 : 100,
-      verification_currency: 'USD',
-      consent_accepted_at: nowIso,
-      trial_started_at: existingSub?.trial_started_at,
-      trial_ends_at: existingSub?.trial_ends_at,
-      payment_verification_status: existingSub?.payment_verification_status || (alreadyPaidVerification ? 'verified' : 'pending'),
-      created_at: existingSub?.created_at || nowIso,
-      updated_at: nowIso
-    };
-    const subIdx = subscriptionsDatabase.findIndex(s => s.workspace_id === workspaceId);
-    if (subIdx >= 0) subscriptionsDatabase[subIdx] = updatedSub;
-    else subscriptionsDatabase.push(updatedSub);
-    await db.subscriptions.upsert(updatedSub as any).catch(() => {});
-
-    res.json({
+    return res.status(201).json({
       success: true,
-      authMode: 'subscription_mandate',
-      keyId: RAZORPAY_KEY_ID,
-      subscriptionId: razorpaySubscriptionId,
-      planId: effectiveRazorpayPlanId,
-      tier: selectedTier,
-      plan_edition: selectedEdition,
-      billing_cycle: selectedCycle,
-      future_plan_price: effectiveAgreedUsd,
-      next_billing_at: startAtDate.toISOString(),
-      verification_fee_waived: alreadyPaidVerification,
-      amountCents: alreadyPaidVerification ? 0 : 100,
-      currency: 'USD',
-      allowed_methods: ['card']
+      provider: 'cashfree',
+      mode: cfg.mode,
+      orderId: cfOrder.order_id,
+      paymentSessionId: cfOrder.payment_session_id,
+      amount: orderAmount,
+      currency,
+      tier,
+      billingCycle,
+      planId: billingPlan.id,
+      cashfreePlanId,
+      returnUrl
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to retry Autopay authorization' });
+    if (isCashfreeCurrencyNotEnabledError(err) || err?.code === 'CURRENCY_NOT_ENABLED') {
+      const cfgMode = getCashfreeConfig().mode;
+      const reqCurrency: CashfreeCurrency = String(req.body?.currency || 'INR').trim().toUpperCase() === 'USD' ? 'USD' : 'INR';
+      markCashfreeCurrencyUnsupported(cfgMode, reqCurrency);
+      const statusInfo = getCashfreePublicStatus();
+      console.warn(`[Cashfree Create Order] Currency ${reqCurrency} is not enabled for this merchant account (${cfgMode}).`);
+      return res.status(400).json({
+        success: false,
+        code: 'CURRENCY_NOT_ENABLED',
+        currency: reqCurrency,
+        supportedCurrencies: statusInfo.supportedCurrencies,
+        error: `${reqCurrency} is not enabled for this Cashfree merchant account yet. Switch to INR to pay now, or enable ${reqCurrency} (International Payments) in your Cashfree Dashboard.`
+      });
+    }
+    const status = err?.status && err.status >= 400 && err.status < 600 ? err.status : 502;
+    console.error('[Cashfree Create Order Error]:', err?.message);
+    return res.status(status).json({
+      success: false,
+      code: err?.code || 'CASHFREE_ORDER_ERROR',
+      error: sanitizeErrorMessage(err?.message || 'Unable to create Cashfree payment order.')
+    });
   }
 });
 
-// 15B3. Activate Subscription after Trial (Strictly requires verified payment/subscription — never free bypass)
-app.post('/api/billing/activate-subscription', requireAuth, async (req, res) => {
+// Verify Cashfree order status server-side directly against Cashfree API
+app.post('/api/billing/cashfree/verify-order', requireAuth, async (req, res) => {
   try {
+    const cfg = getCashfreeConfig();
+    if (!cfg.configured) {
+      return res.status(503).json({
+        success: false,
+        code: 'PAYMENT_GATEWAY_NOT_CONFIGURED',
+        provider: 'cashfree',
+        error: 'Cashfree credentials are not configured yet.'
+      });
+    }
+
     const authUser = (req as any).user as DbUser;
     const workspaceId = (req as any).workspaceId as string;
+    const orderId = String(req.body?.orderId || req.body?.order_id || '').trim();
+    if (!isValidCashfreeOrderId(orderId)) {
+      return res.status(400).json({ success: false, error: 'Invalid Cashfree order ID.' });
+    }
 
-    const {
-      razorpay_subscription_id,
-      razorpay_payment_id,
-      razorpay_signature
-    } = req.body || {};
+    const tracked = pendingCashfreeOrders.get(orderId);
+    if (tracked && tracked.workspaceId !== workspaceId) {
+      return res.status(403).json({ success: false, error: 'This payment order belongs to a different workspace.' });
+    }
 
-    if (!razorpay_subscription_id || !razorpay_payment_id || !razorpay_signature) {
+    const cfOrder = await fetchCashfreeOrder(orderId);
+    const taggedWorkspace = cfOrder.order_tags?.workspace_id;
+    if (!tracked && taggedWorkspace !== workspaceId) {
+      return res.status(403).json({ success: false, error: 'Order workspace verification failed.' });
+    }
+    if (taggedWorkspace && taggedWorkspace !== workspaceId) {
+      return res.status(403).json({ success: false, error: 'Order workspace mismatch.' });
+    }
+
+    if (cfOrder.order_status !== 'PAID') {
       return res.status(402).json({
         success: false,
-        requiresPayment: true,
-        error: 'Verified Razorpay subscription payment is required before activating a paid plan. Please complete checkout.'
+        verified: false,
+        orderStatus: cfOrder.order_status,
+        error: `Payment is not completed yet (status: ${cfOrder.order_status}).`
       });
     }
 
-    if (!RAZORPAY_KEY_SECRET) {
-      return res.status(503).json({
-        success: false,
-        error: 'Payment verification secret is not configured on the server.'
-      });
-    }
+    const tier = normalizePlanTier(tracked?.tier || cfOrder.order_tags?.tier || authUser.selected_plan || 'starter');
+    const billingCycle: 'monthly' | 'annual' =
+      (tracked?.billingCycle || cfOrder.order_tags?.billing_cycle) === 'annual' ? 'annual' : 'monthly';
+    const currency: CashfreeCurrency = String(cfOrder.order_currency || 'INR').toUpperCase() === 'USD' ? 'USD' : 'INR';
+    const billingPlan = getAuthoritativeBillingPlan(tier, billingCycle, 'standard');
+    const expectedAmount = currency === 'INR' ? billingPlan.amount_inr : billingPlan.amount_usd;
 
-    let sub = subscriptionsDatabase.find(
-      s => s.workspace_id === workspaceId && s.razorpay_subscription_id === razorpay_subscription_id
-    );
-    if (!sub) {
-      const dbSub = await db.subscriptions.getBySubscriptionId(String(razorpay_subscription_id)).catch(() => null);
-      if (dbSub && (dbSub.workspace_id === workspaceId || dbSub.user_id === authUser.id)) {
-        const normalizedSub = dbSub as unknown as DbSubscription;
-        const existingIdx = subscriptionsDatabase.findIndex(s => s.workspace_id === normalizedSub.workspace_id);
-        if (existingIdx >= 0) {
-          subscriptionsDatabase[existingIdx] = normalizedSub;
-        } else {
-          subscriptionsDatabase.push(normalizedSub);
-        }
-        sub = normalizedSub;
-      }
-    }
-    if (!sub) {
-      return res.status(404).json({
-        success: false,
-        error: 'Matching subscription checkout record not found for this workspace.'
-      });
-    }
-
-    const expectedSignature = crypto
-      .createHmac('sha256', RAZORPAY_KEY_SECRET)
-      .update(`${razorpay_payment_id}|${razorpay_subscription_id}`)
-      .digest('hex');
-
-    let isValidSig = false;
-    try {
-      const a = Buffer.from(expectedSignature, 'utf8');
-      const b = Buffer.from(String(razorpay_signature), 'utf8');
-      isValidSig = a.length === b.length && crypto.timingSafeEqual(a, b);
-    } catch {
-      isValidSig = false;
-    }
-
-    if (!isValidSig) {
+    if (Math.abs(Number(cfOrder.order_amount) - expectedAmount) > 0.01) {
       return res.status(400).json({
         success: false,
-        error: 'Invalid Razorpay subscription signature.'
+        verified: false,
+        code: 'AMOUNT_MISMATCH',
+        error: 'Verified Cashfree payment amount does not match the authoritative plan price.'
       });
     }
 
-    const tier = sub.tier || 'growth';
-    const cycle = sub.billing_cycle || 'monthly';
-    const subEdition = normalizePlanEdition(
-      sub.plan_edition ?? (sub.billing_plan_id?.includes('founding') ? 'founding' : 'standard'),
-      'standard'
-    );
-    const billingPlan = getAuthoritativeBillingPlan(tier, cycle, subEdition);
-    if (!billingPlan) {
-      return res.status(404).json({ success: false, error: 'Active billing plan not found' });
-    }
+    const payments = await fetchCashfreeOrderPayments(orderId);
+    const successPayment = payments.find(p => p.payment_status === 'SUCCESS') || payments[0];
 
-    const periodEndIso = new Date(Date.now() + (cycle === 'annual' ? 365 : 30) * 86400000).toISOString();
-    const nowIso = new Date().toISOString();
+    const activated = await activateWorkspaceFromCashfreePayment({
+      orderId,
+      cfPaymentId: successPayment?.cf_payment_id ? String(successPayment.cf_payment_id) : undefined,
+      workspaceId,
+      userId: authUser.id,
+      tier,
+      billingCycle,
+      currency,
+      paidAmount: Number(cfOrder.order_amount),
+      paymentMethodType: successPayment?.payment_group || 'cashfree',
+      rawEvent: { cfOrder, successPayment },
+      source: 'verify_endpoint'
+    });
 
-    authUser.billing_status = 'active';
-    authUser.payment_status = 'paid';
-    authUser.selected_plan = tier;
-    authUser.razorpay_subscription_id = razorpay_subscription_id;
-    authUser.current_period_end = periodEndIso;
-    authUser.updated_at = nowIso;
-    await db.users.upsert(authUser as any).catch(() => {});
-
-    sub.status = 'active';
-    sub.payment_verification_status = 'verified';
-    sub.razorpay_verification_payment_id = razorpay_payment_id;
-    sub.updated_at = nowIso;
-    await db.subscriptions.upsert(sub as any).catch(() => {});
-
-    const fbCtx = getFirebaseCtx(req);
-    await Promise.all([
-      db.auditLogs.record({
-        workspaceId,
-        actorId: authUser.id,
-        actorEmail: authUser.email,
-        action: 'billing.subscription_activated',
-        targetType: 'subscription',
-        targetId: razorpay_subscription_id,
-        metadata: { plan: tier, cycle, planId: billingPlan.id }
-      }),
-      fbCtx
-        ? syncSubscriptionToFirestore({
-            userId: authUser.id,
-            workspaceId,
-            tier,
-            billingCycle: cycle,
-            status: 'active',
-            razorpaySubscriptionId: razorpay_subscription_id,
-            currentPeriodEnd: periodEndIso,
-            ctx: fbCtx
-          })
-        : Promise.resolve(),
-      fbCtx
-        ? firebaseBackend.auditLogs.record(fbCtx, {
-            action: 'billing.subscription_activated',
-            targetType: 'subscription',
-            targetId: razorpay_subscription_id
-          }).catch(() => {})
-        : Promise.resolve()
-    ]);
-
-    res.json({
+    return res.json({
       success: true,
-      message: `Successfully activated ${billingPlan.name} subscription.`,
-      subscriptionId: razorpay_subscription_id,
-      plan: billingPlan
+      verified: true,
+      alreadyProcessed: activated.alreadyProcessed,
+      paymentId: activated.paymentId,
+      subscription: activated.subscription,
+      tier,
+      billingCycle,
+      planEdition: 'standard',
+      message: `Payment verified via Cashfree. Your ${tier.toUpperCase()} (${billingCycle}) plan is now active.`
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to activate subscription' });
+    const status = err?.status && err.status >= 400 && err.status < 600 ? err.status : 502;
+    console.error('[Cashfree Verify Order Error]:', err?.message);
+    return res.status(status).json({
+      success: false,
+      code: err?.code || 'CASHFREE_VERIFY_ERROR',
+      error: sanitizeErrorMessage(err?.message || 'Unable to verify Cashfree payment.')
+    });
+  }
+});
+
+// Cashfree PG Webhook (HMAC-SHA256 verified with replay protection + idempotency)
+app.post('/api/billing/cashfree/webhook', async (req, res) => {
+  try {
+    const cfg = getCashfreeConfig();
+    if (!cfg.webhookSecret) {
+      return res.status(503).json({
+        success: false,
+        code: 'PAYMENT_GATEWAY_NOT_CONFIGURED',
+        error: 'Cashfree webhook secret is not configured.'
+      });
+    }
+
+    const rawBody: Buffer | string = (req as any).rawBody || JSON.stringify(req.body || {});
+    const timestamp = req.headers['x-webhook-timestamp'] as string | undefined;
+    const signature = req.headers['x-webhook-signature'] as string | undefined;
+
+    const sigCheck = verifyCashfreeWebhookSignature({
+      rawBody,
+      timestamp,
+      signature,
+      secret: cfg.webhookSecret
+    });
+
+    if (!sigCheck.valid) {
+      return res.status(401).json({
+        success: false,
+        code: 'INVALID_WEBHOOK_SIGNATURE',
+        error: `Cashfree webhook signature verification failed (${sigCheck.reason}).`
+      });
+    }
+
+    const eventType = String(req.body?.type || '').trim();
+    const orderData = req.body?.data?.order || {};
+    const paymentData = req.body?.data?.payment || {};
+    const orderId = String(orderData.order_id || '').trim();
+
+    if (eventType === 'PAYMENT_SUCCESS_WEBHOOK' && isValidCashfreeOrderId(orderId)) {
+      const tracked = pendingCashfreeOrders.get(orderId);
+      let workspaceId = tracked?.workspaceId || orderData.order_tags?.workspace_id || '';
+      let userId = tracked?.userId || orderData.order_tags?.user_id || '';
+      let rawTier = tracked?.tier || orderData.order_tags?.tier || '';
+      let rawCycle = tracked?.billingCycle || orderData.order_tags?.billing_cycle || '';
+      let verifiedAmount = Number(paymentData.payment_amount ?? orderData.order_amount ?? 0);
+      let currency: CashfreeCurrency =
+        String(paymentData.payment_currency || orderData.order_currency || 'INR').toUpperCase() === 'USD' ? 'USD' : 'INR';
+
+      // If Cashfree API credentials are configured, re-fetch order server-side as source of truth
+      if (cfg.configured && (!workspaceId || !rawTier)) {
+        const remoteOrder = await fetchCashfreeOrder(orderId);
+        if (remoteOrder.order_status !== 'PAID') {
+          return res.json({ success: true, ignored: true, reason: 'order_not_paid' });
+        }
+        workspaceId = workspaceId || remoteOrder.order_tags?.workspace_id || '';
+        userId = userId || remoteOrder.order_tags?.user_id || '';
+        rawTier = rawTier || remoteOrder.order_tags?.tier || '';
+        rawCycle = rawCycle || remoteOrder.order_tags?.billing_cycle || '';
+        verifiedAmount = Number(remoteOrder.order_amount);
+        currency = String(remoteOrder.order_currency || currency).toUpperCase() === 'USD' ? 'USD' : 'INR';
+      }
+
+      if (!workspaceId || !['starter', 'growth', 'pro'].includes(rawTier)) {
+        return res.status(400).json({ success: false, error: 'Missing authoritative workspace or tier tags on order.' });
+      }
+
+      const tier = normalizePlanTier(rawTier);
+      const billingCycle: 'monthly' | 'annual' = rawCycle === 'annual' ? 'annual' : 'monthly';
+      const billingPlan = getAuthoritativeBillingPlan(tier, billingCycle, 'standard');
+      const expectedAmount = currency === 'INR' ? billingPlan.amount_inr : billingPlan.amount_usd;
+
+      if (Math.abs(verifiedAmount - expectedAmount) > 0.01) {
+        return res.status(400).json({ success: false, code: 'AMOUNT_MISMATCH', error: 'Webhook amount mismatch.' });
+      }
+
+      await activateWorkspaceFromCashfreePayment({
+        orderId,
+        cfPaymentId: paymentData.cf_payment_id ? String(paymentData.cf_payment_id) : undefined,
+        workspaceId,
+        userId: userId || undefined,
+        tier,
+        billingCycle,
+        currency,
+        paidAmount: verifiedAmount,
+        paymentMethodType: paymentData.payment_group || 'cashfree',
+        rawEvent: req.body,
+        source: 'webhook'
+      });
+
+      return res.json({ success: true, handled: eventType, orderId });
+    }
+
+    if (eventType === 'PAYMENT_FAILED_WEBHOOK' || eventType === 'PAYMENT_USER_DROPPED_WEBHOOK') {
+      const wsId = orderData.order_tags?.workspace_id || pendingCashfreeOrders.get(orderId)?.workspaceId || 'unknown';
+      await db.auditLogs.record({
+        workspaceId: wsId,
+        actorId: 'cashfree_webhook',
+        actorEmail: 'system@cashfree.webhook',
+        action: eventType === 'PAYMENT_FAILED_WEBHOOK' ? 'billing.cashfree_payment_failed' : 'billing.cashfree_payment_dropped',
+        targetType: 'order',
+        targetId: orderId || 'unknown',
+        metadata: { provider: 'cashfree', eventType, paymentMessage: paymentData.payment_message || null }
+      });
+      return res.json({ success: true, handled: eventType, orderId });
+    }
+
+    return res.json({ success: true, ignored: true, eventType });
+  } catch (err: any) {
+    console.error('[Cashfree Webhook Error]:', err?.message);
+    return res.status(500).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Cashfree webhook processing error.')
+    });
   }
 });
 
@@ -9159,7 +8684,7 @@ app.get('/api/billing/subscription-details', requireAuth, (req, res) => {
     autopay: {
       status: derivedAutopayStatus,
       subscriptionId: subscription?.razorpay_subscription_id || verification?.razorpay_subscription_id || null,
-      planId: subscription?.razorpay_plan_id || currentPlan?.razorpay_plan_id || null,
+      planId: resolveCashfreePlanId(tier, cycle === 'annual' ? 'annual' : 'monthly') || null,
       mandateId: subscription?.razorpay_mandate_id || verification?.razorpay_mandate_id || null,
       tokenId: subscription?.razorpay_token_id || verification?.razorpay_token_id || null,
       paymentMethodType: subscription?.payment_method_type || verification?.payment_method_type || null,
@@ -9254,28 +8779,6 @@ const cancelSubscriptionHandler = async (req: express.Request, res: express.Resp
 
   const sub = subscriptionsDatabase.find(s => s.workspace_id === workspaceId);
 
-  // If active Razorpay subscription exists, cancel on Razorpay Live API
-  if (sub?.razorpay_subscription_id && sub.razorpay_subscription_id.startsWith('sub_') && RAZORPAY_KEY_ID && RAZORPAY_KEY_SECRET) {
-    try {
-      const authHeader = 'Basic ' + Buffer.from(`${RAZORPAY_KEY_ID}:${RAZORPAY_KEY_SECRET}`).toString('base64');
-      const rzpCancelRes = await fetch(`https://api.razorpay.com/v1/subscriptions/${sub.razorpay_subscription_id}/cancel`, {
-        method: 'POST',
-        signal: AbortSignal.timeout(8000),
-        headers: {
-          'Authorization': authHeader,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ cancel_at_cycle_end: 0 })
-      });
-      if (!rzpCancelRes.ok) {
-        const errJson = await rzpCancelRes.json().catch(() => ({}));
-        console.warn('[Razorpay API Cancel Warning]:', (errJson as any)?.error?.description);
-      }
-    } catch (rzpCancelErr: any) {
-      console.warn('[Razorpay API Cancel Network Warning]:', rzpCancelErr.message);
-    }
-  }
-
   if (user) {
     user.billing_status = 'cancelled';
     user.updated_at = new Date().toISOString();
@@ -9319,132 +8822,10 @@ const cancelSubscriptionHandler = async (req: express.Request, res: express.Resp
 };
 
 app.post('/api/billing/cancel-trial', requireAuth, cancelSubscriptionHandler);
-app.post('/api/razorpay/cancel-subscription', requireAuth, cancelSubscriptionHandler);
 app.post('/api/cancel-subscription', requireAuth, cancelSubscriptionHandler);
 
-// 15B3. Upgrade Plan Endpoint (Strictly payment-verified; redirects unverified UI calls to checkout)
-app.post('/api/billing/upgrade', requireAuth, async (req, res) => {
-  const authUser = (req as any).user as DbUser;
-  const workspaceId = (req as any).workspaceId as string;
-  const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body || {};
-
-  if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-    return res.status(402).json({
-      success: false,
-      requiresPayment: true,
-      error: 'Payment checkout verification is required to upgrade your plan.'
-    });
-  }
-
-  if (!RAZORPAY_KEY_SECRET) {
-    return res.status(503).json({ success: false, error: 'Payment secret key is not configured on the server.' });
-  }
-
-  const storedOrder = await db.razorpayOrders.getByOrderId(String(razorpay_order_id));
-  if (!storedOrder) {
-    return res.status(404).json({ success: false, error: 'Checkout order record not found.' });
-  }
-  if (storedOrder.workspace_id !== workspaceId && storedOrder.user_id !== authUser.id) {
-    return res.status(403).json({ success: false, error: 'Access denied: Order belongs to a different workspace.' });
-  }
-  if (storedOrder.status === 'paid') {
-    return res.status(409).json({ success: false, error: 'This checkout order has already been redeemed.' });
-  }
-
-  const expectedSig = crypto
-    .createHmac('sha256', RAZORPAY_KEY_SECRET)
-    .update(`${razorpay_order_id}|${razorpay_payment_id}`)
-    .digest('hex');
-
-  let isValidSig = false;
-  try {
-    const a = Buffer.from(expectedSig, 'utf8');
-    const b = Buffer.from(String(razorpay_signature), 'utf8');
-    isValidSig = a.length === b.length && crypto.timingSafeEqual(a, b);
-  } catch {
-    isValidSig = false;
-  }
-
-  if (!isValidSig) {
-    return res.status(400).json({ success: false, error: 'Invalid payment signature for upgrade.' });
-  }
-
-  const orderMeta = storedOrder.metadata_json || {};
-  const selectedEdition = normalizePlanEdition(
-    orderMeta.planEdition ?? orderMeta.plan_edition ?? req.body?.planEdition ?? req.body?.plan_edition ?? (orderMeta.isFounding === true ? 'founding' : undefined),
-    'standard'
-  );
-  const authoritativePlan = getExpectedPlanAmount(
-    orderMeta.tier || 'growth',
-    orderMeta.billingCycle === 'annual' ? 'annual' : 'monthly',
-    selectedEdition
-  );
-  const authoritativeBillingPlan = getAuthoritativeBillingPlan(
-    authoritativePlan.tier,
-    authoritativePlan.billingCycle,
-    selectedEdition
-  );
-  const planPrice = authoritativePlan.amountUsd;
-  const nowIso = new Date().toISOString();
-  const periodEndIso = new Date(Date.now() + (authoritativePlan.billingCycle === 'annual' ? 365 : 30) * 86400000).toISOString();
-
-  storedOrder.status = 'paid';
-  storedOrder.metadata_json = { ...orderMeta, planEdition: selectedEdition, payment_id: razorpay_payment_id };
-  storedOrder.updated_at = nowIso;
-  await db.razorpayOrders.upsert(storedOrder).catch(() => {});
-
-  if (authUser) {
-    authUser.selected_plan = authoritativePlan.tier;
-    authUser.plan_edition = selectedEdition;
-    authUser.plan_price = planPrice;
-    authUser.billing_plan_id = authoritativeBillingPlan.id;
-    authUser.razorpay_plan_id = authoritativeBillingPlan.razorpay_plan_id;
-    authUser.billing_status = 'active';
-    authUser.payment_status = 'paid';
-    authUser.current_period_end = periodEndIso;
-    authUser.updated_at = nowIso;
-    await db.users.upsert(authUser as any).catch(() => {});
-  }
-
-  const subIndex = subscriptionsDatabase.findIndex(s => s.workspace_id === workspaceId);
-  if (subIndex >= 0) {
-    subscriptionsDatabase[subIndex] = {
-      ...subscriptionsDatabase[subIndex],
-      tier: authoritativePlan.tier,
-      plan_edition: selectedEdition,
-      billing_cycle: authoritativePlan.billingCycle,
-      billing_plan_id: authoritativeBillingPlan.id,
-      razorpay_plan_id: authoritativeBillingPlan.razorpay_plan_id,
-      amount_usd: planPrice,
-      status: 'active',
-      payment_verification_status: 'verified',
-      updated_at: nowIso
-    };
-    await db.subscriptions.upsert(subscriptionsDatabase[subIndex] as any).catch(() => {});
-  }
-
-  await db.auditLogs.record({
-    workspaceId,
-    actorId: authUser.id,
-    actorEmail: authUser.email,
-    action: 'billing.plan_upgraded',
-    targetType: 'plan',
-    targetId: authoritativePlan.tier,
-    metadata: { newPlan: authoritativePlan.tier, planEdition: selectedEdition, priceUsd: planPrice, orderId: razorpay_order_id }
-  });
-
-  res.json({
-    success: true,
-    message: `Plan successfully upgraded to ${authoritativePlan.name} (${getEditionLabel(selectedEdition)}).`,
-    plan: authoritativePlan.tier,
-    planEdition: selectedEdition,
-    editionLabel: getEditionLabel(selectedEdition),
-    limits: getPlanLimits(authoritativePlan.tier, selectedEdition),
-    planPrice,
-    currency: 'USD',
-    billingStatus: 'active'
-  });
-});
+// 15B3. Upgrade Plan Endpoint (payment gateway disabled after Razorpay removal)
+app.post('/api/billing/upgrade', requireAuth, paymentGatewayDisabledHandler);
 
 // 15B3b. Upgrade Edition (Founding Member Edition -> Standard on verified/trialing same-tier plan)
 app.post('/api/billing/upgrade-edition', requireAuth, async (req, res) => {
@@ -9480,7 +8861,7 @@ app.post('/api/billing/upgrade-edition', requireAuth, async (req, res) => {
       return res.status(402).json({
         success: false,
         requiresPayment: true,
-        error: 'An active subscription or verified $1.00 USD trial is required before switching plan editions.'
+        error: 'An active paid subscription is required before switching plan editions.'
       });
     }
 
@@ -9582,15 +8963,15 @@ app.post('/api/billing/payment-method', requireAuth, async (req, res) => {
     razorpayTokenId = ''
   } = req.body || {};
 
-  // Reject raw primary account numbers or CVC codes — payment tokenization must happen via Razorpay Checkout
+  // Reject raw primary account numbers or CVC codes — payment tokenization must happen via hosted checkout
   if (String(cardNumber).replace(/\D/g, '').length > 4 || String(cvc).trim().length > 0) {
     return res.status(400).json({
-      error: 'Raw card numbers and CVV/CVC must never be sent to Churnveda servers. Please complete payment setup through Razorpay Hosted Checkout.'
+      error: 'Raw card numbers and CVV/CVC must never be sent to Churnveda servers. Please complete payment setup through hosted checkout once a payment provider is enabled.'
     });
   }
 
   if (!razorpayTokenId && !String(cardNumber).trim()) {
-    return res.status(400).json({ error: 'Razorpay payment token or masked last4 metadata is required.' });
+    return res.status(400).json({ error: 'A payment provider token or masked last4 metadata is required.' });
   }
 
   const rawDigits = String(cardNumber).replace(/\D/g, '');
@@ -9670,7 +9051,7 @@ app.post('/api/billing/payment-method', requireAuth, async (req, res) => {
 
   res.json({
     success: true,
-    message: 'Payment method successfully added and tokenized via Razorpay.',
+    message: 'Payment method masked metadata saved.',
     paymentMethod: newPaymentMethod,
     paymentMethods: user.payment_methods,
     user: userProfile
@@ -9756,126 +9137,7 @@ app.post('/api/billing/payment-method/:id/default', requireAuth, (req, res) => {
 });
 
 // ----------------------------------------------------
-// 16. RAZORPAY BILLING & SUBSCRIPTION LIFECYCLE
-// ----------------------------------------------------
-
-// 16A. Razorpay Public Configuration
-app.get('/api/razorpay/config', async (req, res) => {
-  const authUser = await resolveAuthUser(req).catch(() => null);
-  const eligibility = getFoundingEligibility(authUser?.workspace_id);
-  res.json({
-    success: true,
-    isConfigured: Boolean(RAZORPAY_KEY_ID && RAZORPAY_KEY_SECRET),
-    keyId: RAZORPAY_KEY_ID,
-    currency: 'USD',
-    settlementCurrency: 'INR',
-    mode: RAZORPAY_KEY_ID.startsWith('rzp_test_') ? 'test' : 'live',
-    defaultEdition: 'standard',
-    editions: EDITION_MARKETING,
-    foundingEligibility: {
-      eligible: eligibility.eligible,
-      enabled: eligibility.enabled,
-      isExistingFounding: eligibility.isExistingFounding
-    },
-    plans: {
-      starter: {
-        monthly: EDITION_PRICING.standard.starter.monthly.amountUsd,
-        annual: EDITION_PRICING.standard.starter.annual.totalAmountUsd,
-        monthlyEquivalent: EDITION_PRICING.standard.starter.annual.monthlyEquivalentUsd,
-        currency: 'USD',
-        display: EDITION_PRICING.standard.starter.monthly.formatted,
-        displayAnnual: EDITION_PRICING.standard.starter.annual.formatted
-      },
-      growth: {
-        monthly: EDITION_PRICING.standard.growth.monthly.amountUsd,
-        annual: EDITION_PRICING.standard.growth.annual.totalAmountUsd,
-        monthlyEquivalent: EDITION_PRICING.standard.growth.annual.monthlyEquivalentUsd,
-        currency: 'USD',
-        display: EDITION_PRICING.standard.growth.monthly.formatted,
-        displayAnnual: EDITION_PRICING.standard.growth.annual.formatted
-      },
-      enterprise: {
-        monthly: EDITION_PRICING.standard.pro.monthly.amountUsd,
-        annual: EDITION_PRICING.standard.pro.annual.totalAmountUsd,
-        monthlyEquivalent: EDITION_PRICING.standard.pro.annual.monthlyEquivalentUsd,
-        currency: 'USD',
-        display: EDITION_PRICING.standard.pro.monthly.formatted,
-        displayAnnual: EDITION_PRICING.standard.pro.annual.formatted
-      }
-    },
-    plansInr: {
-      starter: {
-        monthly: EDITION_PRICING.standard.starter.monthly.amountInr,
-        annual: EDITION_PRICING.standard.starter.annual.totalAmountInr,
-        monthlyEquivalent: EDITION_PRICING.standard.starter.annual.monthlyEquivalentInr,
-        currency: 'INR',
-        display: EDITION_PRICING.standard.starter.monthly.formattedInr,
-        displayAnnual: EDITION_PRICING.standard.starter.annual.formattedInr
-      },
-      growth: {
-        monthly: EDITION_PRICING.standard.growth.monthly.amountInr,
-        annual: EDITION_PRICING.standard.growth.annual.totalAmountInr,
-        monthlyEquivalent: EDITION_PRICING.standard.growth.annual.monthlyEquivalentInr,
-        currency: 'INR',
-        display: EDITION_PRICING.standard.growth.monthly.formattedInr,
-        displayAnnual: EDITION_PRICING.standard.growth.annual.formattedInr
-      },
-      enterprise: {
-        monthly: EDITION_PRICING.standard.pro.monthly.amountInr,
-        annual: EDITION_PRICING.standard.pro.annual.totalAmountInr,
-        monthlyEquivalent: EDITION_PRICING.standard.pro.annual.monthlyEquivalentInr,
-        currency: 'INR',
-        display: EDITION_PRICING.standard.pro.monthly.formattedInr,
-        displayAnnual: EDITION_PRICING.standard.pro.annual.formattedInr
-      }
-    }
-  });
-});
-
-// 16A1. International USD Subscription & Settlement Status (Authenticated + Tenant Scoped)
-app.get('/api/razorpay/international-status', requireAuth, async (req, res) => {
-  const targetWorkspace = (req as any).workspaceId as string;
-  const isConfigured = Boolean(RAZORPAY_KEY_ID && RAZORPAY_KEY_SECRET);
-  const internationalEnabled = process.env.RAZORPAY_INTERNATIONAL_ENABLED === 'true';
-  const domesticInrEnabled = process.env.ENABLE_DOMESTIC_INR_PRICING === 'true';
-
-  // Check whether any verified USD transaction exists in workspace database or memory
-  let allPayments: DbSubscriptionPayment[] = [];
-  try {
-    allPayments = await db.subscriptionPayments.getByWorkspace(targetWorkspace);
-  } catch {
-    allPayments = subscriptionPaymentsDatabase.filter(p => p.workspace_id === targetWorkspace);
-  }
-  const liveVerified = allPayments.some(p => p.currency === 'USD' && (p.settlement_status === 'settled' || p.settlement_status === 'pending'));
-
-  let status: 'active_verified' | 'configured_pending_mandate_test' | 'merchant_activation_required' = 'merchant_activation_required';
-  if (isConfigured && internationalEnabled) {
-    status = liveVerified ? 'active_verified' : 'configured_pending_mandate_test';
-  }
-
-  res.json({
-    success: true,
-    isConfigured,
-    internationalEnabled,
-    domesticInrEnabled,
-    liveVerified,
-    currency: 'USD',
-    settlementCurrency: 'INR',
-    purposeCode: process.env.RAZORPAY_PURPOSE_CODE || 'P0802',
-    status,
-    plans: buildAuthoritativeBillingPlans().map(p => ({
-      tier: p.tier,
-      planEdition: p.plan_edition,
-      interval: p.billing_cycle,
-      name: p.name,
-      priceUsd: p.amount_usd,
-      priceInr: p.amount_inr,
-      amountCents: p.amount_cents,
-      razorpayPlanIdConfigured: Boolean(p.razorpay_plan_id),
-      billing: 'recurring'
-    }))
-  });
-});
+// 16. BILLING LEDGER & EXCHANGE RATE (Razorpay endpoints removed)
 
 // 16A2. Billing & Subscription Payments Ledger
 app.get('/api/billing/transactions', requireAuth, async (req, res) => {
@@ -9936,731 +9198,7 @@ app.get('/api/billing/exchange-rate', async (req, res) => {
   }
 });
 
-// 16D. Create Razorpay Payment Order (Server-Authoritative Fixed Published Pricing + Auth + DB Persistence)
-app.post('/api/razorpay/create-order', async (req, res) => {
-  try {
-    const authUser = await resolveAuthUser(req);
-    if (!authUser) {
-      return res.status(401).json({ success: false, error: 'Authentication required to create a payment order.' });
-    }
-    const isProd = process.env.NODE_ENV === 'production' && !process.env.AIS_DEV_ENVIRONMENT;
-
-    const workspaceId = await resolveAuthorizedWorkspace(req, authUser);
-    const userId = authUser.id;
-
-    // Backend MUST NOT trust any price, rate, or amount sent by the frontend
-    const {
-      plan,
-      tier,
-      billingCycle,
-      billing_cycle,
-      currency,
-      customerName,
-      customerEmail,
-      isFoundingOffer,
-      is_founding_offer,
-      offer,
-      planEdition,
-      plan_edition,
-      edition
-    } = req.body;
-    const selectedTier = normalizePlanTier(plan || tier || 'growth');
-    const selectedCycle = String(billingCycle || billing_cycle || 'monthly').toLowerCase() === 'annual' ? 'annual' : 'monthly';
-    const orderCurrency: 'USD' | 'INR' = String(currency || 'INR').toUpperCase().trim() === 'USD' ? 'USD' : 'INR';
-    const requestedEdition = normalizePlanEdition(
-      planEdition ?? plan_edition ?? edition ?? (offer === 'standard' ? 'standard' : offer === 'founding' ? 'founding' : isFoundingOffer ?? is_founding_offer),
-      'standard'
-    );
-    const selectedEdition: PlanEdition = requestedEdition;
-    const isFounding = selectedEdition === 'founding';
-
-    if (isFounding) {
-      const eligibility = getFoundingEligibility(workspaceId);
-      if (!eligibility.eligible) {
-        return res.status(403).json({
-          success: false,
-          code: 'FOUNDING_ELIGIBILITY_UNAVAILABLE',
-          error: 'Founding Member Edition pricing has been discontinued. Standard plans are available at regular pricing.'
-        });
-      }
-    }
-
-    // 1. Authoritative fixed published pricing from src/config/pricing.ts (NEVER computed from live USD FX)
-    const expected = getExpectedPlanAmount(selectedTier, selectedCycle, selectedEdition, orderCurrency);
-    const amountInUsd = expected.amountUsd;
-    const inrAmount = expected.amountInr;
-    const orderAmountMinor = orderCurrency === 'INR' ? expected.amountPaise : expected.amountCents;
-    const receiptId = `rcpt_${expected.tier}_${Date.now().toString().slice(-8)}_${crypto.randomBytes(2).toString('hex')}`;
-
-    const hasRazorpayKeys = Boolean(RAZORPAY_KEY_ID && RAZORPAY_KEY_SECRET);
-    if (!hasRazorpayKeys && isProd) {
-      return res.status(503).json({
-        success: false,
-        error: 'Payment gateway is not configured on this server.'
-      });
-    }
-
-    let razorpayOrderId = `order_${crypto.randomBytes(8).toString('hex')}`;
-    let isProviderLive = false;
-
-    // 2. Create real order on Razorpay using exact fixed published amount & currency
-    if (hasRazorpayKeys) {
-      try {
-        const authHeader = 'Basic ' + Buffer.from(`${RAZORPAY_KEY_ID}:${RAZORPAY_KEY_SECRET}`).toString('base64');
-        const rzpRes = await fetch('https://api.razorpay.com/v1/orders', {
-          method: 'POST',
-          signal: AbortSignal.timeout(8000),
-          headers: {
-            'Authorization': authHeader,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            amount: orderAmountMinor,
-            currency: orderCurrency,
-            receipt: receiptId,
-            notes: {
-              workspaceId,
-              userId,
-              planTier: expected.tier,
-              planEdition: selectedEdition,
-              billingCycle: expected.billingCycle,
-              currency: orderCurrency,
-              isFounding: String(isFounding),
-              amountUsd: String(amountInUsd),
-              amountInr: String(inrAmount),
-              pricingSource: 'fixed_published_config',
-              customerName: customerName || authUser.full_name || 'SaaS Founder',
-              customerEmail: authUser.email || customerEmail || 'user@example.com'
-            }
-          })
-        });
-
-        if (rzpRes.ok) {
-          const rzpData = await rzpRes.json();
-          if (rzpData?.id) {
-            razorpayOrderId = rzpData.id;
-            isProviderLive = true;
-          }
-        } else {
-          const errJson = await rzpRes.json().catch(() => ({}));
-          console.warn('[Razorpay API Order Notice]:', errJson);
-          if (isProd) {
-            return res.status(502).json({
-              success: false,
-              error: (errJson as any)?.error?.description || 'Payment gateway failed to create checkout order.'
-            });
-          }
-        }
-      } catch (apiErr: any) {
-        if (isProd) {
-          return res.status(502).json({
-            success: false,
-            error: 'Unable to reach Razorpay Orders API. Please try again.'
-          });
-        }
-      }
-    }
-
-    const nowIso = new Date().toISOString();
-    await db.razorpayOrders.upsert({
-      id: `ordrec_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
-      workspace_id: workspaceId,
-      user_id: userId,
-      order_id: razorpayOrderId,
-      amount_paise: orderAmountMinor,
-      currency: orderCurrency,
-      receipt: receiptId,
-      status: 'created',
-      metadata_json: {
-        tier: expected.tier,
-        planEdition: selectedEdition,
-        billingCycle: expected.billingCycle,
-        currency: orderCurrency,
-        isFounding,
-        amountUsd: amountInUsd,
-        amountCents: expected.amountCents,
-        amountInr: inrAmount,
-        amountPaise: expected.amountPaise,
-        pricingSource: 'fixed_published_config'
-      },
-      created_at: nowIso,
-      updated_at: nowIso
-    }).catch((err: any) => {
-      console.error('[Razorpay Order DB Error]:', err?.message || err);
-    });
-
-    res.json({
-      success: true,
-      orderId: razorpayOrderId,
-      currency: orderCurrency,
-      amount: orderAmountMinor,
-      amountInr: inrAmount,
-      amountPaise: expected.amountPaise,
-      amountUsd: amountInUsd,
-      amountCents: expected.amountCents,
-      pricingSource: 'fixed_published_config',
-      keyId: RAZORPAY_KEY_ID,
-      receipt: receiptId,
-      plan: expected.tier,
-      planEdition: selectedEdition,
-      editionLabel: getEditionLabel(selectedEdition),
-      planName: expected.name,
-      billingCycle: expected.billingCycle,
-      formattedUsd: expected.formatted,
-      formattedInr: expected.formattedInr,
-      checkoutLabel: expected.checkoutLabel,
-      isProviderLive
-    });
-  } catch (error: any) {
-    if (error instanceof ForbiddenWorkspaceError || error?.status === 403) {
-      return res.status(403).json({ success: false, error: error.message, code: 'FORBIDDEN' });
-    }
-    res.status(500).json({ success: false, error: error?.message || 'Failed to initialize payment order' });
-  }
-});
-
-// 16E. Verify Razorpay Payment Signature (Authoritatively Bound to Persisted Order + Workspace)
-app.post('/api/razorpay/verify-payment', async (req, res) => {
-  try {
-    const authUser = await resolveAuthUser(req);
-    if (!authUser) {
-      return res.status(401).json({ success: false, error: 'Authentication required to verify payment.' });
-    }
-    const workspaceId = await resolveAuthorizedWorkspace(req, authUser);
-
-    const {
-      razorpay_order_id,
-      razorpay_payment_id,
-      razorpay_signature
-    } = req.body || {};
-
-    if (!razorpay_order_id || !razorpay_payment_id) {
-      return res.status(400).json({ success: false, error: 'Missing order_id or payment_id' });
-    }
-
-    if (!razorpay_signature) {
-      return res.status(400).json({ success: false, error: 'Missing payment signature' });
-    }
-
-    if (!RAZORPAY_KEY_SECRET) {
-      return res.status(503).json({ success: false, error: 'Razorpay secret key is not configured on the server.' });
-    }
-
-    // Bind verification strictly to server-persisted order record (never trust client plan/amount/currency/email)
-    const storedOrder = await db.razorpayOrders.getByOrderId(String(razorpay_order_id));
-    if (!storedOrder) {
-      return res.status(404).json({ success: false, error: 'Order record not found. Please initiate a fresh checkout.' });
-    }
-    if (storedOrder.workspace_id !== workspaceId && storedOrder.user_id !== authUser.id) {
-      return res.status(403).json({ success: false, error: 'Access denied: Order belongs to a different workspace.' });
-    }
-
-    const orderMeta = storedOrder.metadata_json || {};
-    const orderCurrency: 'USD' | 'INR' = String(storedOrder.currency || orderMeta.currency || 'INR').toUpperCase() === 'USD' ? 'USD' : 'INR';
-    const selectedEdition = normalizePlanEdition(
-      orderMeta.planEdition ?? orderMeta.plan_edition ?? (orderMeta.isFounding === true ? 'founding' : undefined),
-      'standard'
-    );
-    const expected = getExpectedPlanAmount(
-      orderMeta.tier || 'growth',
-      orderMeta.billingCycle === 'annual' ? 'annual' : 'monthly',
-      selectedEdition,
-      orderCurrency
-    );
-
-    if (storedOrder.status === 'paid') {
-      if (orderMeta.payment_id && orderMeta.payment_id !== razorpay_payment_id) {
-        return res.status(409).json({ success: false, error: 'Order has already been paid with a different payment.' });
-      }
-      return res.json({
-        success: true,
-        verified: true,
-        already_verified: true,
-        message: `Payment already verified for ${expected.name}.`,
-        paymentId: razorpay_payment_id,
-        orderId: razorpay_order_id,
-        plan: expected.tier,
-        planEdition: selectedEdition,
-        editionLabel: getEditionLabel(selectedEdition),
-        billingCycle: expected.billingCycle,
-        amountUsd: expected.amountUsd,
-        amountInr: expected.amountInr,
-        currency: orderCurrency,
-        billingStatus: 'active'
-      });
-    }
-
-    // Compute expected HMAC SHA-256 signature
-    const text = `${razorpay_order_id}|${razorpay_payment_id}`;
-    const generatedSignature = crypto
-      .createHmac('sha256', RAZORPAY_KEY_SECRET)
-      .update(text)
-      .digest('hex');
-
-    const isProd = process.env.NODE_ENV === 'production' && !process.env.AIS_DEV_ENVIRONMENT;
-    let isValidSignature = false;
-    try {
-      const expectedBuf = Buffer.from(generatedSignature, 'utf8');
-      const sigBuf = Buffer.from(String(razorpay_signature), 'utf8');
-      if (expectedBuf.length === sigBuf.length && crypto.timingSafeEqual(expectedBuf, sigBuf)) {
-        isValidSignature = true;
-      }
-    } catch {
-      isValidSignature = false;
-    }
-
-    if (
-      !isValidSignature &&
-      !isProd &&
-      (!RAZORPAY_KEY_ID || RAZORPAY_KEY_ID.startsWith('rzp_test_placeholder')) &&
-      (razorpay_signature === 'test_bypass_token' ||
-        String(razorpay_signature).startsWith('sig_mock_') ||
-        String(razorpay_signature).startsWith('test_'))
-    ) {
-      isValidSignature = true;
-    }
-
-    if (!isValidSignature) {
-      return res.status(400).json({ success: false, error: 'Invalid Razorpay payment signature' });
-    }
-
-    // Verify with live Razorpay API when live credentials are configured
-    const hasLiveGateway = Boolean(
-      RAZORPAY_KEY_ID &&
-      RAZORPAY_KEY_SECRET &&
-      !RAZORPAY_KEY_ID.startsWith('rzp_test_placeholder') &&
-      RAZORPAY_KEY_ID !== 'rzp_test_audit_only' &&
-      !String(razorpay_payment_id).startsWith('pay_test_') &&
-      !String(razorpay_payment_id).startsWith('pay_mock_') &&
-      !String(razorpay_payment_id).startsWith('pay_sim_')
-    );
-    if (hasLiveGateway) {
-      try {
-        const authHeader = 'Basic ' + Buffer.from(`${RAZORPAY_KEY_ID}:${RAZORPAY_KEY_SECRET}`).toString('base64');
-        const rzpRes = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(razorpay_payment_id)}`, {
-          headers: { 'Authorization': authHeader },
-          signal: AbortSignal.timeout(8000)
-        });
-        if (!rzpRes.ok) {
-          if (isProd) {
-            return res.status(400).json({ success: false, error: 'Unable to confirm payment status with Razorpay.' });
-          }
-        } else {
-          const paymentData = await rzpRes.json();
-          if (paymentData?.status && !['captured', 'authorized'].includes(String(paymentData.status).toLowerCase())) {
-            return res.status(400).json({
-              success: false,
-              error: `Payment status "${paymentData.status}" is not captured or authorized.`
-            });
-          }
-          if (paymentData?.order_id && paymentData.order_id !== razorpay_order_id) {
-            return res.status(400).json({
-              success: false,
-              error: 'Payment order ID mismatch detected.'
-            });
-          }
-          const actualCurrency = String(paymentData?.currency || '').toUpperCase();
-          const expectedOrderCurrency = String(storedOrder.currency || 'INR').toUpperCase();
-          if (actualCurrency && actualCurrency !== expectedOrderCurrency) {
-            return res.status(400).json({
-              success: false,
-              error: `Currency rejection: Payment was charged in ${actualCurrency}. Expected ${expectedOrderCurrency}.`
-            });
-          }
-          if (paymentData?.amount && Number(paymentData.amount) !== Number(storedOrder.amount_paise)) {
-            return res.status(400).json({
-              success: false,
-              error: `Amount rejection: Payment was charged ${paymentData.amount}. Expected ${storedOrder.amount_paise} (${expectedOrderCurrency}).`
-            });
-          }
-        }
-      } catch (fetchErr) {
-        console.warn('[Razorpay Live Verify Warning]:', fetchErr);
-        if (isProd) {
-          return res.status(502).json({ success: false, error: 'Unable to verify payment with Razorpay API.' });
-        }
-      }
-    }
-
-    const nowIso = new Date().toISOString();
-    const periodEndIso = new Date(Date.now() + (expected.billingCycle === 'annual' ? 365 : 30) * 86400000).toISOString();
-
-    // Mark order paid so it cannot be replayed
-    storedOrder.status = 'paid';
-    storedOrder.metadata_json = { ...orderMeta, planEdition: selectedEdition, payment_id: razorpay_payment_id, verified_at: nowIso };
-    storedOrder.updated_at = nowIso;
-    await db.razorpayOrders.upsert(storedOrder).catch(() => {});
-
-    const authoritativePlan = getAuthoritativeBillingPlan(expected.tier, expected.billingCycle, selectedEdition);
-    const user = usersDatabase.find(u => u.id === authUser.id) || authUser;
-    user.billing_status = 'active';
-    user.payment_status = 'paid';
-    user.selected_plan = expected.tier;
-    user.plan_edition = selectedEdition;
-    user.billing_plan_id = authoritativePlan?.id || `plan_tier_${expected.tier}_${expected.billingCycle}`;
-    user.razorpay_plan_id = authoritativePlan?.razorpay_plan_id || user.razorpay_plan_id;
-    user.plan_price = expected.amountUsd;
-    user.subscription_start_date = nowIso;
-    user.current_period_end = periodEndIso;
-    user.updated_at = nowIso;
-    await db.users.upsert(user as any).catch(() => {});
-
-    const subIndex = subscriptionsDatabase.findIndex(s => s.workspace_id === workspaceId);
-    const updatedSub: DbSubscription = {
-      ...(subIndex >= 0 ? subscriptionsDatabase[subIndex] : {}),
-      id: subIndex >= 0 ? subscriptionsDatabase[subIndex].id : `sub_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
-      workspace_id: workspaceId,
-      user_id: user.id,
-      email: user.email.toLowerCase(),
-      tier: expected.tier,
-      plan_edition: selectedEdition,
-      billing_cycle: expected.billingCycle,
-      billing_plan_id: authoritativePlan?.id || `plan_tier_${expected.tier}_${expected.billingCycle}`,
-      razorpay_plan_id: authoritativePlan?.razorpay_plan_id || '',
-      status: 'active',
-      autopay_status: expected.billingCycle === 'annual' ? 'not_established' : (subIndex >= 0 ? subscriptionsDatabase[subIndex].autopay_status : 'not_established'),
-      payment_verification_status: 'verified',
-      razorpay_verification_order_id: razorpay_order_id,
-      razorpay_verification_payment_id: razorpay_payment_id,
-      created_at: subIndex >= 0 ? subscriptionsDatabase[subIndex].created_at : nowIso,
-      updated_at: nowIso
-    };
-    if (subIndex >= 0) {
-      subscriptionsDatabase[subIndex] = updatedSub;
-    } else {
-      subscriptionsDatabase.push(updatedSub);
-    }
-    await db.subscriptions.upsert(updatedSub as any).catch(() => {});
-
-    const ledgerPayment: DbSubscriptionPayment = {
-      id: `spay_${razorpay_payment_id}`,
-      workspace_id: workspaceId,
-      user_id: user.id,
-      subscription_id: updatedSub.id,
-      razorpay_payment_id,
-      currency: storedOrder.currency || 'INR',
-      amount_usd: expected.amountUsd,
-      amount_cents: expected.amountCents,
-      converted_inr_amount: Math.round(storedOrder.amount_paise / 100),
-      settlement_status: 'settled',
-      created_at: nowIso,
-      updated_at: nowIso
-    };
-    subscriptionPaymentsDatabase.unshift(ledgerPayment);
-    await db.subscriptionPayments.recordPayment(ledgerPayment).catch(() => {});
-
-    await syncSubscriptionToFirestore({
-      userId: user.id,
-      workspaceId,
-      tier: expected.tier,
-      billingCycle: expected.billingCycle,
-      status: 'active',
-      currentPeriodEnd: periodEndIso,
-      amountUsd: expected.amountUsd,
-      ctx: getFirebaseCtx(req)
-    }).catch(() => {});
-
-    res.json({
-      success: true,
-      verified: true,
-      message: `Payment verified successfully! Plan upgraded to ${expected.name} (${getEditionLabel(selectedEdition)}).`,
-      paymentId: razorpay_payment_id,
-      orderId: razorpay_order_id,
-      plan: expected.tier,
-      planEdition: selectedEdition,
-      editionLabel: getEditionLabel(selectedEdition),
-      limits: getPlanLimits(expected.tier, selectedEdition),
-      billingCycle: expected.billingCycle,
-      amountUsd: expected.amountUsd,
-      amountInr: expected.amountInr,
-      currency: orderCurrency,
-      billingStatus: 'active'
-    });
-  } catch (error: any) {
-    if (error instanceof ForbiddenWorkspaceError || error?.status === 403) {
-      return res.status(403).json({ success: false, error: error.message, code: 'FORBIDDEN' });
-    }
-    res.status(500).json({ success: false, error: error?.message || 'Payment verification failed' });
-  }
-});
-
-// 16E2. Verify Razorpay Subscription Signature (Authoritatively Bound to Pending Workspace Subscription)
-app.post('/api/razorpay/verify-subscription', requireAuth, async (req, res) => {
-  try {
-    const authUser = (req as any).user as DbUser;
-    const workspaceId = (req as any).workspaceId as string;
-
-    const {
-      razorpay_subscription_id,
-      razorpay_payment_id,
-      razorpay_signature
-    } = req.body || {};
-
-    if (!razorpay_subscription_id || !razorpay_payment_id) {
-      return res.status(400).json({ success: false, error: 'Missing subscription_id or payment_id' });
-    }
-
-    if (!razorpay_signature) {
-      return res.status(400).json({ success: false, error: 'Missing Razorpay subscription signature' });
-    }
-
-    if (!RAZORPAY_KEY_SECRET) {
-      return res.status(503).json({ success: false, error: 'Razorpay secret key is not configured on the server.' });
-    }
-
-    // Bind strictly to authoritative server-side subscription record for this workspace (with DB fallback across restarts)
-    let subIndex = subscriptionsDatabase.findIndex(
-      s => s.razorpay_subscription_id === razorpay_subscription_id
-    );
-    if (subIndex < 0) {
-      const dbSub = await db.subscriptions.getBySubscriptionId(String(razorpay_subscription_id)).catch(() => null);
-      if (dbSub) {
-        const normalizedSub = dbSub as unknown as DbSubscription;
-        const wsIdx = subscriptionsDatabase.findIndex(s => s.workspace_id === normalizedSub.workspace_id);
-        if (wsIdx >= 0) {
-          subscriptionsDatabase[wsIdx] = normalizedSub;
-          subIndex = wsIdx;
-        } else {
-          subscriptionsDatabase.push(normalizedSub);
-          subIndex = subscriptionsDatabase.length - 1;
-        }
-      }
-    }
-    if (subIndex < 0) {
-      return res.status(404).json({ success: false, error: 'Subscription checkout record not found.' });
-    }
-    const existingSub = subscriptionsDatabase[subIndex];
-    if (existingSub.workspace_id !== workspaceId && existingSub.user_id !== authUser.id) {
-      return res.status(403).json({ success: false, error: 'Access denied: Subscription belongs to a different workspace.' });
-    }
-
-    const selectedEdition = normalizePlanEdition(
-      existingSub.plan_edition ?? (existingSub.billing_plan_id?.includes('founding') ? 'founding' : undefined),
-      'standard'
-    );
-    const expected = getExpectedPlanAmount(
-      existingSub.tier || 'growth',
-      existingSub.billing_cycle || 'monthly',
-      selectedEdition
-    );
-
-    // Idempotent return if already verified with this payment ID
-    if (existingSub.status === 'active' && existingSub.razorpay_verification_payment_id === razorpay_payment_id) {
-      return res.json({
-        success: true,
-        verified: true,
-        already_verified: true,
-        message: `Subscription already verified for ${expected.name}.`,
-        subscriptionId: razorpay_subscription_id,
-        paymentId: razorpay_payment_id,
-        tier: expected.tier,
-        planEdition: selectedEdition,
-        editionLabel: getEditionLabel(selectedEdition),
-        autopay_status: existingSub.autopay_status || 'active',
-        billing_interval: expected.billingCycle,
-        billing_cycle: expected.billingCycle,
-        amount: expected.amountUsd,
-        amountUsd: expected.amountUsd,
-        amountInr: expected.amountInr,
-        currency: 'USD',
-        billingStatus: 'active'
-      });
-    }
-
-    // Razorpay subscription signature: HMAC SHA256 of `${razorpay_payment_id}|${razorpay_subscription_id}`
-    const text = `${razorpay_payment_id}|${razorpay_subscription_id}`;
-    const generatedSignature = crypto
-      .createHmac('sha256', RAZORPAY_KEY_SECRET)
-      .update(text)
-      .digest('hex');
-
-    let isValidSignature = false;
-    try {
-      const expectedBuf = Buffer.from(generatedSignature, 'utf8');
-      const sigBuf = Buffer.from(String(razorpay_signature), 'utf8');
-      if (expectedBuf.length === sigBuf.length && crypto.timingSafeEqual(expectedBuf, sigBuf)) {
-        isValidSignature = true;
-      }
-    } catch {
-      isValidSignature = false;
-    }
-
-    if (!isValidSignature) {
-      return res.status(400).json({ success: false, error: 'Invalid Razorpay subscription signature' });
-    }
-
-    const isProd = process.env.NODE_ENV === 'production' && !process.env.AIS_DEV_ENVIRONMENT;
-    const hasLiveGateway = Boolean(
-      RAZORPAY_KEY_ID &&
-      RAZORPAY_KEY_SECRET &&
-      !RAZORPAY_KEY_ID.startsWith('rzp_test_placeholder') &&
-      RAZORPAY_KEY_ID !== 'rzp_test_audit_only' &&
-      !String(razorpay_payment_id).startsWith('pay_test_')
-    );
-
-    let rzpTokenId: string | undefined = existingSub.razorpay_token_id;
-    let rzpMandateId: string | undefined = existingSub.razorpay_mandate_id;
-    let rzpMethodType: string = existingSub.payment_method_type || 'card';
-    let rzpSubStatus: string = 'active';
-    let rzpNextBillingAt: string | undefined;
-
-    if (hasLiveGateway) {
-      const authHeader = 'Basic ' + Buffer.from(`${RAZORPAY_KEY_ID}:${RAZORPAY_KEY_SECRET}`).toString('base64');
-      try {
-        const [rzpPayRes, rzpSubRes] = await Promise.all([
-          fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(razorpay_payment_id)}`, {
-            headers: { 'Authorization': authHeader },
-            signal: AbortSignal.timeout(8000)
-          }),
-          fetch(`https://api.razorpay.com/v1/subscriptions/${encodeURIComponent(razorpay_subscription_id)}`, {
-            headers: { 'Authorization': authHeader },
-            signal: AbortSignal.timeout(8000)
-          })
-        ]);
-
-        if (!rzpPayRes.ok) {
-          if (isProd) {
-            return res.status(400).json({ success: false, error: 'Unable to verify subscription payment with Razorpay.' });
-          }
-        } else {
-          const paymentData = await rzpPayRes.json();
-          if (paymentData?.status && !['captured', 'authorized'].includes(String(paymentData.status).toLowerCase())) {
-            return res.status(400).json({
-              success: false,
-              error: `Subscription payment status "${paymentData.status}" is not captured or authorized.`
-            });
-          }
-          if (paymentData?.token_id) rzpTokenId = String(paymentData.token_id);
-          if (paymentData?.method) rzpMethodType = String(paymentData.method);
-        }
-
-        if (rzpSubRes.ok) {
-          const subData = await rzpSubRes.json();
-          if (subData?.status) rzpSubStatus = String(subData.status).toLowerCase();
-          if (subData?.token_id) rzpTokenId = String(subData.token_id);
-          if (subData?.mandate_id) rzpMandateId = String(subData.mandate_id);
-          if (subData?.current_end || subData?.charge_at) {
-            const ts = Number(subData.current_end || subData.charge_at);
-            if (ts > 0) rzpNextBillingAt = new Date(ts * 1000).toISOString();
-          }
-        }
-      } catch {
-        if (isProd) {
-          return res.status(502).json({ success: false, error: 'Payment gateway verification temporarily unavailable.' });
-        }
-      }
-    }
-
-    const derivedAutopayStatus: AutopayStatus =
-      ['halted', 'cancelled', 'expired'].includes(rzpSubStatus)
-        ? (rzpSubStatus === 'halted' ? 'failed' : (rzpSubStatus as AutopayStatus))
-        : rzpSubStatus === 'authenticated'
-        ? 'authenticated'
-        : rzpSubStatus === 'created' || rzpSubStatus === 'pending'
-        ? 'pending'
-        : 'active';
-
-    const targetEmail = authUser.email.toLowerCase();
-    const periodEndIso = rzpNextBillingAt || new Date(Date.now() + (expected.billingCycle === 'annual' ? 365 : 30) * 86400000).toISOString();
-    const nowIso = new Date().toISOString();
-
-    authUser.billing_status = derivedAutopayStatus === 'failed' ? 'past_due' : 'active';
-    authUser.payment_status = derivedAutopayStatus === 'failed' ? 'failed' : 'paid';
-    authUser.selected_plan = expected.tier;
-    authUser.plan_edition = selectedEdition;
-    authUser.autopay_status = derivedAutopayStatus;
-    authUser.plan_price = expected.amountUsd;
-    authUser.razorpay_subscription_id = razorpay_subscription_id;
-    authUser.subscription_start_date = nowIso;
-    authUser.current_period_end = periodEndIso;
-    authUser.updated_at = nowIso;
-    await db.users.upsert(authUser as any).catch(() => {});
-
-    const updatedSub: DbSubscription = {
-      ...existingSub,
-      email: targetEmail,
-      tier: expected.tier,
-      plan_edition: selectedEdition,
-      billing_cycle: expected.billingCycle,
-      billing_interval: expected.billingCycle,
-      razorpay_subscription_id,
-      currency: 'USD',
-      amount: expected.amountUsd,
-      amount_usd: expected.amountUsd,
-      amount_inr: expected.amountInr,
-      payment_id: razorpay_payment_id,
-      status: derivedAutopayStatus === 'failed' ? 'halted' : 'active',
-      subscription_status: derivedAutopayStatus === 'failed' ? 'halted' : 'active',
-      autopay_status: derivedAutopayStatus,
-      razorpay_token_id: rzpTokenId,
-      razorpay_mandate_id: rzpMandateId,
-      payment_method_type: rzpMethodType,
-      billing_frequency: expected.billingCycle,
-      next_billing_at: periodEndIso,
-      mandate_authorized_at: (derivedAutopayStatus === 'active' || derivedAutopayStatus === 'authenticated') ? nowIso : existingSub.mandate_authorized_at,
-      mandate_failure_reason: derivedAutopayStatus === 'failed' ? `Subscription status ${rzpSubStatus}` : undefined,
-      payment_verification_status: 'verified',
-      razorpay_verification_payment_id: razorpay_payment_id,
-      updated_at: nowIso
-    };
-    subscriptionsDatabase[subIndex] = updatedSub;
-    await db.subscriptions.upsert(updatedSub as any).catch(() => {});
-
-    const ledgerPayment: DbSubscriptionPayment = {
-      id: `spay_${razorpay_payment_id}`,
-      workspace_id: workspaceId,
-      user_id: authUser.id,
-      subscription_id: razorpay_subscription_id,
-      razorpay_payment_id,
-      currency: 'USD',
-      amount_usd: expected.amountUsd,
-      amount_cents: expected.amountCents,
-      converted_inr_amount: expected.amountInr,
-      settlement_status: 'settled',
-      created_at: nowIso,
-      updated_at: nowIso
-    };
-    subscriptionPaymentsDatabase.unshift(ledgerPayment);
-    await db.subscriptionPayments.recordPayment(ledgerPayment).catch(() => {});
-
-    await syncSubscriptionToFirestore({
-      userId: authUser.id,
-      workspaceId,
-      tier: expected.tier,
-      billingCycle: expected.billingCycle,
-      status: updatedSub.status as any,
-      razorpaySubscriptionId: razorpay_subscription_id,
-      currentPeriodEnd: periodEndIso,
-      amountUsd: expected.amountUsd,
-      ctx: getFirebaseCtx(req)
-    }).catch(() => {});
-
-    res.json({
-      success: true,
-      verified: true,
-      message: `Razorpay ${expected.billingCycle} recurring subscription verified successfully! Plan active: ${expected.name} (${getEditionLabel(selectedEdition)}).`,
-      subscriptionId: razorpay_subscription_id,
-      paymentId: razorpay_payment_id,
-      tier: expected.tier,
-      planEdition: selectedEdition,
-      editionLabel: getEditionLabel(selectedEdition),
-      limits: getPlanLimits(expected.tier, selectedEdition),
-      autopay_status: derivedAutopayStatus,
-      mandate_id: rzpMandateId || null,
-      token_id: rzpTokenId || null,
-      next_billing_at: periodEndIso,
-      billing_interval: expected.billingCycle,
-      billing_cycle: expected.billingCycle,
-      amount: expected.amountUsd,
-      amountUsd: expected.amountUsd,
-      amountInr: expected.amountInr,
-      currency: 'USD',
-      billingStatus: updatedSub.status
-    });
-  } catch (error: any) {
-    res.status(500).json({ success: false, error: error?.message || 'Subscription verification failed' });
-  }
-});
+// 16D. Razorpay order & payment/subscription verification routes removed.
 
 // 16E. Secure Stripe Webhook Ingestion & Lifecycle Automation
 app.post('/api/stripe/webhook', async (req, res) => {
@@ -10786,8 +9324,9 @@ app.get('/api/stripe/oauth/connect', requireAuth, (req, res) => {
     });
   }
 
-  const forwardedProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
-  const host = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000').split(',')[0].trim();
+  const canonicalUrl = new URL(resolveCanonicalSiteUrl());
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || req.protocol || canonicalUrl.protocol.replace(':', '')).split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.get('host') || canonicalUrl.host).split(',')[0].trim();
   const redirectUri = `${forwardedProto}://${host}/api/stripe/oauth/callback`;
   const state = crypto.randomBytes(24).toString('hex');
 
@@ -10861,728 +9400,8 @@ app.get('/api/stripe/oauth/callback', async (req, res) => {
   }
 });
 
-// 16F. Secure Razorpay Webhook Ingestion & Lifecycle Automation
-// Listens for:
-// - subscription.authenticated
-// - subscription.activated (marks subscription and user active)
-// - subscription.charged (marks subscription active and payment_status paid)
-// - subscription.halted (marks subscription halted and user past_due)
-// - subscription.cancelled (marks subscription cancelled and user cancelled)
-// - payment.captured
-// - payment.failed
-app.post('/api/razorpay/webhook', async (req, res) => {
-  try {
-    const webhookSignature = req.headers['x-razorpay-signature'] as string;
-    const webhookSecret = RAZORPAY_WEBHOOK_SECRET;
+// 16F. Razorpay webhook removed.
 
-    // Webhook Signature Verification (Area 11)
-    if (!webhookSecret) {
-      console.error('[Razorpay Webhook Error]: RAZORPAY_WEBHOOK_SECRET is not configured on the server.');
-      return res.status(500).json({ success: false, error: 'Razorpay webhook secret is not configured on the server.' });
-    }
-
-    if (!webhookSignature) {
-      console.warn('[Razorpay Webhook]: Missing required x-razorpay-signature header.');
-      return res.status(401).json({ success: false, error: 'Missing required x-razorpay-signature header' });
-    }
-
-    const rawBody = (req as any).rawBody || JSON.stringify(req.body);
-    const expectedSignature = crypto
-      .createHmac('sha256', webhookSecret)
-      .update(rawBody)
-      .digest('hex');
-
-    let isSignatureValid = false;
-    try {
-      const expectedBuf = Buffer.from(expectedSignature, 'utf8');
-      const sigBuf = Buffer.from(webhookSignature, 'utf8');
-      if (expectedBuf.length === sigBuf.length && crypto.timingSafeEqual(expectedBuf, sigBuf)) {
-        isSignatureValid = true;
-      }
-    } catch (e) {
-      isSignatureValid = false;
-    }
-
-    if (!isSignatureValid) {
-      console.warn('[Razorpay Webhook]: Rejected invalid or forged webhook signature.');
-      return res.status(400).json({ success: false, error: 'Invalid Razorpay webhook signature' });
-    }
-
-    const event = req.body?.event;
-    const payload = req.body?.payload;
-    const bodyHash = crypto.createHash('sha256').update(String(rawBody)).digest('hex').slice(0, 24);
-    const eventId =
-      (req.headers['x-razorpay-event-id'] as string) ||
-      (req.body?.id as string) ||
-      `rzp_${event || 'unknown'}_${bodyHash}`;
-
-    // Database-backed strict idempotency check
-    const isNew = await db.webhookEvents.recordIfNew(eventId, event || 'unknown', eventId, req.body);
-    if (!isNew) {
-      console.log(`[Razorpay Webhook Idempotency]: Event ${eventId} already recorded in DB. Skipping.`);
-      return res.json({ status: 'ok', message: 'Event already processed' });
-    }
-    processedWebhookEvents.add(eventId);
-
-    console.log(`[Razorpay Webhook Ingested]: Event ${event || 'unknown'}`);
-
-    const resolveWebhookUserAndSub = async (subscription: any, payment?: any) => {
-      const subId = subscription?.id ? String(subscription.id) : '';
-      const notesWsId = String(subscription?.notes?.workspaceId || subscription?.notes?.workspace_id || '').trim();
-      const notesEmail = String(subscription?.notes?.customerEmail || subscription?.notes?.customer_email || '').toLowerCase().trim();
-      const payEmail = payment?.email ? String(payment.email).toLowerCase() : '';
-
-      let user = usersDatabase.find(u =>
-        (subId && u.razorpay_subscription_id === subId) ||
-        (notesEmail && u.email.toLowerCase() === notesEmail) ||
-        (payEmail && u.email.toLowerCase() === payEmail) ||
-        (notesWsId && u.workspace_id === notesWsId)
-      );
-      if (!user) {
-        const dbUser =
-          (subId ? await db.users.getBySubscriptionId(subId).catch(() => null) : null) ||
-          (notesEmail ? await db.users.getByEmail(notesEmail).catch(() => null) : null) ||
-          (payEmail ? await db.users.getByEmail(payEmail).catch(() => null) : null) ||
-          (notesWsId ? await db.users.getByWorkspace(notesWsId).catch(() => null) : null);
-        if (dbUser) {
-          user = dbUser as unknown as DbUser;
-          if (!usersDatabase.some(u => u.id === user!.id)) {
-            usersDatabase.push(user);
-          }
-        }
-      }
-
-      let subRec = subscriptionsDatabase.find(s =>
-        (subId && s.razorpay_subscription_id === subId) ||
-        (user?.workspace_id && s.workspace_id === user.workspace_id) ||
-        (notesWsId && s.workspace_id === notesWsId)
-      );
-      if (!subRec) {
-        const dbSub =
-          (subId ? await db.subscriptions.getBySubscriptionId(subId).catch(() => null) : null) ||
-          (user?.workspace_id ? await db.subscriptions.getByWorkspace(user.workspace_id).catch(() => null) : null) ||
-          (notesWsId ? await db.subscriptions.getByWorkspace(notesWsId).catch(() => null) : null);
-        if (dbSub) {
-          subRec = dbSub as unknown as DbSubscription;
-          const wsIdx = subscriptionsDatabase.findIndex(s => s.workspace_id === subRec!.workspace_id);
-          if (wsIdx >= 0) subscriptionsDatabase[wsIdx] = subRec;
-          else subscriptionsDatabase.push(subRec);
-        }
-      }
-
-      if (!user && subRec?.workspace_id) {
-        const dbOwner = await db.users.getByWorkspace(subRec.workspace_id).catch(() => null);
-        if (dbOwner) {
-          user = dbOwner as unknown as DbUser;
-          if (!usersDatabase.some(u => u.id === user!.id)) {
-            usersDatabase.push(user);
-          }
-        }
-      }
-
-      return { user, subRec };
-    };
-
-    if (event === 'subscription.authenticated') {
-      const subscription = payload?.subscription?.entity;
-      const payment = payload?.payment?.entity;
-      console.log(`[Razorpay Subscription Authenticated]: ID ${subscription?.id}`);
-      const { user, subRec } = await resolveWebhookUserAndSub(subscription, payment);
-      const nowIso = new Date().toISOString();
-      const nextBillingIso = subscription?.charge_at || subscription?.start_at
-        ? new Date(Number(subscription.charge_at || subscription.start_at) * 1000).toISOString()
-        : subRec?.next_billing_at || subRec?.trial_ends_at || new Date(Date.now() + 14 * 86400000).toISOString();
-      const tokenId = subscription?.token_id || payment?.token_id;
-      const mandateId = subscription?.mandate_id || subscription?.notes?.mandate_id;
-
-      if (subRec) {
-        if (subRec.status !== 'active') subRec.status = 'trialing';
-        subRec.autopay_status = 'authenticated';
-        subRec.payment_verification_status = 'verified';
-        if (subscription?.id) subRec.razorpay_subscription_id = String(subscription.id);
-        if (tokenId) subRec.razorpay_token_id = String(tokenId);
-        if (mandateId) subRec.razorpay_mandate_id = String(mandateId);
-        if (payment?.method) subRec.payment_method_type = String(payment.method);
-        subRec.next_billing_at = nextBillingIso;
-        subRec.mandate_authorized_at = nowIso;
-        subRec.mandate_failure_reason = undefined;
-        subRec.updated_at = nowIso;
-        await db.subscriptions.upsert(subRec as any);
-      }
-
-      if (user) {
-        if (user.billing_status !== 'active') user.billing_status = 'trialing';
-        user.autopay_status = 'authenticated';
-        user.payment_status = 'paid';
-        if (subscription?.id) user.razorpay_subscription_id = String(subscription.id);
-        if (!user.trial_end_date) user.trial_end_date = nextBillingIso;
-        user.updated_at = nowIso;
-        await db.users.upsert(user as any);
-
-        await syncSubscriptionToFirestore({
-          userId: user.id,
-          workspaceId: user.workspace_id || subRec?.workspace_id,
-          tier: subRec?.tier || user.selected_plan || 'growth',
-          billingCycle: subRec?.billing_cycle || 'monthly',
-          status: user.billing_status as any,
-          razorpaySubscriptionId: subscription?.id,
-          currentPeriodEnd: nextBillingIso
-        });
-      }
-    } else if (event === 'subscription.activated') {
-      const subscription = payload?.subscription?.entity;
-      console.log(`[Razorpay Subscription Activated]: ID ${subscription?.id}`);
-      const { user, subRec } = await resolveWebhookUserAndSub(subscription);
-      const nowIso = new Date().toISOString();
-      const cycleDays = subRec?.billing_cycle === 'annual' ? 365 : 30;
-      const periodEndIso = subscription?.current_end
-        ? new Date(Number(subscription.current_end) * 1000).toISOString()
-        : new Date(Date.now() + cycleDays * 86400000).toISOString();
-
-      if (subRec) {
-        subRec.status = 'active';
-        subRec.autopay_status = 'active';
-        subRec.payment_verification_status = 'verified';
-        if (subscription?.id) subRec.razorpay_subscription_id = subscription.id;
-        if (subscription?.token_id) subRec.razorpay_token_id = String(subscription.token_id);
-        if (subscription?.mandate_id) subRec.razorpay_mandate_id = String(subscription.mandate_id);
-        subRec.next_billing_at = periodEndIso;
-        subRec.mandate_authorized_at = subRec.mandate_authorized_at || nowIso;
-        subRec.mandate_failure_reason = undefined;
-        subRec.updated_at = nowIso;
-        await db.subscriptions.upsert(subRec as any);
-      }
-      if (user) {
-        user.billing_status = 'active';
-        user.autopay_status = 'active';
-        user.payment_status = 'paid';
-        if (subscription?.id) user.razorpay_subscription_id = subscription.id;
-        user.subscription_start_date = nowIso;
-        user.current_period_end = periodEndIso;
-        user.updated_at = nowIso;
-        await db.users.upsert(user as any);
-        console.log(`[Razorpay Webhook]: User ${user.id} subscription marked active.`);
-
-        await syncSubscriptionToFirestore({
-          userId: user.id,
-          workspaceId: user.workspace_id || subRec?.workspace_id,
-          tier: subRec?.tier || user.selected_plan || 'growth',
-          billingCycle: subRec?.billing_cycle || 'monthly',
-          status: 'active',
-          razorpaySubscriptionId: subscription?.id,
-          currentPeriodEnd: user.current_period_end
-        });
-      }
-    } else if (event === 'subscription.charged') {
-      const subscription = payload?.subscription?.entity;
-      const payment = payload?.payment?.entity;
-      console.log(`[Razorpay Subscription Charged]: ID ${subscription?.id}, payment ${payment?.id}`);
-
-      const { user, subRec } = await resolveWebhookUserAndSub(subscription, payment);
-      const nowIso = new Date().toISOString();
-      const nextPeriodIso = subscription?.current_end
-        ? new Date(Number(subscription.current_end) * 1000).toISOString()
-        : new Date(Date.now() + ((subRec?.billing_cycle === 'annual' ? 365 : 30) * 86400000)).toISOString();
-
-      if (subRec) {
-        subRec.status = 'active';
-        subRec.autopay_status = 'active';
-        subRec.payment_verification_status = 'verified';
-        if (subscription?.id) subRec.razorpay_subscription_id = subscription.id;
-        if (subscription?.token_id || payment?.token_id) subRec.razorpay_token_id = String(subscription?.token_id || payment?.token_id);
-        if (subscription?.mandate_id) subRec.razorpay_mandate_id = String(subscription.mandate_id);
-        if (payment?.method) subRec.payment_method_type = String(payment.method);
-        subRec.next_billing_at = nextPeriodIso;
-        subRec.mandate_authorized_at = subRec.mandate_authorized_at || nowIso;
-        subRec.mandate_failure_reason = undefined;
-        subRec.updated_at = nowIso;
-        await db.subscriptions.upsert(subRec as any);
-      }
-
-      if (user) {
-        user.billing_status = 'active';
-        user.autopay_status = 'active';
-        user.payment_status = 'paid';
-        if (subscription?.id) user.razorpay_subscription_id = subscription.id;
-        user.current_period_end = nextPeriodIso;
-        user.updated_at = nowIso;
-        await db.users.upsert(user as any);
-
-        await syncSubscriptionToFirestore({
-          userId: user.id,
-          workspaceId: user.workspace_id || subRec?.workspace_id,
-          tier: subRec?.tier || user.selected_plan || 'growth',
-          billingCycle: subRec?.billing_cycle || 'monthly',
-          status: 'active',
-          razorpaySubscriptionId: subscription?.id,
-          currentPeriodEnd: user.current_period_end
-        });
-      }
-
-      if (payment?.id) {
-        const paymentCurrency = (payment.currency || 'USD').toUpperCase();
-        const amountCents = Number(payment.amount) || 0;
-        const fallbackAmountUsd = subRec
-          ? resolveAgreedWorkspacePriceUsd(subRec.workspace_id, subRec.billing_cycle)
-          : (Number(subscription?.notes?.amountUsd) || user?.plan_price || getExpectedPlanAmount(user?.selected_plan || 'growth', 'monthly', user?.plan_edition || 'standard').amountUsd);
-        const amountUsd = paymentCurrency === 'USD' ? amountCents / 100 : (Number(subscription?.notes?.amountUsd) || fallbackAmountUsd);
-        const fee = payment.fee ? Number(payment.fee) / 100 : undefined;
-        const tax = payment.tax ? Number(payment.tax) / 100 : undefined;
-        const convertedInr = payment.base_amount ? Number(payment.base_amount) / 100 : undefined;
-        const settlementStatus = payment.status === 'captured' ? 'settled' : 'pending';
-
-        const paymentLedger: DbSubscriptionPayment = {
-          id: `spay_${payment.id}`,
-          workspace_id: subRec?.workspace_id || user?.workspace_id || 'ws-default',
-          user_id: user?.id,
-          subscription_id: subscription?.id || subRec?.razorpay_subscription_id || 'sub_unknown',
-          razorpay_payment_id: payment.id,
-          currency: paymentCurrency,
-          amount_usd: amountUsd,
-          amount_cents: amountCents,
-          converted_inr_amount: convertedInr,
-          fee,
-          tax,
-          settlement_status: settlementStatus,
-          raw_event: req.body,
-          created_at: nowIso,
-          updated_at: nowIso
-        };
-
-        const existingIdx = subscriptionPaymentsDatabase.findIndex(p => p.razorpay_payment_id === payment.id);
-        if (existingIdx >= 0) {
-          subscriptionPaymentsDatabase[existingIdx] = paymentLedger;
-        } else {
-          subscriptionPaymentsDatabase.unshift(paymentLedger);
-        }
-
-        try {
-          await db.subscriptionPayments.recordPayment(paymentLedger);
-        } catch (dbErr: any) {
-          console.warn('[Razorpay Webhook DB Error]: Failed to save subscription payment ledger:', dbErr.message);
-        }
-      }
-    } else if (event === 'subscription.halted' || event === 'subscription.pending' || event === 'subscription.paused') {
-      const subscription = payload?.subscription?.entity;
-      console.warn(`[Razorpay ${event}]: ID ${subscription?.id}`);
-      const { user, subRec } = await resolveWebhookUserAndSub(subscription);
-      const isPaused = event === 'subscription.paused';
-      const reason = subscription?.error_description || subscription?.notes?.failure_reason || `Subscription ${event}`;
-
-      if (subRec) {
-        subRec.status = isPaused ? 'cancelled' : 'halted';
-        subRec.autopay_status = isPaused ? 'cancelled' : 'failed';
-        if (!isPaused) subRec.mandate_failure_reason = reason;
-        subRec.updated_at = new Date().toISOString();
-        await db.subscriptions.upsert(subRec as any);
-      }
-
-      if (user) {
-        user.billing_status = isPaused ? 'cancelled' : 'past_due';
-        user.autopay_status = isPaused ? 'cancelled' : 'failed';
-        user.updated_at = new Date().toISOString();
-        await db.users.upsert(user as any);
-
-        await syncSubscriptionToFirestore({
-          userId: user.id,
-          workspaceId: user.workspace_id || subRec?.workspace_id,
-          tier: subRec?.tier || user.selected_plan || 'growth',
-          billingCycle: subRec?.billing_cycle || 'monthly',
-          status: user.billing_status,
-          razorpaySubscriptionId: subscription?.id
-        });
-      }
-    } else if (event === 'subscription.cancelled' || event === 'subscription.completed' || event === 'subscription.expired') {
-      const subscription = payload?.subscription?.entity;
-      console.log(`[Razorpay ${event}]: ID ${subscription?.id}`);
-      const { user, subRec } = await resolveWebhookUserAndSub(subscription);
-      const isCancelled = event === 'subscription.cancelled';
-
-      if (subRec) {
-        subRec.status = isCancelled ? 'cancelled' : 'trial_expired';
-        subRec.autopay_status = isCancelled ? 'cancelled' : 'expired';
-        subRec.updated_at = new Date().toISOString();
-        await db.subscriptions.upsert(subRec as any);
-      }
-
-      if (user) {
-        user.billing_status = isCancelled ? 'cancelled' : 'trial_expired';
-        user.autopay_status = isCancelled ? 'cancelled' : 'expired';
-        user.updated_at = new Date().toISOString();
-        await db.users.upsert(user as any);
-
-        await syncSubscriptionToFirestore({
-          userId: user.id,
-          workspaceId: user.workspace_id || subRec?.workspace_id,
-          tier: subRec?.tier || user.selected_plan || 'growth',
-          billingCycle: subRec?.billing_cycle || 'monthly',
-          status: user.billing_status as any,
-          razorpaySubscriptionId: subscription?.id
-        });
-      }
-    } else if (event === 'payment.refunded' || event === 'refund.created' || event === 'refund.processed') {
-      const payment = payload?.payment?.entity;
-      const refund = payload?.refund?.entity;
-      const paymentId = payment?.id || refund?.payment_id;
-      const orderId = payment?.order_id;
-      console.log(`[Razorpay Refund Event ${event}]: Payment ${paymentId || 'unknown'}`);
-
-      let ledgerRec = subscriptionPaymentsDatabase.find(p => p.razorpay_payment_id === paymentId);
-      if (!ledgerRec && paymentId) {
-        const dbLedger = await db.subscriptionPayments.getByPaymentId(String(paymentId)).catch(() => null);
-        if (dbLedger) {
-          ledgerRec = dbLedger;
-          subscriptionPaymentsDatabase.unshift(dbLedger);
-        }
-      }
-      if (ledgerRec) {
-        ledgerRec.settlement_status = 'failed';
-        ledgerRec.updated_at = new Date().toISOString();
-        await db.subscriptionPayments.recordPayment(ledgerRec).catch(() => {});
-      }
-
-      let subRec = subscriptionsDatabase.find(
-        s =>
-          (paymentId && s.razorpay_verification_payment_id === paymentId) ||
-          (orderId && s.razorpay_verification_order_id === orderId) ||
-          (ledgerRec && s.workspace_id === ledgerRec.workspace_id)
-      );
-      if (!subRec && ledgerRec?.workspace_id) {
-        const dbSub = await db.subscriptions.getByWorkspace(ledgerRec.workspace_id).catch(() => null);
-        if (dbSub) {
-          subRec = dbSub as unknown as DbSubscription;
-          subscriptionsDatabase.push(subRec);
-        }
-      }
-      if (subRec) {
-        subRec.status = 'cancelled';
-        subRec.autopay_status = 'cancelled';
-        subRec.updated_at = new Date().toISOString();
-        await db.subscriptions.upsert(subRec as any).catch(() => {});
-
-        let ownerUser = usersDatabase.find(u => u.workspace_id === subRec!.workspace_id);
-        if (!ownerUser) {
-          const dbOwner = await db.users.getByWorkspace(subRec.workspace_id).catch(() => null);
-          if (dbOwner) {
-            ownerUser = dbOwner as unknown as DbUser;
-            usersDatabase.push(ownerUser);
-          }
-        }
-        if (ownerUser) {
-          ownerUser.billing_status = 'cancelled';
-          ownerUser.autopay_status = 'cancelled';
-          ownerUser.payment_status = 'failed';
-          ownerUser.updated_at = new Date().toISOString();
-          await db.users.upsert(ownerUser as any).catch(() => {});
-          await syncSubscriptionToFirestore({
-            userId: ownerUser.id,
-            workspaceId: subRec.workspace_id,
-            tier: subRec.tier,
-            billingCycle: subRec.billing_cycle,
-            status: 'cancelled',
-            razorpaySubscriptionId: subRec.razorpay_subscription_id
-          }).catch(() => {});
-        }
-      }
-    } else if (event === 'payment.captured' || event === 'order.paid') {
-      const payment = payload?.payment?.entity;
-      const orderId = payment?.order_id || payload?.order?.entity?.id;
-      const subId = payment?.subscription_id || payload?.subscription?.entity?.id;
-      console.log(`[Razorpay ${event}]: Payment ${payment?.id || 'none'}, Order ${orderId || 'none'}, Sub ${subId || 'none'}`);
-
-      if (orderId || subId) {
-        let verification = trialVerificationsDatabase.find(
-          v => (orderId && v.razorpay_order_id === orderId) || (subId && v.razorpay_subscription_id === subId)
-        );
-        if (!verification) {
-          const dbTv =
-            (orderId ? await db.trialVerifications.getByOrderId(String(orderId)).catch(() => null) : null) ||
-            (subId ? await db.trialVerifications.getBySubscriptionId(String(subId)).catch(() => null) : null);
-          if (dbTv) {
-            verification = {
-              ...(dbTv as any),
-              amount_paise: Number((dbTv as any).amount_paise || 100),
-              amount_cents: Number((dbTv as any).amount_cents || (dbTv as any).amount_paise || 100)
-            };
-            trialVerificationsDatabase.push(verification);
-          }
-        }
-        if (verification && verification.status !== 'verified') {
-          const nowIso = new Date().toISOString();
-          const trialEndsAt = new Date(Date.now() + 14 * 86400000).toISOString();
-          const verifiedEdition: PlanEdition = normalizePlanEdition(verification.plan_edition, 'standard');
-          const isMandateFlow = Boolean(verification.razorpay_subscription_id || subId);
-
-          verification.status = 'verified';
-          verification.payment_id = payment?.id || verification.payment_id || `pay_wh_${Date.now()}`;
-          verification.payment_method_type = payment?.method || verification.payment_method_type;
-          verification.verified_at = nowIso;
-          verification.updated_at = nowIso;
-          // NOTE: A captured $1 payment does NOT prove Autopay mandate authorization unless subscription.authenticated/activated fired
-          if (!verification.autopay_status && isMandateFlow) {
-            verification.autopay_status = 'pending';
-          }
-
-          const subIndex = subscriptionsDatabase.findIndex(s => s.workspace_id === verification!.workspace_id);
-          const prevSub = subIndex >= 0 ? subscriptionsDatabase[subIndex] : undefined;
-          const preservedAutopay: AutopayStatus =
-            prevSub?.autopay_status === 'active' || prevSub?.autopay_status === 'authenticated'
-              ? prevSub.autopay_status
-              : isMandateFlow
-              ? 'pending'
-              : 'not_established';
-
-          const updatedSub: DbSubscription = {
-            ...(prevSub || {}),
-            id: prevSub?.id || `sub_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
-            workspace_id: verification.workspace_id,
-            user_id: verification.user_id,
-            email: verification.email,
-            tier: verification.tier,
-            plan_edition: verifiedEdition,
-            billing_cycle: verification.billing_cycle,
-            billing_plan_id: verification.billing_plan_id,
-            razorpay_plan_id: verification.razorpay_plan_id,
-            razorpay_subscription_id: prevSub?.razorpay_subscription_id || verification.razorpay_subscription_id || subId,
-            status: 'trialing',
-            autopay_status: preservedAutopay,
-            payment_method_type: payment?.method || prevSub?.payment_method_type,
-            billing_frequency: verification.billing_cycle,
-            next_billing_at: prevSub?.next_billing_at || prevSub?.trial_ends_at || trialEndsAt,
-            trial_started_at: prevSub?.trial_started_at || nowIso,
-            trial_ends_at: prevSub?.trial_ends_at || trialEndsAt,
-            payment_verification_status: 'verified',
-            razorpay_verification_order_id: orderId || prevSub?.razorpay_verification_order_id,
-            razorpay_verification_payment_id: verification.payment_id,
-            created_at: prevSub?.created_at || nowIso,
-            updated_at: nowIso
-          };
-          if (subIndex >= 0) {
-            subscriptionsDatabase[subIndex] = updatedSub;
-          } else {
-            subscriptionsDatabase.push(updatedSub);
-          }
-
-          let matchedUser = usersDatabase.find(
-            u => u.id === verification!.user_id || u.email.toLowerCase() === verification!.email.toLowerCase()
-          );
-          if (!matchedUser) {
-            const dbUser =
-              (await db.users.getById(verification.user_id).catch(() => null)) ||
-              (await db.users.getByEmail(verification.email).catch(() => null));
-            if (dbUser) {
-              matchedUser = dbUser as unknown as DbUser;
-              usersDatabase.push(matchedUser);
-            }
-          }
-          if (matchedUser) {
-            matchedUser.selected_plan = verification.tier;
-            matchedUser.plan_edition = verifiedEdition;
-            matchedUser.billing_status = 'trialing';
-            matchedUser.autopay_status = preservedAutopay;
-            matchedUser.trial_start_date = matchedUser.trial_start_date || nowIso;
-            matchedUser.trial_end_date = matchedUser.trial_end_date || trialEndsAt;
-            matchedUser.payment_status = 'paid';
-            matchedUser.updated_at = nowIso;
-            await db.users.upsert(matchedUser as any);
-          }
-
-          await db.trialVerifications.upsert(verification as any);
-          await db.subscriptions.upsert(updatedSub as any);
-
-          await syncSubscriptionToFirestore({
-            userId: matchedUser?.id || verification.user_id,
-            workspaceId: verification.workspace_id,
-            tier: verification.tier,
-            billingCycle: verification.billing_cycle,
-            status: 'trialing',
-            razorpaySubscriptionId: updatedSub.razorpay_subscription_id,
-            currentPeriodEnd: updatedSub.trial_ends_at
-          });
-
-          console.log(`[Webhook Trial Activation]: Recorded $1 payment capture for workspace ${verification.workspace_id} via webhook ${event} (autopay_status=${preservedAutopay}).`);
-        } else if (!verification && orderId) {
-          // Handle one-time plan checkout orders (e.g., annual or one-time upgrade)
-          const storedOrder = await db.razorpayOrders.getByOrderId(String(orderId)).catch(() => null);
-          if (storedOrder && storedOrder.status !== 'paid') {
-            const nowIso = new Date().toISOString();
-            const orderMeta = storedOrder.metadata_json || {};
-            const selectedEdition = normalizePlanEdition(
-              orderMeta.planEdition ?? orderMeta.plan_edition ?? (orderMeta.isFounding === true ? 'founding' : undefined),
-              'standard'
-            );
-            const expected = getExpectedPlanAmount(
-              orderMeta.tier || 'growth',
-              orderMeta.billingCycle === 'annual' ? 'annual' : 'monthly',
-              selectedEdition
-            );
-            const authoritativePlan = getAuthoritativeBillingPlan(expected.tier, expected.billingCycle, selectedEdition);
-            const periodEndIso = new Date(Date.now() + (expected.billingCycle === 'annual' ? 365 : 30) * 86400000).toISOString();
-
-            storedOrder.status = 'paid';
-            storedOrder.metadata_json = { ...orderMeta, planEdition: selectedEdition, payment_id: payment?.id || null, verified_at: nowIso };
-            storedOrder.updated_at = nowIso;
-            await db.razorpayOrders.upsert(storedOrder).catch(() => {});
-
-            let orderUser = usersDatabase.find(
-              u => u.id === storedOrder.user_id || u.workspace_id === storedOrder.workspace_id
-            );
-            if (!orderUser) {
-              const dbUser =
-                (await db.users.getById(storedOrder.user_id).catch(() => null)) ||
-                (await db.users.getByWorkspace(storedOrder.workspace_id).catch(() => null));
-              if (dbUser) {
-                orderUser = dbUser as unknown as DbUser;
-                usersDatabase.push(orderUser);
-              }
-            }
-            if (orderUser) {
-              orderUser.billing_status = 'active';
-              orderUser.payment_status = 'paid';
-              orderUser.selected_plan = expected.tier;
-              orderUser.plan_edition = selectedEdition;
-              orderUser.plan_price = expected.amountUsd;
-              orderUser.subscription_start_date = nowIso;
-              orderUser.current_period_end = periodEndIso;
-              orderUser.updated_at = nowIso;
-              await db.users.upsert(orderUser as any).catch(() => {});
-            }
-
-            const subIndex = subscriptionsDatabase.findIndex(s => s.workspace_id === storedOrder.workspace_id);
-            const updatedSub: DbSubscription = {
-              id: subIndex >= 0 ? subscriptionsDatabase[subIndex].id : `sub_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
-              workspace_id: storedOrder.workspace_id,
-              user_id: storedOrder.user_id,
-              email: orderUser?.email?.toLowerCase() || 'billing@churnveda.app',
-              tier: expected.tier,
-              plan_edition: selectedEdition,
-              billing_cycle: expected.billingCycle,
-              billing_plan_id: authoritativePlan?.id || `plan_tier_${expected.tier}_${expected.billingCycle}`,
-              razorpay_plan_id: authoritativePlan?.razorpay_plan_id || '',
-              status: 'active',
-              payment_verification_status: 'verified',
-              razorpay_verification_order_id: orderId,
-              razorpay_verification_payment_id: payment?.id || undefined,
-              created_at: subIndex >= 0 ? subscriptionsDatabase[subIndex].created_at : nowIso,
-              updated_at: nowIso
-            };
-            if (subIndex >= 0) subscriptionsDatabase[subIndex] = updatedSub;
-            else subscriptionsDatabase.push(updatedSub);
-            await db.subscriptions.upsert(updatedSub as any).catch(() => {});
-
-            if (payment?.id) {
-              const ledgerPayment: DbSubscriptionPayment = {
-                id: `spay_${payment.id}`,
-                workspace_id: storedOrder.workspace_id,
-                user_id: storedOrder.user_id,
-                subscription_id: updatedSub.id,
-                razorpay_payment_id: payment.id,
-                currency: storedOrder.currency || 'INR',
-                amount_usd: expected.amountUsd,
-                amount_cents: expected.amountCents,
-                converted_inr_amount: Math.round(storedOrder.amount_paise / 100),
-                settlement_status: 'settled',
-                raw_event: req.body,
-                created_at: nowIso,
-                updated_at: nowIso
-              };
-              const existingIdx = subscriptionPaymentsDatabase.findIndex(p => p.razorpay_payment_id === payment.id);
-              if (existingIdx >= 0) subscriptionPaymentsDatabase[existingIdx] = ledgerPayment;
-              else subscriptionPaymentsDatabase.unshift(ledgerPayment);
-              await db.subscriptionPayments.recordPayment(ledgerPayment).catch(() => {});
-            }
-
-            await syncSubscriptionToFirestore({
-              userId: orderUser?.id || storedOrder.user_id,
-              workspaceId: storedOrder.workspace_id,
-              tier: expected.tier,
-              billingCycle: expected.billingCycle,
-              status: 'active',
-              currentPeriodEnd: periodEndIso,
-              amountUsd: expected.amountUsd
-            }).catch(() => {});
-          }
-        }
-      }
-    } else if (event === 'subscription.failed') {
-      const subscription = payload?.subscription?.entity;
-      console.warn(`[Razorpay Subscription Failed]: ID ${subscription?.id}`);
-      const { user, subRec } = await resolveWebhookUserAndSub(subscription);
-      const failureReason = subscription?.error_description || subscription?.notes?.failure_reason || 'Subscription mandate failed';
-      if (subRec) {
-        subRec.status = 'halted';
-        subRec.autopay_status = 'failed';
-        subRec.mandate_failure_reason = failureReason;
-        subRec.updated_at = new Date().toISOString();
-        await db.subscriptions.upsert(subRec as any);
-      }
-      if (user) {
-        user.billing_status = 'past_due';
-        user.autopay_status = 'failed';
-        user.updated_at = new Date().toISOString();
-        await db.users.upsert(user as any);
-
-        await syncSubscriptionToFirestore({
-          userId: user.id,
-          workspaceId: user.workspace_id || subRec?.workspace_id,
-          tier: subRec?.tier || user.selected_plan || 'growth',
-          billingCycle: subRec?.billing_cycle || 'monthly',
-          status: 'past_due',
-          razorpaySubscriptionId: subscription?.id
-        });
-      }
-    } else if (event === 'payment.failed') {
-      const payment = payload?.payment?.entity;
-      const subscription = payload?.subscription?.entity;
-      const failureReason = payment?.error_description || payment?.error_reason || 'Payment or Autopay mandate authorization failed';
-      console.warn(`[Razorpay Payment Failed]: ${payment?.id}, reason: ${failureReason}`);
-
-      const subHint = subscription || (payment?.subscription_id ? { id: payment.subscription_id, notes: payment?.notes } : { notes: payment?.notes });
-      const { user, subRec } = await resolveWebhookUserAndSub(subHint, payment);
-      const nowIso = new Date().toISOString();
-
-      if (subRec) {
-        subRec.autopay_status = 'failed';
-        subRec.mandate_failure_reason = String(failureReason);
-        if (subRec.status === 'active') subRec.status = 'halted';
-        subRec.updated_at = nowIso;
-        await db.subscriptions.upsert(subRec as any).catch(() => {});
-      }
-      if (user) {
-        user.autopay_status = 'failed';
-        if (user.billing_status === 'active') user.billing_status = 'past_due';
-        user.updated_at = nowIso;
-        await db.users.upsert(user as any).catch(() => {});
-
-        await syncSubscriptionToFirestore({
-          userId: user.id,
-          workspaceId: user.workspace_id || subRec?.workspace_id,
-          tier: subRec?.tier || user.selected_plan || 'growth',
-          billingCycle: subRec?.billing_cycle || 'monthly',
-          status: (user.billing_status || 'past_due') as any,
-          razorpaySubscriptionId: subRec?.razorpay_subscription_id
-        }).catch(() => {});
-      }
-
-      const email = payment?.email?.toLowerCase();
-      if (email) {
-        const match = customersDatabase.find(c => c.email.toLowerCase() === email);
-        if (match) {
-          match.paymentStatus = 'Failed';
-          match.riskScore = Math.min(100, match.riskScore + 25);
-          match.riskCategory = getCategory(match.riskScore);
-        }
-      }
-    }
-
-    res.json({ status: 'ok', received: true });
-  } catch (err: any) {
-    console.error('[Razorpay Webhook Error]:', err);
-    res.status(500).json({ status: 'error', error: err?.message || 'Webhook error' });
-  }
-});
-
-// ----------------------------------------------------
 // 17. SUPABASE REST DATABASE INTEGRATION
 // Internal database inspection endpoints disabled in customer-facing API
 app.all([
@@ -11812,7 +9631,6 @@ app.get('/api/admin/overview', requirePlatformAdmin, async (req, res) => {
     const dbStatus = getDatabaseStatusInfo();
     const storageSnapshot = getStorageStatusSnapshot();
     const schedulerStatus = getSchedulerStatus(workspaceId);
-    const razorpayConfigured = Boolean(RAZORPAY_KEY_ID && RAZORPAY_KEY_SECRET);
     const whatsappConfigured = Boolean(
       WHATSAPP_ACCESS_TOKEN && WHATSAPP_PHONE_NUMBER_ID && WHATSAPP_BUSINESS_ACCOUNT_ID
     );
@@ -11862,15 +9680,6 @@ app.get('/api/admin/overview', requirePlatformAdmin, async (req, res) => {
           engine: dbStatus.engine,
           target: dbStatus.target,
           connected: dbStatus.initialized
-        },
-        razorpay: {
-          configured: razorpayConfigured,
-          mode: razorpayConfigured
-            ? RAZORPAY_KEY_ID.startsWith('rzp_test_')
-              ? 'test'
-              : 'live'
-            : 'unconfigured',
-          internationalEnabled: process.env.RAZORPAY_INTERNATIONAL_ENABLED === 'true'
         },
         firebaseAdmin: {
           configured: firebaseIamReady,
@@ -13018,7 +10827,7 @@ app.post('/api/messages/send', requireAuth, messagingLimiter, async (req, res) =
         }
 
         const emailSubject = subject || `Checking in regarding your ${customerName || 'workspace'} account`;
-        const siteBase = (process.env.APP_URL || process.env.VITE_SITE_URL || 'https://churnveda.com').trim().replace(/\/+$/, '');
+        const siteBase = resolveCanonicalSiteUrl();
         const unsubscribeUrl = `${siteBase}/api/communications/unsubscribe?email=${encodeURIComponent(recipientEmailClean)}`;
         const postalAddress = (process.env.POSTAL_ADDRESS || 'Churnveda Support · Business Postal Address').trim();
         const textWithFooter = String(content).includes('/unsubscribe')
@@ -13742,10 +11551,60 @@ async function startServer() {
   // Bind HTTP port immediately so pre-warming/health probes succeed without waiting for remote DB/Vite warm-up
   startListening();
 
-  // Run database initialization/sync concurrently with Vite/static middleware setup
+  // Mount static production assets & SPA fallback immediately so frontend paints independently of remote DB boot
+  const distPath = path.join(process.cwd(), 'dist');
+  const distIndexPath = path.join(distPath, 'index.html');
+  const shouldUseViteDev = process.env.NODE_ENV !== 'production' || !fs.existsSync(distIndexPath);
+
+  const serveProdStaticAndSpa = () => {
+    try {
+      cachedDistIndexHtml = fs.readFileSync(distIndexPath, 'utf8');
+    } catch {
+      cachedDistIndexHtml = null;
+    }
+    // Never expose compiled backend bundles or source maps from dist/
+    app.use((req, res, next) => {
+      const p = req.path.toLowerCase();
+      if (p.endsWith('.cjs') || p.endsWith('.map') || p === '/server' || p === '/migrate') {
+        return res.status(404).type('text/plain').send('Not Found');
+      }
+      next();
+    });
+    app.use(
+      express.static(distPath, {
+        index: false,
+        maxAge: '7d',
+        setHeaders: (res, filePath) => {
+          if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        }
+      })
+    );
+    app.get('*', (req, res) => {
+      try {
+        const rawHtml = cachedDistIndexHtml ?? fs.readFileSync(distIndexPath, 'utf8');
+        if (!cachedDistIndexHtml) cachedDistIndexHtml = rawHtml;
+        const html = injectSeoAndAnalytics(rawHtml, req);
+        res.setHeader('Cache-Control', 'no-cache');
+        res.type('text/html').send(html);
+      } catch {
+        res.sendFile(distIndexPath);
+      }
+    });
+  };
+
+  if (!shouldUseViteDev) {
+    serveProdStaticAndSpa();
+  }
+
+  // Run database initialization/sync concurrently with Vite dev middleware setup
   try {
     await Promise.all([
       syncDatabaseOnBoot().catch((err: any) => {
+        dbBootError = String(err?.message || 'Database initialization failed').slice(0, 200);
         if (isStagingRuntime()) {
           console.error('[NoChurn Database] Fatal staging boot database error:', err?.message || err);
           process.exit(1);
@@ -13753,85 +11612,44 @@ async function startServer() {
         console.warn('[NoChurn Database] Boot sync warning:', err?.message || err);
       }),
       (async () => {
-        const distPath = path.join(process.cwd(), 'dist');
-        const distIndexPath = path.join(distPath, 'index.html');
-        const shouldUseViteDev = process.env.NODE_ENV !== 'production' || !fs.existsSync(distIndexPath);
-
-        const serveProdStaticAndSpa = () => {
-          // Never expose compiled backend bundles or source maps from dist/
-          app.use((req, res, next) => {
-            const p = req.path.toLowerCase();
-            if (p.endsWith('.cjs') || p.endsWith('.map') || p === '/server' || p === '/migrate') {
-              return res.status(404).type('text/plain').send('Not Found');
-            }
-            next();
+        if (!shouldUseViteDev) return;
+        try {
+          const vite = await createViteServer({
+            server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+            appType: 'spa'
           });
-          app.use(
-            express.static(distPath, {
-              index: false,
-              maxAge: '7d',
-              setHeaders: (res, filePath) => {
-                if (filePath.includes(`${path.sep}assets${path.sep}`)) {
-                  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-                } else if (filePath.endsWith('.html')) {
-                  res.setHeader('Cache-Control', 'no-cache');
-                }
-              }
-            })
-          );
-          app.get('*', (req, res) => {
+          viteServer = vite;
+
+          // Serve static public assets explicitly before SPA fallback (ensures /og-image.jpg always serves image/jpeg for WhatsApp previews)
+          app.use(express.static(path.join(process.cwd(), 'public'), { index: false, maxAge: '7d' }));
+
+          // Inject dynamic absolute OpenGraph/Twitter/GA4 tags for page requests in dev/preview too
+          app.get('*', async (req, res, next) => {
+            if (
+              req.path.startsWith('/api/') ||
+              req.path.startsWith('/@') ||
+              req.path.startsWith('/src/') ||
+              req.path.startsWith('/node_modules/') ||
+              path.extname(req.path) !== ''
+            ) {
+              return next();
+            }
             try {
-              const rawHtml = fs.readFileSync(distIndexPath, 'utf8');
-              const html = injectSeoAndAnalytics(rawHtml, req);
-              res.setHeader('Cache-Control', 'no-cache');
-              res.type('text/html').send(html);
+              const rawTemplate = fs.readFileSync(path.join(process.cwd(), 'index.html'), 'utf8');
+              const transformed = await vite.transformIndexHtml(req.originalUrl, rawTemplate);
+              const finalHtml = injectSeoAndAnalytics(transformed, req);
+              res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').send(finalHtml);
             } catch {
-              res.sendFile(distIndexPath);
+              return next();
             }
           });
-        };
 
-        if (shouldUseViteDev) {
-          try {
-            const vite = await createViteServer({
-              server: { middlewareMode: true, hmr: false, ws: false, watch: null },
-              appType: 'spa'
-            });
-            viteServer = vite;
-
-            // Serve static public assets explicitly before SPA fallback (ensures /og-image.jpg always serves image/jpeg for WhatsApp previews)
-            app.use(express.static(path.join(process.cwd(), 'public'), { index: false, maxAge: '7d' }));
-
-            // Inject dynamic absolute OpenGraph/Twitter/GA4 tags for page requests in dev/preview too
-            app.get('*', async (req, res, next) => {
-              if (
-                req.path.startsWith('/api/') ||
-                req.path.startsWith('/@') ||
-                req.path.startsWith('/src/') ||
-                req.path.startsWith('/node_modules/') ||
-                path.extname(req.path) !== ''
-              ) {
-                return next();
-              }
-              try {
-                const rawTemplate = fs.readFileSync(path.join(process.cwd(), 'index.html'), 'utf8');
-                const transformed = await vite.transformIndexHtml(req.originalUrl, rawTemplate);
-                const finalHtml = injectSeoAndAnalytics(transformed, req);
-                res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').send(finalHtml);
-              } catch {
-                return next();
-              }
-            });
-
-            app.use(vite.middlewares);
-          } catch (viteErr: any) {
-            console.error('[Server] Failed to initialize Vite middleware:', viteErr?.message || viteErr);
-            if (fs.existsSync(distIndexPath)) {
-              serveProdStaticAndSpa();
-            }
+          app.use(vite.middlewares);
+        } catch (viteErr: any) {
+          console.error('[Server] Failed to initialize Vite middleware:', viteErr?.message || viteErr);
+          if (fs.existsSync(distIndexPath)) {
+            serveProdStaticAndSpa();
           }
-        } else {
-          serveProdStaticAndSpa();
         }
       })()
     ]);

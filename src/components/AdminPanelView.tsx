@@ -499,14 +499,6 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       detail: `${overview.health.database.target}`
     },
     {
-      name: 'Razorpay Billing',
-      statusText: overview.health.razorpay.configured
-        ? `Configured (${overview.health.razorpay.mode.toUpperCase()})`
-        : 'Not Configured',
-      ok: overview.health.razorpay.configured,
-      detail: overview.health.razorpay.internationalEnabled ? 'International USD enabled' : 'Standard currency mode'
-    },
-    {
       name: 'Firebase Admin SDK',
       statusText: overview.health.firebaseAdmin.configured ? 'Connected' : 'Awaiting IAM Grant',
       ok: overview.health.firebaseAdmin.configured,
@@ -838,11 +830,11 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
           <div className="bg-white border border-gray-200 rounded-xl overflow-hidden">
             <div className="px-5 py-3 border-b border-gray-200">
-              <h2 className="text-sm font-bold text-gray-900">Razorpay Orders & Mandate Verifications</h2>
+              <h2 className="text-sm font-bold text-gray-900">Historical Orders &amp; Mandate Verifications</h2>
             </div>
             {overview.orders.length === 0 && overview.trialVerifications.length === 0 ? (
               <div className="p-8 text-center text-xs text-gray-500">
-                No Razorpay orders recorded for this workspace yet.
+                No payment orders recorded for this workspace yet.
               </div>
             ) : (
               <div className="overflow-x-auto">

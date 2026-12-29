@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, RefreshCw, RotateCcw } from 'lucide-react';
+import { isDynamicImportError } from '../utils/lazyWithRetry';
 
 interface ErrorBoundaryProps {
   children: React.ReactNode;
@@ -35,6 +36,10 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
   }
 
   private handleReset = () => {
+    if (isDynamicImportError(this.state.error)) {
+      this.handleReload();
+      return;
+    }
     this.setState({
       hasError: false,
       error: null
@@ -56,6 +61,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
     const isPermissionError =
       error?.message?.toLowerCase().includes('permission') ||
       error?.message?.toLowerCase().includes('missing or insufficient permissions');
+    const isChunkError = isDynamicImportError(error);
 
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
@@ -66,11 +72,17 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
             </div>
             <div className="min-w-0 flex-1">
               <h1 className="text-lg font-bold text-slate-900">
-                {isPermissionError ? 'Workspace Access Notice' : 'Something went wrong'}
+                {isPermissionError
+                  ? 'Workspace Access Notice'
+                  : isChunkError
+                  ? 'New Version Available'
+                  : 'Something went wrong'}
               </h1>
               <p className="text-sm text-slate-600 mt-1 leading-relaxed">
                 {isPermissionError
                   ? 'Your account does not have permission to complete this operation. Please verify that you are signed in to the correct workspace.'
+                  : isChunkError
+                  ? 'A view failed to load because the app was updated or restarted. Reload the workspace to fetch the latest version.'
                   : 'An unexpected error interrupted this view. You can retry the view or reload the workspace.'}
               </p>
 

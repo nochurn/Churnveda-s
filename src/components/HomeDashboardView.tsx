@@ -162,7 +162,7 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
           <div className="flex items-center gap-2 font-medium">
             <Info className="w-4 h-4 text-blue-800 shrink-0" />
             <span>
-              <strong>Billing / MRR data not connected yet.</strong> Revenue-at-risk metrics will populate once you connect Stripe, Razorpay, or import MRR values via CSV.
+              <strong>Billing / MRR data not connected yet.</strong> Revenue-at-risk metrics will populate once you connect Stripe or import MRR values via CSV.
             </span>
           </div>
           <button
@@ -269,7 +269,7 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
               {telemetrySummary.hasMrrValues ? formatCurrency(revenueAtRisk) : 'Not connected'}
             </div>
             <p className="text-[11px] text-gray-500 mt-0.5">
-              {telemetrySummary.hasMrrValues ? 'MRR across at-risk accounts' : 'Connect Stripe/Razorpay or CSV MRR'}
+              {telemetrySummary.hasMrrValues ? 'MRR across at-risk accounts' : 'Connect Stripe or CSV MRR'}
             </p>
           </div>
         </div>

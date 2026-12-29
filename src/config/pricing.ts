@@ -74,7 +74,7 @@ export const TRIAL_CONFIG = {
   trialPolicySummary:
     '14-day free trial. No credit card or upfront verification required to create an account or start your trial.',
   paidActivationDisclosure:
-    'Optional $1.00 USD card verification and recurring Autopay authorization apply only when you explicitly activate a paid recurring plan. Churnveda never charges automatically without valid authorization.',
+    'No card charge or payment is required during your 14-day free trial. When ready to subscribe, pay securely via Cashfree Payment Gateway.',
   annualSavingsDisclosure:
     'Annual billing saves ~16% on Standard Starter ($999/yr) & Growth ($1,999/yr) and gives 2 months free on Enterprise ($3,490/yr).'
 } as const;
@@ -108,7 +108,7 @@ export interface FoundingOfferPlan {
 export const FOUNDING_OFFER_CONFIG: Record<'starter' | 'growth' | 'pro', FoundingOfferPlan> = {
   starter: {
     tier: 'starter',
-    eligible: true,
+    eligible: false,
     standardMonthlyPriceUsd: 99,
     foundingMonthlyPriceUsd: 19,
     monthlySavingsUsd: 80,
@@ -129,7 +129,7 @@ export const FOUNDING_OFFER_CONFIG: Record<'starter' | 'growth' | 'pro', Foundin
   },
   growth: {
     tier: 'growth',
-    eligible: true,
+    eligible: false,
     standardMonthlyPriceUsd: 199,
     foundingMonthlyPriceUsd: 59,
     monthlySavingsUsd: 140,
@@ -828,6 +828,8 @@ export interface AuthoritativeBillingPlanRecord {
   checkout_label: string;
   checkout_label_inr: string;
   razorpay_plan_id: string;
+  cashfree_plan_id?: string;
+  cashfree_plan_id_env?: 'sandbox' | 'production';
   is_active: boolean;
   is_founding_offer?: boolean;
   discountDescription: string;

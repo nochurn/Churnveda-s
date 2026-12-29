@@ -62,10 +62,13 @@ describe('Churnveda — Admin Panel Identity Privacy & Owner-Only Access Securit
     let ready = false;
     while (Date.now() < deadline) {
       try {
-        const res = await fetch(`${testBaseUrl}/api/razorpay/config`);
+        const res = await fetch(`${testBaseUrl}/api/health`);
         if (res.ok) {
-          ready = true;
-          break;
+          const health = await res.json().catch(() => null);
+          if (health?.dbReady === true) {
+            ready = true;
+            break;
+          }
         }
       } catch {}
       await new Promise((r) => setTimeout(r, 200));

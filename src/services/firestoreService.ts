@@ -64,6 +64,13 @@ function clampNumber(raw: unknown, min: number, max: number, fallback = 0): numb
   return Math.min(max, Math.max(min, n));
 }
 
+function clampNumberNullable(raw: unknown, min: number, max: number): number | null {
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  return Math.min(max, Math.max(min, n));
+}
+
 function normalizeWorkspacePlan(raw: unknown): 'starter' | 'growth' | 'pro' {
   const lower = String(raw || 'growth').trim().toLowerCase();
   if (lower === 'enterprise') return 'pro';
@@ -192,7 +199,11 @@ const CUSTOMER_ALLOWED_KEYS = [
   'churnReason',
   'rescuePlaybookUsed',
   'mrrProtected',
-  'isDemo'
+  'isDemo',
+  'renewalDaysLeft',
+  'renewalDate',
+  'subscriptionStatus',
+  'isAiAnalyzed'
 ] as const;
 
 const IMPORT_HISTORY_KEYS = [
@@ -578,6 +589,7 @@ function buildCustomerCreatePayload(
   const companyDomain = sanitizeString(customer.companyDomain || customer.company_name || domainFallback, 'company.com', 1, 255);
   const name = sanitizeString(customer.name || customer.company_name, 'Customer Account', 1, 255);
 
+  const riskScore = clampNumber(customer.riskScore ?? customer.risk_score, 0, 100, 0);
   const payload: Record<string, unknown> = {
     id,
     workspaceId,
@@ -588,18 +600,31 @@ function buildCustomerCreatePayload(
     plan: normalizeCustomerPlan(customer.plan),
     mrr: clampNumber(customer.mrr, 0, 10000000, 0),
     ltv: clampNumber(customer.ltv, 0, 100000000, clampNumber(customer.mrr, 0, 10000000, 0) * 12),
-    lastLoginDays: clampNumber(customer.lastLoginDays ?? customer.last_login_days_ago, 0, 36500, 0),
-    openTicketsCount: clampNumber(customer.openTicketsCount ?? customer.open_support_tickets, 0, 10000, 0),
+    lastLoginDays: clampNumberNullable(customer.lastLoginDays ?? customer.last_login_days_ago, 0, 36500),
+    openTicketsCount: clampNumberNullable(customer.openTicketsCount ?? customer.open_support_tickets, 0, 10000),
     paymentStatus: normalizePaymentStatus(customer.paymentStatus || customer.payment_status),
-    usageTrendPercentage: clampNumber(customer.usageTrendPercentage, -100, 10000, 0),
-    emailOpenRate: clampNumber(customer.emailOpenRate, 0, 100, 0),
-    riskScore: clampNumber(customer.riskScore ?? customer.risk_score, 0, 100, 0),
-    riskCategory: sanitizeString(customer.riskCategory || customer.risk_level, 'Low', 1, 32),
+    usageTrendPercentage: clampNumberNullable(customer.usageTrendPercentage, -100, 10000),
+    emailOpenRate: clampNumberNullable(customer.emailOpenRate, 0, 100),
+    riskScore,
+    riskCategory: sanitizeString(customer.riskCategory || customer.risk_level, riskScore > 0 ? 'Medium' : 'Insufficient Data', 1, 32),
     recommendedAction: sanitizeString(customer.recommendedAction || customer.recommended_action, '', 0, 1000),
     status: normalizeCustomerStatus(customer.status),
     createdAt: isFirestoreTimestamp(preservedCreatedAt) ? preservedCreatedAt : serverTimestamp(),
     updatedAt: serverTimestamp()
   };
+
+  if (customer.renewalDaysLeft !== undefined) {
+    payload.renewalDaysLeft = clampNumberNullable(customer.renewalDaysLeft, 0, 36500);
+  }
+  if (typeof customer.renewal_date === 'string' && customer.renewal_date.trim().length > 0) {
+    payload.renewalDate = customer.renewal_date.trim().slice(0, 64);
+  }
+  if (typeof customer.subscriptionStatus === 'string' && customer.subscriptionStatus.trim().length > 0) {
+    payload.subscriptionStatus = customer.subscriptionStatus.trim().slice(0, 32);
+  }
+  if (typeof customer.isAiAnalyzed === 'boolean') {
+    payload.isAiAnalyzed = customer.isAiAnalyzed;
+  }
 
   if (typeof customer.savedNotes === 'string' && customer.savedNotes.trim().length > 0) {
     payload.savedNotes = customer.savedNotes.trim().slice(0, 1000);
@@ -626,6 +651,7 @@ function buildCustomerCreatePayload(
 function buildCustomerTelemetryUpdatePayload(customer: Partial<Customer>): Record<string, unknown> {
   const email = sanitizeEmail(customer.email, 'customer@churnveda.app');
   const domainFallback = email.includes('@') ? email.split('@')[1] : 'company.com';
+  const riskScore = clampNumber(customer.riskScore ?? customer.risk_score, 0, 100, 0);
   return {
     name: sanitizeString(customer.name || customer.company_name, 'Customer Account', 1, 255),
     email,
@@ -633,13 +659,13 @@ function buildCustomerTelemetryUpdatePayload(customer: Partial<Customer>): Recor
     plan: normalizeCustomerPlan(customer.plan),
     mrr: clampNumber(customer.mrr, 0, 10000000, 0),
     ltv: clampNumber(customer.ltv, 0, 100000000, clampNumber(customer.mrr, 0, 10000000, 0) * 12),
-    lastLoginDays: clampNumber(customer.lastLoginDays ?? customer.last_login_days_ago, 0, 36500, 0),
-    openTicketsCount: clampNumber(customer.openTicketsCount ?? customer.open_support_tickets, 0, 10000, 0),
+    lastLoginDays: clampNumberNullable(customer.lastLoginDays ?? customer.last_login_days_ago, 0, 36500),
+    openTicketsCount: clampNumberNullable(customer.openTicketsCount ?? customer.open_support_tickets, 0, 10000),
     paymentStatus: normalizePaymentStatus(customer.paymentStatus || customer.payment_status),
-    usageTrendPercentage: clampNumber(customer.usageTrendPercentage, -100, 10000, 0),
-    emailOpenRate: clampNumber(customer.emailOpenRate, 0, 100, 0),
-    riskScore: clampNumber(customer.riskScore ?? customer.risk_score, 0, 100, 0),
-    riskCategory: sanitizeString(customer.riskCategory || customer.risk_level, 'Low', 1, 32),
+    usageTrendPercentage: clampNumberNullable(customer.usageTrendPercentage, -100, 10000),
+    emailOpenRate: clampNumberNullable(customer.emailOpenRate, 0, 100),
+    riskScore,
+    riskCategory: sanitizeString(customer.riskCategory || customer.risk_level, riskScore > 0 ? 'Medium' : 'Insufficient Data', 1, 32),
     recommendedAction: sanitizeString(customer.recommendedAction || customer.recommended_action, '', 0, 1000),
     status: normalizeCustomerStatus(customer.status),
     isDemo: Boolean(customer.isDemo ?? customer.is_demo_data),
@@ -747,22 +773,25 @@ function mapFirestoreDocToCustomer(docData: Record<string, any>, fallbackId: str
     mrr: clampNumber(docData.mrr, 0, 10000000, 0),
     ltv: clampNumber(docData.ltv, 0, 100000000, 0),
     customerSince: createdAtIso,
-    lastLoginDays: clampNumber(docData.lastLoginDays, 0, 36500, 0),
-    openTicketsCount: clampNumber(docData.openTicketsCount, 0, 10000, 0),
+    lastLoginDays: clampNumberNullable(docData.lastLoginDays ?? docData.last_login_days_ago ?? docData.last_login_days, 0, 36500),
+    openTicketsCount: clampNumberNullable(docData.openTicketsCount ?? docData.open_support_tickets ?? docData.open_tickets_count, 0, 10000),
     paymentStatus: normalizePaymentStatus(docData.paymentStatus),
-    usageTrendPercentage: clampNumber(docData.usageTrendPercentage, -100, 10000, 0),
-    emailOpenRate: clampNumber(docData.emailOpenRate, 0, 100, 0),
+    usageTrendPercentage: clampNumberNullable(docData.usageTrendPercentage ?? docData.usage_drop_percent, -100, 10000),
+    emailOpenRate: clampNumberNullable(docData.emailOpenRate, 0, 100),
+    renewalDaysLeft: clampNumberNullable(docData.renewalDaysLeft ?? docData.contractRenewalDays ?? docData.contract_renewal_days, 0, 36500),
+    renewal_date: typeof docData.renewalDate === 'string' ? docData.renewalDate : (typeof docData.renewal_date === 'string' ? docData.renewal_date : undefined),
+    subscriptionStatus: typeof docData.subscriptionStatus === 'string' ? docData.subscriptionStatus : undefined,
     riskScore,
-    riskCategory: (docData.riskCategory || 'Low') as Customer['riskCategory'],
+    riskCategory: (docData.riskCategory || (riskScore > 0 ? 'Medium' : 'Insufficient Data')) as Customer['riskCategory'],
     topFactors: [],
     churnProbability: {
-      day30: Math.min(99, Math.round(riskScore * 0.8)),
-      day60: Math.min(99, Math.round(riskScore * 0.9)),
+      day30: riskScore > 0 ? Math.min(99, Math.round(riskScore * 0.8)) : 0,
+      day60: riskScore > 0 ? Math.min(99, Math.round(riskScore * 0.9)) : 0,
       day90: riskScore
     },
     recommendedAction: String(docData.recommendedAction || ''),
     lastAnalyzedAt: updatedAtIso,
-    isAiAnalyzed: riskScore > 0,
+    isAiAnalyzed: Boolean(docData.isAiAnalyzed),
     supportTickets: [],
     paymentHistory: [],
     loginHistory: [],

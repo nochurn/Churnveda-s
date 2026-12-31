@@ -44,7 +44,21 @@ import {
   resolveCashfreePlanId,
   isCashfreeCurrencyNotEnabledError,
   markCashfreeCurrencyUnsupported,
-  type CashfreeCurrency
+  parseCashfreeOrderCurrency,
+  verifyCashfreeOrderWorkspaceHash,
+  isValidCashfreeSubscriptionId,
+  buildCashfreeSubscriptionId,
+  verifyCashfreeSubscriptionWorkspaceHash,
+  fetchCashfreePlan,
+  createCashfreeSubscription,
+  fetchCashfreeSubscription,
+  cancelCashfreeSubscription,
+  fetchCashfreeSubscriptionPayments,
+  createCashfreeRefund,
+  resolveTierCycleByCashfreePlanId,
+  CASHFREE_PLAN_AUDIT_METADATA,
+  type CashfreeCurrency,
+  type CashfreePlanKey
 } from './server/cashfree.ts';
 import {
   getValidatedAuthConfig,
@@ -76,6 +90,7 @@ import {
   DbSubscriptionPayment,
   DbEarlyAccessProfile,
   DbCustomerFeedbackItem,
+  DbRetentionMessage,
   EarlyAccessOnboardingStage,
   FeedbackSource,
   FeedbackEvidenceStrength,
@@ -94,10 +109,14 @@ import {
 } from './server/stagingGuard.ts';
 import {
   enqueueApprovedMessage,
+  enqueueApprovedMessageDurable,
   processOutboundQueue,
   getOutboundQueueStatus,
+  getOutboundQueueStatusAsync,
   getQueueItem,
+  getQueueItemAsync,
   listQueueItems,
+  listQueueItemsAsync,
   startOutboundQueueRunner,
   markEmailUnsubscribed,
   markPhoneOptedOut,
@@ -110,6 +129,7 @@ import {
 } from './server/outboundQueue.ts';
 import {
   executeDailyRetentionScan,
+  hasCompletedAutomatedDailyScanToday,
   getSchedulerStatus,
   updateSchedulerSettings,
   getBriefHistory,
@@ -150,7 +170,26 @@ import {
   decryptIntegrationCredentials,
   maskCredentialHint
 } from './server/integrationCrypto.ts';
-import { computeAnalyticsAwareRiskScore } from './server/analyticsScoring.ts';
+import { computeAnalyticsAwareRiskScore, evaluateCustomerSignalCoverage } from './server/analyticsScoring.ts';
+import {
+  WEEKLY_TOP_LIMIT,
+  assessUrgency,
+  buildCustomerDraftMessages,
+  buildEvidenceSummary,
+  buildWeeklyAttentionBrief,
+  resolveAnalysisOrigin,
+  selectSpecificNextAction
+} from './src/utils/weeklyAttentionEngine.ts';
+import {
+  isUsableTelemetryNumber,
+  mergeCustomerPreservingMeasuredTelemetry
+} from './src/utils/telemetryProvenance.ts';
+import {
+  buildCanonicalMessageId,
+  getMessageStatusPrecedence,
+  normalizeMessageStatus
+} from './src/utils/messageIdentity.ts';
+import type { RetentionMessage, WeeklyAttentionBrief } from './src/types.ts';
 import {
   listPostHogProjects,
   verifyPostHogCredentials,
@@ -861,11 +900,24 @@ export interface DbSubscription {
   razorpay_subscription_id?: string;
   razorpay_mandate_id?: string;
   razorpay_token_id?: string;
+  payment_provider?: string;
+  provider_subscription_id?: string;
+  provider_plan_id?: string;
+  provider_order_id?: string;
+  provider_payment_id?: string;
+  cashfree_subscription_id?: string;
+  cf_subscription_id?: string;
+  cashfree_plan_id?: string;
+  cashfree_order_id?: string;
+  cashfree_payment_id?: string;
   currency?: string;
   amount?: number;
   amount_usd?: number;
   amount_inr?: number;
   payment_id?: string;
+  current_period_end?: string;
+  refunded_amount?: number;
+  last_webhook_event_at?: string;
   status: 'pending' | 'trialing' | 'active' | 'halted' | 'cancelled' | 'completed' | 'expired' | 'trial_expired' | 'past_due';
   subscription_status?: string;
   autopay_status?: AutopayStatus;
@@ -946,6 +998,11 @@ export interface DbUser {
   }[];
   subscription_start_date?: string;
   current_period_end?: string;
+  payment_provider?: string;
+  provider_subscription_id?: string;
+  provider_plan_id?: string;
+  cashfree_subscription_id?: string;
+  cashfree_plan_id?: string;
   razorpay_customer_id?: string;
   razorpay_subscription_id?: string;
   razorpay_plan_id?: string;
@@ -1600,16 +1657,19 @@ async function requireAuth(req: express.Request, res: express.Response, next: ex
 /**
  * Mandatory Server-Verified Admin Role Middleware (Area 5, 7)
  */
+async function isUserWorkspaceAdmin(user: DbUser, workspaceId: string): Promise<boolean> {
+  const isSysAdmin = user.role === 'Admin';
+  const isWsAdmin = await db.workspaceMembers.hasRole(workspaceId, user.id, ['owner', 'admin']);
+  const isWsOwner = (await db.workspaces.getById(workspaceId))?.owner_id === user.id;
+  return Boolean(isSysAdmin || isWsAdmin || isWsOwner || isPlatformAdminUser(user));
+}
+
 async function requireWorkspaceAdmin(req: express.Request, res: express.Response, next: express.NextFunction) {
   await requireAuth(req, res, async () => {
     const user = (req as any).user as DbUser;
     const workspaceId = (req as any).workspaceId as string;
 
-    const isSysAdmin = user.role === 'Admin';
-    const isWsAdmin = await db.workspaceMembers.hasRole(workspaceId, user.id, ['owner', 'admin']);
-    const isWsOwner = (await db.workspaces.getById(workspaceId))?.owner_id === user.id;
-
-    if (!isSysAdmin && !isWsAdmin && !isWsOwner && !isPlatformAdminUser(user)) {
+    if (!(await isUserWorkspaceAdmin(user, workspaceId))) {
       return res.status(403).json({
         success: false,
         error: 'Access denied: Administrator privileges required.',
@@ -1628,9 +1688,11 @@ async function getWorkspaceIntegrations(workspaceId: string): Promise<Integratio
 async function upsertSyncedWorkspaceCustomers(
   workspaceId: string,
   syncedCustomers: Customer[],
-  fbCtx: FirebaseRequestContext | null
+  fbCtx: FirebaseRequestContext | null,
+  options?: { strictPersistence?: boolean }
 ): Promise<number> {
   if (!Array.isArray(syncedCustomers) || syncedCustomers.length === 0) return 0;
+  const persistedCustomers: Customer[] = [];
   for (const sc of syncedCustomers) {
     const cust: Customer = {
       ...sc,
@@ -1640,15 +1702,58 @@ async function upsertSyncedWorkspaceCustomers(
     const existingIdx = customersDatabase.findIndex(
       (c) => (c.workspaceId || 'ws-default') === workspaceId && (c.id === cust.id || c.customerId === cust.customerId || c.email.toLowerCase() === cust.email.toLowerCase())
     );
-    if (existingIdx >= 0) {
-      customersDatabase[existingIdx] = { ...customersDatabase[existingIdx], ...cust, id: customersDatabase[existingIdx].id };
+    const previousSnapshot = existingIdx >= 0 ? customersDatabase[existingIdx] : null;
+    let nextCustomer: Customer;
+    if (existingIdx >= 0 && previousSnapshot) {
+      const merged = mergeCustomerPreservingMeasuredTelemetry(previousSnapshot, cust);
+      const scored = computeAnalyticsAwareRiskScore(merged);
+      const urgency = assessUrgency({ ...merged, riskScore: scored.riskScore, riskCategory: scored.riskCategory });
+      const evidence = buildEvidenceSummary({ ...merged, riskScore: scored.riskScore, riskCategory: scored.riskCategory }, urgency);
+      const nextActionInfo = selectSpecificNextAction({ ...merged, riskScore: scored.riskScore, riskCategory: scored.riskCategory }, urgency);
+      nextCustomer = {
+        ...merged,
+        id: previousSnapshot.id,
+        riskScore: scored.riskScore,
+        riskCategory: scored.riskCategory,
+        riskConfidence: scored.riskConfidence,
+        scoringSource: scored.scoringSource,
+        analysisOrigin: scored.analysisOrigin,
+        churnProbability: scored.churnProbability,
+        topFactors: scored.topFactors,
+        urgencyLevel: urgency.level,
+        urgencyLabel: urgency.label,
+        actionWindow: urgency.actionWindow,
+        urgencyReason: urgency.primaryReason,
+        evidencePoints: evidence.evidencePoints,
+        missingSignals: evidence.missingSignals,
+        behavioralBaselineContext: evidence.behavioralBaselineContext,
+        recommendedAction: nextActionInfo.concreteNextAction,
+        isAiAnalyzed: false
+      };
+      customersDatabase[existingIdx] = nextCustomer;
     } else {
-      customersDatabase.unshift(cust);
+      nextCustomer = cust;
+      customersDatabase.unshift(nextCustomer);
     }
-    await db.customers.upsert(workspaceId, cust).catch(() => {});
+    persistedCustomers.push(nextCustomer);
+    if (options?.strictPersistence) {
+      try {
+        await db.customers.upsert(workspaceId, nextCustomer);
+      } catch (err) {
+        if (existingIdx >= 0 && previousSnapshot) {
+          customersDatabase[existingIdx] = previousSnapshot;
+        } else {
+          const addedIdx = customersDatabase.indexOf(nextCustomer);
+          if (addedIdx >= 0) customersDatabase.splice(addedIdx, 1);
+        }
+        throw err;
+      }
+    } else {
+      await db.customers.upsert(workspaceId, nextCustomer).catch(() => {});
+    }
   }
-  if (fbCtx) {
-    await firebaseBackend.customers.batchUpsert(fbCtx, syncedCustomers).catch(() => {});
+  if (fbCtx && persistedCustomers.length > 0) {
+    await firebaseBackend.customers.batchUpsert(fbCtx, persistedCustomers).catch(() => {});
   }
   return syncedCustomers.length;
 }
@@ -1819,11 +1924,547 @@ function calculateFallbackChurn(customer: Customer) {
     riskCategory: result.riskCategory,
     riskConfidence: result.riskConfidence,
     scoringSource: result.scoringSource,
+    analysisOrigin: result.analysisOrigin,
     riskDataSource: result.riskDataSource,
+    urgencyLevel: result.urgencyLevel,
+    urgencyLabel: result.urgencyLabel,
+    actionWindow: result.actionWindow,
+    urgencyReason: result.urgencyReason,
     topFactors: result.topFactors.slice(0, 3),
     churnProbability: result.churnProbability,
     recommendedAction: result.recommendedAction
   };
+}
+
+function enrichCustomerWithAttentionMetadata(customer: Customer): Customer {
+  const urgency = assessUrgency(customer);
+  const originInfo = resolveAnalysisOrigin(customer);
+  const evidence = buildEvidenceSummary(customer, urgency);
+  return {
+    ...customer,
+    urgencyLevel: urgency.level,
+    urgencyLabel: urgency.label,
+    actionWindow: urgency.actionWindow,
+    urgencyReason: urgency.primaryReason,
+    analysisOrigin: originInfo.origin,
+    evidencePoints: evidence.evidencePoints,
+    missingSignals: evidence.missingSignals,
+    behavioralBaselineContext: evidence.behavioralBaselineContext
+  };
+}
+
+function mapDbRetentionMessageToClient(row: DbRetentionMessage): RetentionMessage {
+  return {
+    id: row.id,
+    workspaceId: row.workspace_id,
+    customerId: row.customer_id,
+    customerName: row.customer_name || 'Customer',
+    companyName: row.company_name || undefined,
+    customerEmail: row.customer_email || '',
+    customerPhone: row.customer_phone || undefined,
+    channel: row.channel,
+    subject: row.subject ?? undefined,
+    content: row.content,
+    generatedSubject: row.generated_subject ?? undefined,
+    generatedContent: row.generated_content ?? undefined,
+    contentSource: row.content_source,
+    isUserEdited: row.is_user_edited,
+    editedAt: row.edited_at || undefined,
+    editedBy: row.edited_by_email || undefined,
+    purpose: row.purpose || undefined,
+    lifecycleKey: row.lifecycle_key || undefined,
+    reason: row.reason || '',
+    status: row.status,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    approvedAt: row.approved_at || undefined,
+    approvedBy: row.approved_by_email || undefined,
+    revokedAt: row.revoked_at || undefined,
+    revokedBy: row.revoked_by_email || undefined,
+    rejectedAt: row.rejected_at || undefined,
+    rejectedBy: row.rejected_by_email || undefined,
+    copiedAt: row.copied_at || undefined,
+    queuedAt: row.queued_at || undefined,
+    sentAt: row.sent_at || undefined,
+    sentVia: (row.sent_via as RetentionMessage['sentVia']) || undefined,
+    providerMessageId: row.provider_message_id || undefined,
+    deliveryStatus: (row.delivery_status as RetentionMessage['deliveryStatus']) || undefined,
+    failedAt: row.failed_at || undefined,
+    failureReason: row.failure_reason || undefined,
+    lastAttemptAt: row.last_attempt_at || undefined,
+    reconciledAt: row.reconciled_at || undefined,
+    reconciledBy: row.reconciled_by_email || undefined,
+    reconciliationNote: row.reconciliation_note || undefined,
+    mrrProtected: row.mrr_protected ?? undefined
+  };
+}
+
+async function collectWorkspaceExistingMessages(
+  workspaceId: string,
+  previousBrief?: WeeklyAttentionBrief | null
+): Promise<RetentionMessage[]> {
+  // Key by canonical message ID so multiple legitimate messages for the same (customerId, channel)
+  // (e.g. a weekly brief draft vs a quick_email / follow_up message) NEVER overwrite each other.
+  const byId = new Map<string, RetentionMessage>();
+
+  const mergeStatusAndMetadata = (
+    customerId: string,
+    channel: 'whatsapp' | 'email',
+    incoming: {
+      id?: string;
+      status: RetentionMessage['status'];
+      subject?: string;
+      content?: string;
+      reason?: string;
+      purpose?: string;
+      lifecycleKey?: string;
+      customerName?: string;
+      customerEmail?: string;
+      customerPhone?: string;
+      isUserEdited?: boolean;
+      contentSource?: 'generated' | 'user_edited';
+      createdAt?: string;
+      updatedAt?: string;
+      approvedAt?: string;
+      approvedBy?: string;
+      sentVia?: RetentionMessage['sentVia'];
+      deliveryStatus?: RetentionMessage['deliveryStatus'];
+      providerMessageId?: string;
+      sentAt?: string;
+      queuedAt?: string;
+      failedAt?: string;
+      failureReason?: string;
+      lastAttemptAt?: string;
+      reconciledAt?: string;
+      reconciledBy?: string;
+      reconciliationNote?: string;
+    },
+    allowStatusOverride: boolean = false
+  ) => {
+    if (!customerId) return;
+    const canonicalId =
+      incoming.id ||
+      buildCanonicalMessageId(workspaceId, customerId, channel, incoming.lifecycleKey);
+    const existing = byId.get(canonicalId);
+    if (!existing) {
+      byId.set(canonicalId, {
+        id: canonicalId,
+        workspaceId,
+        customerId,
+        customerName: incoming.customerName || customerId,
+        customerEmail: incoming.customerEmail || '',
+        customerPhone: incoming.customerPhone,
+        channel,
+        subject: incoming.subject,
+        content: incoming.content || '',
+        contentSource: incoming.isUserEdited || incoming.contentSource === 'user_edited' ? 'user_edited' : 'generated',
+        isUserEdited: Boolean(incoming.isUserEdited || incoming.contentSource === 'user_edited'),
+        purpose: incoming.purpose,
+        lifecycleKey: incoming.lifecycleKey,
+        reason: incoming.reason || '',
+        status: incoming.status,
+        createdAt: incoming.createdAt || new Date().toISOString(),
+        updatedAt: incoming.updatedAt,
+        approvedAt: incoming.approvedAt,
+        approvedBy: incoming.approvedBy,
+        sentVia: incoming.sentVia,
+        deliveryStatus: incoming.deliveryStatus,
+        providerMessageId: incoming.providerMessageId,
+        sentAt: incoming.sentAt,
+        queuedAt: incoming.queuedAt,
+        failedAt: incoming.failedAt,
+        failureReason: incoming.failureReason,
+        lastAttemptAt: incoming.lastAttemptAt,
+        reconciledAt: incoming.reconciledAt,
+        reconciledBy: incoming.reconciledBy,
+        reconciliationNote: incoming.reconciliationNote
+      });
+      return;
+    }
+
+    // Preserve edited content/subject verbatim; never overwrite non-empty existing content with empty stub.
+    const nextIsEdited = Boolean(existing.isUserEdited || incoming.isUserEdited || existing.contentSource === 'user_edited' || incoming.contentSource === 'user_edited');
+    const keepExistingContent = Boolean(existing.content && (existing.isUserEdited || !incoming.content));
+    const nextContent = keepExistingContent ? existing.content : (incoming.content || existing.content);
+    const nextSubject = (existing.subject !== undefined && existing.subject !== '' && (existing.isUserEdited || !incoming.subject))
+      ? existing.subject
+      : (incoming.subject || existing.subject);
+
+    // Choose higher-precedence status unless caller explicitly overrides (authoritative queue/approval log).
+    const nextStatus = allowStatusOverride || getMessageStatusPrecedence(incoming.status) > getMessageStatusPrecedence(existing.status)
+      ? incoming.status
+      : existing.status;
+
+    byId.set(canonicalId, {
+      ...existing,
+      id: canonicalId,
+      subject: nextSubject,
+      content: nextContent,
+      contentSource: nextIsEdited ? 'user_edited' : 'generated',
+      isUserEdited: nextIsEdited,
+      reason: existing.reason || incoming.reason || '',
+      purpose: existing.purpose || incoming.purpose,
+      lifecycleKey: existing.lifecycleKey || incoming.lifecycleKey,
+      status: nextStatus,
+      approvedAt: incoming.approvedAt || existing.approvedAt,
+      approvedBy: incoming.approvedBy || existing.approvedBy,
+      sentVia: incoming.sentVia || existing.sentVia,
+      deliveryStatus: incoming.deliveryStatus || existing.deliveryStatus,
+      providerMessageId: incoming.providerMessageId || existing.providerMessageId,
+      sentAt: incoming.sentAt || existing.sentAt,
+      queuedAt: incoming.queuedAt || existing.queuedAt,
+      failedAt: incoming.failedAt || existing.failedAt,
+      failureReason: incoming.failureReason ?? existing.failureReason,
+      lastAttemptAt: incoming.lastAttemptAt || existing.lastAttemptAt,
+      reconciledAt: incoming.reconciledAt || existing.reconciledAt,
+      reconciledBy: incoming.reconciledBy || existing.reconciledBy,
+      reconciliationNote: incoming.reconciliationNote || existing.reconciliationNote
+    });
+  };
+
+  // 1. Durable retention_messages rows (preserves canonical ID, edited subject/body, provenance, lifecycleKey, and status)
+  try {
+    const persistedMessages = await db.retentionMessages.listByWorkspace(workspaceId);
+    for (const row of persistedMessages) {
+      mergeStatusAndMetadata(row.customer_id, row.channel, mapDbRetentionMessageToClient(row), true);
+    }
+  } catch {
+    // non-fatal
+  }
+
+  // 2. Durable outbound queue rows (authoritative for sent/delivery_unknown/sending/queued/failed transitions)
+  try {
+    const queueItems = await listQueueItemsAsync(workspaceId);
+    for (const q of queueItems) {
+      const normalizedStatus = normalizeMessageStatus(q.status);
+      if (
+        normalizedStatus === 'sent' ||
+        normalizedStatus === 'delivery_unknown' ||
+        normalizedStatus === 'sending' ||
+        normalizedStatus === 'queued' ||
+        normalizedStatus === 'failed'
+      ) {
+        mergeStatusAndMetadata(q.customerId, q.channel, {
+          id: q.messageId,
+          status: normalizedStatus,
+          subject: q.subject,
+          content: q.content,
+          customerName: q.customerName,
+          customerEmail: q.recipientEmail,
+          customerPhone: q.recipientPhone,
+          providerMessageId: q.providerMessageId,
+          deliveryStatus: normalizedStatus === 'delivery_unknown' ? 'unknown' : normalizedStatus === 'failed' ? 'failed' : undefined,
+          sentAt: q.sentAt,
+          queuedAt: q.queuedAt,
+          failedAt: q.failedAt,
+          failureReason: q.error
+        }, true);
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
+  // 3. Server-side message approval registry (authoritative for sent/sending/approved)
+  try {
+    const approvals = await db.messageApprovals.listByWorkspace(workspaceId);
+    for (const a of approvals) {
+      if (a.status === 'sent' || a.status === 'sending' || a.status === 'approved') {
+        const existing = byId.get(a.message_id);
+        const override =
+          a.status === 'sent' ||
+          (a.status === 'sending' && existing?.status !== 'delivery_unknown') ||
+          !existing ||
+          (existing.status !== 'queued' && existing.status !== 'sent' && existing.status !== 'sending' && existing.status !== 'delivery_unknown');
+        mergeStatusAndMetadata(a.customer_id, a.channel, {
+          id: a.message_id,
+          status: a.status,
+          subject: a.subject || undefined,
+          approvedAt: a.approved_at,
+          approvedBy: a.approved_by_email,
+          sentAt: a.sent_at || undefined,
+          providerMessageId: a.provider_message_id || undefined
+        }, override);
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
+  // 4. Fallback: preserve prior brief states & edited drafts (including 'delivery_unknown', 'rejected', and 'copied')
+  if (previousBrief && Array.isArray(previousBrief.top5)) {
+    for (const item of previousBrief.top5) {
+      const custId = item.customer?.id || (item as any).customerId;
+      if (!custId) continue;
+      if (item.whatsappDraftStatus && item.whatsappDraftStatus !== 'ready') {
+        mergeStatusAndMetadata(custId, 'whatsapp', {
+          id: item.whatsappMessageId,
+          status: normalizeMessageStatus(item.whatsappDraftStatus),
+          content: item.whatsappDraft,
+          contentSource: item.whatsappContentSource,
+          isUserEdited: item.whatsappContentSource === 'user_edited'
+        });
+      } else if (item.whatsappContentSource === 'user_edited' && item.whatsappDraft) {
+        mergeStatusAndMetadata(custId, 'whatsapp', {
+          id: item.whatsappMessageId,
+          status: normalizeMessageStatus(item.whatsappDraftStatus || 'ready'),
+          content: item.whatsappDraft,
+          contentSource: 'user_edited',
+          isUserEdited: true
+        });
+      }
+      if (item.emailDraftStatus && item.emailDraftStatus !== 'ready') {
+        mergeStatusAndMetadata(custId, 'email', {
+          id: item.emailMessageId,
+          status: normalizeMessageStatus(item.emailDraftStatus),
+          subject: item.emailSubject,
+          content: item.emailDraft,
+          contentSource: item.emailContentSource,
+          isUserEdited: item.emailContentSource === 'user_edited'
+        });
+      } else if (item.emailContentSource === 'user_edited' && item.emailDraft) {
+        mergeStatusAndMetadata(custId, 'email', {
+          id: item.emailMessageId,
+          status: normalizeMessageStatus(item.emailDraftStatus || 'ready'),
+          subject: item.emailSubject,
+          content: item.emailDraft,
+          contentSource: 'user_edited',
+          isUserEdited: true
+        });
+      }
+    }
+  }
+
+  return Array.from(byId.values());
+}
+
+const workspaceBriefRefreshLocks = new Map<string, Promise<unknown>>();
+
+async function computeAndPersistWorkspaceWeeklyBrief(
+  workspaceId: string,
+  options?: {
+    resetGeneratedAt?: boolean;
+    tone?: 'Empathetic' | 'Professional' | 'Direct';
+    senderName?: string;
+    strictPersistence?: boolean;
+  }
+): Promise<WeeklyAttentionBrief> {
+  const previousLock = workspaceBriefRefreshLocks.get(workspaceId) || Promise.resolve();
+  const run = previousLock
+    .catch(() => {})
+    .then(async () => {
+      const previousBrief = (await db.weeklyBriefs.getLatest(workspaceId).catch(() => null)) as WeeklyAttentionBrief | null;
+      let workspaceCustomers = customersDatabase.filter(c => (c.workspaceId || 'ws-default') === workspaceId);
+
+      if (workspaceCustomers.length === 0) {
+        try {
+          const dbCustomers = await db.customers.listByWorkspace(workspaceId);
+          if (dbCustomers.length > 0) {
+            for (const c of dbCustomers) {
+              if (!customersDatabase.some(existing => (existing.workspaceId || 'ws-default') === workspaceId && existing.id === c.id)) {
+                customersDatabase.push(c);
+              }
+            }
+            workspaceCustomers = dbCustomers;
+          }
+        } catch (err) {
+          if (options?.strictPersistence) throw err;
+        }
+      }
+
+      const existingMessages = await collectWorkspaceExistingMessages(workspaceId, previousBrief);
+      const brief = buildWeeklyAttentionBrief({
+        customers: workspaceCustomers,
+        workspaceId,
+        tone: options?.tone || 'Empathetic',
+        existingMessages,
+        senderName: options?.senderName || 'Customer Success Team',
+        existingBriefId: db.weeklyBriefs.buildId(workspaceId),
+        generatedAt: options?.resetGeneratedAt ? new Date().toISOString() : previousBrief?.generatedAt,
+        maxResults: WEEKLY_TOP_LIMIT
+      });
+
+      // Persist canonical message drafts (upsertGenerated never overwrites user edits or active/rejected/sent statuses)
+      for (const item of brief.top5) {
+        const cust = item.customer;
+        const waId = item.whatsappMessageId || buildCanonicalMessageId(workspaceId, cust.id, 'whatsapp');
+        const emId = item.emailMessageId || buildCanonicalMessageId(workspaceId, cust.id, 'email');
+        try {
+          await db.retentionMessages.upsertGenerated({
+            id: waId,
+            workspaceId,
+            customerId: cust.id,
+            customerName: cust.name || cust.company_name || 'Customer',
+            companyName: cust.company_name || null,
+            customerEmail: cust.email || '',
+            customerPhone: (cust as any).phone || (cust as any).customerPhone || null,
+            channel: 'whatsapp',
+            content: item.whatsappDraft,
+            purpose: item.recommendedAction,
+            reason: item.whyAtRisk,
+            mrrProtected: item.revenueAtRisk,
+            createdAt: brief.generatedAt
+          });
+          await db.retentionMessages.upsertGenerated({
+            id: emId,
+            workspaceId,
+            customerId: cust.id,
+            customerName: cust.name || cust.company_name || 'Customer',
+            companyName: cust.company_name || null,
+            customerEmail: cust.email || '',
+            customerPhone: (cust as any).phone || (cust as any).customerPhone || null,
+            channel: 'email',
+            subject: item.emailSubject,
+            content: item.emailDraft,
+            purpose: item.recommendedAction,
+            reason: item.whyAtRisk,
+            mrrProtected: item.revenueAtRisk,
+            createdAt: brief.generatedAt
+          });
+        } catch (msgErr) {
+          if (options?.strictPersistence) throw msgErr;
+          console.warn('[Retention Message Persist Warning]', (msgErr as any)?.message || msgErr);
+        }
+      }
+
+      if (options?.strictPersistence) {
+        await db.weeklyBriefs.upsert(workspaceId, brief);
+      } else {
+        await db.weeklyBriefs.upsert(workspaceId, brief).catch((err) => {
+          console.warn('[Weekly Brief Persistence Warning]', err?.message || err);
+        });
+      }
+
+      return brief;
+    });
+
+  workspaceBriefRefreshLocks.set(workspaceId, run);
+  try {
+    return await run;
+  } finally {
+    if (workspaceBriefRefreshLocks.get(workspaceId) === run) {
+      workspaceBriefRefreshLocks.delete(workspaceId);
+    }
+  }
+}
+
+async function persistCustomerAndRefreshWeeklyBrief(
+  workspaceId: string,
+  customer: Customer,
+  previousSnapshot: Customer,
+  fbCtx: FirebaseRequestContext | null
+): Promise<WeeklyAttentionBrief> {
+  try {
+    await db.customers.upsert(workspaceId, customer);
+  } catch (err) {
+    Object.keys(customer).forEach((k) => delete (customer as any)[k]);
+    Object.assign(customer, previousSnapshot);
+    throw err;
+  }
+
+  if (fbCtx) {
+    await firebaseBackend.customers.upsert(fbCtx, customer).catch(() => {});
+  }
+
+  return await computeAndPersistWorkspaceWeeklyBrief(workspaceId, { strictPersistence: true });
+}
+
+// Helper: Strict CSV date parser preventing silent V8 calendar rollover (e.g., 2026-02-30) and flagging ambiguous DD/MM vs MM/DD formats
+export interface CsvDateParseResult {
+  valid: boolean;
+  normalized?: string; // YYYY-MM-DD
+  reason?: string;
+  isAmbiguous?: boolean;
+}
+
+export function parseCsvDateStrict(raw: string): CsvDateParseResult {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) {
+    return { valid: false, reason: 'Empty date value' };
+  }
+
+  const verifyCalendarYmd = (year: number, month: number, day: number): CsvDateParseResult => {
+    if (!Number.isInteger(year) || year < 1970 || year > 2100) {
+      return { valid: false, reason: `Year ${year} is out of valid range (1970-2100)` };
+    }
+    if (!Number.isInteger(month) || month < 1 || month > 12) {
+      return { valid: false, reason: `Invalid month ${month} (expected 01-12)` };
+    }
+    if (!Number.isInteger(day) || day < 1 || day > 31) {
+      return { valid: false, reason: `Invalid day ${day} (expected 01-31)` };
+    }
+    const utcMs = Date.UTC(year, month - 1, day);
+    const dt = new Date(utcMs);
+    if (dt.getUTCFullYear() !== year || dt.getUTCMonth() !== month - 1 || dt.getUTCDate() !== day) {
+      return { valid: false, reason: `Non-existent calendar date "${trimmed}"` };
+    }
+    const normalized = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    return { valid: true, normalized };
+  };
+
+  // 1. Strict ISO date: YYYY-MM-DD (optionally followed by time T... or space HH:mm)
+  const isoMatch = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s].*)?$/.exec(trimmed);
+  if (isoMatch) {
+    const y = Number(isoMatch[1]);
+    const m = Number(isoMatch[2]);
+    const d = Number(isoMatch[3]);
+    const base = verifyCalendarYmd(y, m, d);
+    if (!base.valid) return base;
+    if (trimmed.includes('T') || trimmed.includes(':')) {
+      const ts = Date.parse(trimmed);
+      if (Number.isNaN(ts)) {
+        return { valid: false, reason: `Malformed timestamp "${trimmed}"` };
+      }
+    }
+    return base;
+  }
+
+  // 2. Slash / dash numeric date: DD/MM/YYYY or MM/DD/YYYY
+  const numericMatch = /^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/.exec(trimmed);
+  if (numericMatch) {
+    const a = Number(numericMatch[1]);
+    const b = Number(numericMatch[2]);
+    const y = Number(numericMatch[3]);
+    if (a >= 1 && a <= 12 && b >= 1 && b <= 12 && a !== b) {
+      return {
+        valid: false,
+        isAmbiguous: true,
+        reason: `Ambiguous date format "${trimmed}" (could be DD/MM/YYYY or MM/DD/YYYY; use ISO YYYY-MM-DD)`
+      };
+    }
+    if (a > 12 && b >= 1 && b <= 12) {
+      return verifyCalendarYmd(y, b, a); // DD/MM/YYYY unambiguous
+    }
+    if (b > 12 && a >= 1 && a <= 12) {
+      return verifyCalendarYmd(y, a, b); // MM/DD/YYYY unambiguous
+    }
+    if (a === b && a >= 1 && a <= 12) {
+      return verifyCalendarYmd(y, a, b); // e.g. 05/05/2026 unambiguous
+    }
+    return { valid: false, reason: `Invalid date "${trimmed}"` };
+  }
+
+  // 3. Two-digit year slash/dash (always reject as ambiguous)
+  if (/^\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2}$/.test(trimmed)) {
+    return {
+      valid: false,
+      isAmbiguous: true,
+      reason: `Ambiguous short-year date format "${trimmed}" (use ISO YYYY-MM-DD)`
+    };
+  }
+
+  // 4. Reject pure numbers / junk strings before attempting Date.parse
+  if (/^\d+$/.test(trimmed) || !/[a-zA-Z]/.test(trimmed)) {
+    return { valid: false, reason: `Malformed date "${trimmed}" (use ISO YYYY-MM-DD)` };
+  }
+
+  // 5. Named-month formats like "Jun 15, 2026" or "15 June 2026"
+  const parsedMs = Date.parse(trimmed);
+  if (Number.isNaN(parsedMs)) {
+    return { valid: false, reason: `Malformed date "${trimmed}" (use ISO YYYY-MM-DD)` };
+  }
+  const dt = new Date(parsedMs);
+  return verifyCalendarYmd(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate());
 }
 
 // ----------------------------------------------------
@@ -1924,9 +2565,19 @@ app.get('/api/customers', requireAuth, async (req, res) => {
   if (factor && factor !== 'all') {
     filtered = filtered.filter(c => {
       if (factor === 'payment') return c.paymentStatus !== 'Current';
-      if (factor === 'usage') return c.lastLoginDays > 14 || c.usageTrendPercentage < -30;
-      if (factor === 'support') return c.openTicketsCount > 0;
-      if (factor === 'email') return c.emailOpenRate < 15;
+      if (factor === 'usage') {
+        const loginDays = isUsableTelemetryNumber(c, 'lastLoginDays', c.lastLoginDays) ? c.lastLoginDays : null;
+        const usageTrend = isUsableTelemetryNumber(c, 'usageTrendPercentage', c.usageTrendPercentage) ? c.usageTrendPercentage : null;
+        return (loginDays !== null && loginDays > 14) || (usageTrend !== null && usageTrend < -30);
+      }
+      if (factor === 'support') {
+        const tickets = isUsableTelemetryNumber(c, 'openTicketsCount', c.openTicketsCount) ? c.openTicketsCount : null;
+        return tickets !== null && tickets > 0;
+      }
+      if (factor === 'email') {
+        const openRate = isUsableTelemetryNumber(c, 'emailOpenRate', c.emailOpenRate) ? c.emailOpenRate : null;
+        return openRate !== null && openRate < 15;
+      }
       return true;
     });
   }
@@ -1936,8 +2587,11 @@ app.get('/api/customers', requireAuth, async (req, res) => {
     let comparison = 0;
     if (sortBy === 'riskScore') comparison = a.riskScore - b.riskScore;
     else if (sortBy === 'mrr') comparison = a.mrr - b.mrr;
-    else if (sortBy === 'lastLogin') comparison = a.lastLoginDays - b.lastLoginDays;
-    else if (sortBy === 'name') comparison = a.name.localeCompare(b.name);
+    else if (sortBy === 'lastLogin') {
+      const aLogin = isUsableTelemetryNumber(a, 'lastLoginDays', a.lastLoginDays) ? a.lastLoginDays : -1;
+      const bLogin = isUsableTelemetryNumber(b, 'lastLoginDays', b.lastLoginDays) ? b.lastLoginDays : -1;
+      comparison = aLogin - bLogin;
+    } else if (sortBy === 'name') comparison = a.name.localeCompare(b.name);
     return sortOrder === 'asc' ? comparison : -comparison;
   });
 
@@ -1945,7 +2599,7 @@ app.get('/api/customers', requireAuth, async (req, res) => {
   const limitNum = Math.max(1, parseInt(limit, 10) || 50);
   const total = filtered.length;
   const startIndex = (pageNum - 1) * limitNum;
-  const paginated = filtered.slice(startIndex, startIndex + limitNum);
+  const paginated = filtered.slice(startIndex, startIndex + limitNum).map(enrichCustomerWithAttentionMetadata);
 
   res.json({
     customers: paginated,
@@ -1965,7 +2619,7 @@ app.get('/api/customers/:id', requireAuth, (req, res) => {
   if (!customer) {
     return res.status(404).json({ error: 'Customer not found' });
   }
-  res.json(customer);
+  res.json(enrichCustomerWithAttentionMetadata(customer));
 });
 
 // 4. Mark Customer Saved / Update status (TENANT ISOLATED - Area 1, 2, 17)
@@ -1978,6 +2632,7 @@ app.patch('/api/customers/:id', requireAuth, async (req, res) => {
     return res.status(404).json({ error: 'Customer not found' });
   }
 
+  const previousSnapshot: Customer = JSON.parse(JSON.stringify(customersDatabase[index]));
   const { status, savedNotes, recommendedAction, retentionRecommendation } = req.body;
   if (status) {
     customersDatabase[index].status = status;
@@ -1985,7 +2640,9 @@ app.patch('/api/customers/:id', requireAuth, async (req, res) => {
       customersDatabase[index].savedDate = new Date().toISOString();
       // Drop risk score after saving
       customersDatabase[index].riskScore = Math.max(12, Math.round(customersDatabase[index].riskScore * 0.35));
+      customersDatabase[index].risk_score = customersDatabase[index].riskScore;
       customersDatabase[index].riskCategory = getCategory(customersDatabase[index].riskScore);
+      customersDatabase[index].risk_level = customersDatabase[index].riskCategory;
       customersDatabase[index].churnProbability = {
         day30: Math.round(customersDatabase[index].riskScore * 0.4),
         day60: Math.round(customersDatabase[index].riskScore * 0.5),
@@ -2000,15 +2657,17 @@ app.patch('/api/customers/:id', requireAuth, async (req, res) => {
   const updatedCustomer = customersDatabase[index];
   const fbCtx = getFirebaseCtx(req);
   try {
-    await Promise.all([
-      db.customers.upsert(targetWorkspace, updatedCustomer),
-      fbCtx ? firebaseBackend.customers.upsert(fbCtx, updatedCustomer).catch(() => {}) : Promise.resolve()
-    ]);
+    await persistCustomerAndRefreshWeeklyBrief(targetWorkspace, updatedCustomer, previousSnapshot, fbCtx);
   } catch (err: any) {
-    console.error('[Churnveda DB Error] Failed to persist customer update:', err.message);
+    console.error('[Churnveda DB Error] Failed to persist customer update or weekly brief:', err?.message || err);
+    return res.status(500).json({
+      success: false,
+      code: 'BRIEF_PERSISTENCE_FAILED',
+      error: sanitizeErrorMessage(err?.message || 'Failed to persist customer update and weekly brief.')
+    });
   }
 
-  res.json(updatedCustomer);
+  res.json(enrichCustomerWithAttentionMetadata(updatedCustomer));
 });
 
 // 4B. Single Delete Customer Endpoint with Undo support (Area 1, 2, 5, 17)
@@ -2050,6 +2709,7 @@ app.delete('/api/customers/:id', requireAuth, async (req, res) => {
           }).catch(() => {})
         : Promise.resolve()
     ]);
+    await computeAndPersistWorkspaceWeeklyBrief(targetWorkspace).catch(() => {});
   } catch (err: any) {
     console.error('[Churnveda DB Error] Failed to delete customer from persistent DB:', err.message);
   }
@@ -2102,6 +2762,7 @@ app.post('/api/customers/bulk-delete', requireAuth, async (req, res) => {
           }).catch(() => {})
         : Promise.resolve()
     ]);
+    await computeAndPersistWorkspaceWeeklyBrief(targetWorkspace).catch(() => {});
   } catch (err: any) {
     console.error('[Churnveda DB Error] Failed to bulk delete customers from persistent DB:', err.message);
   }
@@ -2154,6 +2815,7 @@ app.post('/api/customers/restore', requireAuth, async (req, res) => {
   if (fbCtx && restored.length > 0) {
     await firebaseBackend.customers.batchUpsert(fbCtx, restored).catch(() => {});
   }
+  await computeAndPersistWorkspaceWeeklyBrief(targetWorkspace).catch(() => {});
 
   res.json({
     success: true,
@@ -2184,6 +2846,7 @@ app.post('/api/customers/clear-demo', requireAuth, async (req, res) => {
         ? firebaseBackend.customers.bulkDelete(fbCtx, demoRecords.map(d => d.id)).catch(() => {})
         : Promise.resolve()
     ]);
+    await computeAndPersistWorkspaceWeeklyBrief(targetWorkspace).catch(() => {});
   } catch (err: any) {
     console.error('[Churnveda DB Error] Failed to clear demo records from DB:', err.message);
   }
@@ -2224,6 +2887,7 @@ app.post('/api/customers/load-demo', requireAuth, async (req, res) => {
     if (fbCtx) {
       await firebaseBackend.customers.batchUpsert(fbCtx, demoRecords).catch(() => {});
     }
+    await computeAndPersistWorkspaceWeeklyBrief(targetWorkspace).catch(() => {});
   } catch (err: any) {
     console.warn('[Churnveda DB] Demo records added to in-memory store:', err?.message);
   }
@@ -2258,36 +2922,89 @@ app.post('/api/churn/predict', requireAuth, aiRateLimiter, async (req, res) => {
     return res.status(404).json({ error: 'Customer not found in your workspace' });
   }
 
+  const previousCustomerSnapshot: Customer = JSON.parse(JSON.stringify(customer));
   const ai = getGenAI();
-
   const fbCtx = getFirebaseCtx(req);
+  const coverage = evaluateCustomerSignalCoverage(customer);
 
-  if (!ai) {
-    // Graceful fallback to algorithmic scoring
+  if (coverage.confidence === 'Insufficient Data') {
     const fallback = calculateFallbackChurn(customer);
     customer.previousRiskScore = fallback.previousRiskScore;
     customer.riskScore = fallback.riskScore;
+    customer.risk_score = fallback.riskScore;
+    customer.riskScoreDelta = fallback.riskScoreDelta;
+    customer.riskCategory = 'Insufficient Data';
+    customer.risk_level = 'Insufficient Data';
+    customer.riskConfidence = 'Insufficient Data';
+    customer.riskDataSource = fallback.riskDataSource;
+    customer.scoringSource = 'insufficient-data';
+    customer.analysisOrigin = 'insufficient_data';
+    customer.urgencyLevel = fallback.urgencyLevel;
+    customer.urgencyLabel = fallback.urgencyLabel;
+    customer.actionWindow = fallback.actionWindow;
+    customer.urgencyReason = fallback.urgencyReason;
+    customer.topFactors = fallback.topFactors;
+    customer.churnProbability = { day30: 0, day60: 0, day90: 0 };
+    customer.recommendedAction = fallback.recommendedAction;
+    customer.lastAnalyzedAt = new Date().toISOString();
+    customer.isAiAnalyzed = false;
+
+    try {
+      await persistCustomerAndRefreshWeeklyBrief(targetWorkspace, customer, previousCustomerSnapshot, fbCtx);
+    } catch (persistErr: any) {
+      return res.status(500).json({
+        success: false,
+        code: 'BRIEF_PERSISTENCE_FAILED',
+        error: sanitizeErrorMessage(persistErr?.message || 'Failed to persist churn prediction and refresh weekly brief.')
+      });
+    }
+
+    return res.json({
+      success: true,
+      analysis: fallback,
+      source: 'insufficient-data',
+      message: 'Insufficient customer telemetry to run reliable churn prediction.'
+    });
+  }
+
+  if (!ai) {
+    // Graceful fallback to deterministic rule engine
+    const fallback = calculateFallbackChurn(customer);
+    customer.previousRiskScore = fallback.previousRiskScore;
+    customer.riskScore = fallback.riskScore;
+    customer.risk_score = fallback.riskScore;
     customer.riskScoreDelta = fallback.riskScoreDelta;
     customer.riskCategory = fallback.riskCategory;
+    customer.risk_level = fallback.riskCategory;
     customer.riskConfidence = fallback.riskConfidence;
     customer.riskDataSource = fallback.riskDataSource;
     customer.scoringSource = fallback.scoringSource;
+    customer.analysisOrigin = 'deterministic_rules';
+    customer.urgencyLevel = fallback.urgencyLevel;
+    customer.urgencyLabel = fallback.urgencyLabel;
+    customer.actionWindow = fallback.actionWindow;
+    customer.urgencyReason = fallback.urgencyReason;
     customer.topFactors = fallback.topFactors;
     customer.churnProbability = fallback.churnProbability;
     if (fallback.recommendedAction) customer.recommendedAction = fallback.recommendedAction;
     customer.lastAnalyzedAt = new Date().toISOString();
     customer.isAiAnalyzed = false;
 
-    await Promise.all([
-      db.customers.upsert(targetWorkspace, customer).catch(() => {}),
-      fbCtx ? firebaseBackend.customers.upsert(fbCtx, customer).catch(() => {}) : Promise.resolve()
-    ]);
+    try {
+      await persistCustomerAndRefreshWeeklyBrief(targetWorkspace, customer, previousCustomerSnapshot, fbCtx);
+    } catch (persistErr: any) {
+      return res.status(500).json({
+        success: false,
+        code: 'BRIEF_PERSISTENCE_FAILED',
+        error: sanitizeErrorMessage(persistErr?.message || 'Failed to persist churn prediction and refresh weekly brief.')
+      });
+    }
 
     return res.json({
       success: true,
       analysis: fallback,
       source: 'algorithmic-engine',
-      message: 'Analyzed via predictive retention scoring engine'
+      message: 'Analyzed via deterministic retention scoring engine'
     });
   }
 
@@ -2296,19 +3013,29 @@ app.post('/api/churn/predict', requireAuth, aiRateLimiter, async (req, res) => {
       ? `\n- Connected Product Analytics (${customer.analyticsSummary.providerId}): ${customer.analyticsSummary.totalEventsCurrent} events current vs ${customer.analyticsSummary.totalEventsPrevious} previous (${customer.analyticsSummary.usageChangePercent ?? 0}% change), WAU ${customer.analyticsSummary.wauCurrent} (prev ${customer.analyticsSummary.wauPrevious}), Declining features: ${JSON.stringify(customer.analyticsSummary.decliningFeatures)}, Missed workflows: ${JSON.stringify(customer.analyticsSummary.missedWorkflows)}`
       : '';
 
-    const prompt = `You are the lead churn prediction model for Churnveda.
-Analyze this SaaS customer's telemetry data:
+    const loginText = coverage.hasLoginSignal || coverage.hasAnalyticsSignal
+      ? `${customer.lastLoginDays} days ago`
+      : 'Unavailable / Not tracked';
+    const trendText = typeof customer.usageTrendPercentage === 'number'
+      ? `${customer.usageTrendPercentage}%`
+      : 'Unavailable / Not tracked';
+    const openRateText = coverage.hasRelationshipSignal && typeof customer.emailOpenRate === 'number'
+      ? `${customer.emailOpenRate}%`
+      : 'Unavailable / Not tracked';
+
+    const prompt = `You are the lead churn prediction model.
+Analyze this SaaS customer's verified telemetry data (do NOT assume missing values are unhealthy or healthy, and do NOT inflate churn probability solely for an upcoming renewal date):
 - Customer Name: ${customer.name} (${customer.companyDomain})
 - Plan: ${customer.plan} ($${customer.mrr} MRR, $${customer.ltv} LTV)
 - Customer Since: ${customer.customerSince}
-- Last Active Login: ${customer.lastLoginDays} days ago
-- Usage Trend (30 days): ${customer.usageTrendPercentage}%
-- Email Open Rate: ${customer.emailOpenRate}%
-- Open Support Tickets: ${customer.openTicketsCount} tickets (Details: ${JSON.stringify(customer.supportTickets.map(t => ({ subject: t.subject, priority: t.priority, status: t.status })))})
-- Payment Status: ${customer.paymentStatus} (History: ${JSON.stringify(customer.paymentHistory.map(p => ({ date: p.date, status: p.status, amount: p.amount })))}) ${analyticsContext}
+- Last Active Login: ${loginText}
+- Usage Trend (30 days): ${trendText}
+- Email Open Rate: ${openRateText}
+- Open Support Tickets: ${customer.openTicketsCount} tickets (Details: ${JSON.stringify((customer.supportTickets || []).map(t => ({ subject: t.subject, priority: t.priority, status: t.status })))})
+- Payment Status: ${customer.paymentStatus} (History: ${JSON.stringify((customer.paymentHistory || []).map(p => ({ date: p.date, status: p.status, amount: p.amount })))}) ${analyticsContext}
 
 User instruction prompt:
-"Analyze this customer's payment history, usage patterns, feature adoption, support tickets, and email engagement. Score churn risk 0-100. Explain top 3 reasons. Predict churn probability in 30/60/90 days."
+"Analyze this customer's verified signals (payment history, usage patterns, feature adoption, support tickets, and email engagement). Score churn risk 0-100 based solely on verified signals. Explain top 3 evidence-based reasons. Predict churn probability in 30/60/90 days."
 
 Return a strictly valid JSON object matching this schema:
 {
@@ -2373,26 +3100,50 @@ Return a strictly valid JSON object matching this schema:
 
     customer.previousRiskScore = prevScore;
     customer.riskScore = boundedScore;
+    customer.risk_score = boundedScore;
     customer.riskScoreDelta = boundedScore - prevScore;
     customer.riskCategory = category;
+    customer.risk_level = category;
+    customer.riskConfidence = coverage.confidence;
+    customer.riskDataSource = coverage.sources.join(' + ');
+    customer.scoringSource = (genResult.modelUsed as any) || 'gemini-3.1-flash-lite';
+    customer.analysisOrigin = 'gemini_ai';
     customer.topFactors = factors.slice(0, 3);
     customer.churnProbability = churnProb;
     if (parsed.recommended_action) customer.recommendedAction = parsed.recommended_action;
     customer.lastAnalyzedAt = new Date().toISOString();
     customer.isAiAnalyzed = true;
 
-    await Promise.all([
-      db.customers.upsert(targetWorkspace, customer).catch(() => {}),
-      fbCtx ? firebaseBackend.customers.upsert(fbCtx, customer).catch(() => {}) : Promise.resolve()
-    ]);
+    const aiUrgency = assessUrgency(customer);
+    customer.urgencyLevel = aiUrgency.level;
+    customer.urgencyLabel = aiUrgency.label;
+    customer.actionWindow = aiUrgency.actionWindow;
+    customer.urgencyReason = aiUrgency.primaryReason;
 
-    res.json({
+    try {
+      await persistCustomerAndRefreshWeeklyBrief(targetWorkspace, customer, previousCustomerSnapshot, fbCtx);
+    } catch (persistErr: any) {
+      return res.status(500).json({
+        success: false,
+        code: 'BRIEF_PERSISTENCE_FAILED',
+        error: sanitizeErrorMessage(persistErr?.message || 'Failed to persist churn prediction and refresh weekly brief.')
+      });
+    }
+
+    return res.json({
       success: true,
       analysis: {
         riskScore: customer.riskScore,
         previousRiskScore: customer.previousRiskScore,
         riskScoreDelta: customer.riskScoreDelta,
         riskCategory: customer.riskCategory,
+        riskConfidence: customer.riskConfidence,
+        scoringSource: customer.scoringSource,
+        analysisOrigin: customer.analysisOrigin,
+        urgencyLevel: customer.urgencyLevel,
+        urgencyLabel: customer.urgencyLabel,
+        actionWindow: customer.actionWindow,
+        urgencyReason: customer.urgencyReason,
         topFactors: customer.topFactors,
         churnProbability: customer.churnProbability,
         recommendedAction: customer.recommendedAction
@@ -2400,31 +3151,43 @@ Return a strictly valid JSON object matching this schema:
       source: genResult.modelUsed
     });
   } catch (err: any) {
-    console.info('[Churn Prediction] Applied high-fidelity algorithmic model:', err?.message || 'fallback');
+    console.info('[Churn Prediction] Applied deterministic rule engine:', err?.message || 'fallback');
     const fallback = calculateFallbackChurn(customer);
     customer.previousRiskScore = fallback.previousRiskScore;
     customer.riskScore = fallback.riskScore;
+    customer.risk_score = fallback.riskScore;
     customer.riskScoreDelta = fallback.riskScoreDelta;
     customer.riskCategory = fallback.riskCategory;
+    customer.risk_level = fallback.riskCategory;
     customer.riskConfidence = fallback.riskConfidence;
     customer.riskDataSource = fallback.riskDataSource;
     customer.scoringSource = fallback.scoringSource;
+    customer.analysisOrigin = fallback.analysisOrigin;
+    customer.urgencyLevel = fallback.urgencyLevel;
+    customer.urgencyLabel = fallback.urgencyLabel;
+    customer.actionWindow = fallback.actionWindow;
+    customer.urgencyReason = fallback.urgencyReason;
     customer.topFactors = fallback.topFactors;
     customer.churnProbability = fallback.churnProbability;
     if (fallback.recommendedAction) customer.recommendedAction = fallback.recommendedAction;
     customer.lastAnalyzedAt = new Date().toISOString();
     customer.isAiAnalyzed = false;
 
-    await Promise.all([
-      db.customers.upsert(targetWorkspace, customer).catch(() => {}),
-      fbCtx ? firebaseBackend.customers.upsert(fbCtx, customer).catch(() => {}) : Promise.resolve()
-    ]);
+    try {
+      await persistCustomerAndRefreshWeeklyBrief(targetWorkspace, customer, previousCustomerSnapshot, fbCtx);
+    } catch (persistErr: any) {
+      return res.status(500).json({
+        success: false,
+        code: 'BRIEF_PERSISTENCE_FAILED',
+        error: sanitizeErrorMessage(persistErr?.message || 'Failed to persist churn prediction and refresh weekly brief.')
+      });
+    }
 
-    res.json({
+    return res.json({
       success: true,
       analysis: fallback,
       source: 'algorithmic-fallback',
-      warning: 'AI API quota or transient error. Fallback score applied.'
+      warning: 'AI API quota or transient error. Deterministic rule score applied.'
     });
   }
 });
@@ -2452,6 +3215,7 @@ app.post('/api/churn/recommend', requireAuth, aiRateLimiter, async (req, res) =>
     return res.status(404).json({ error: 'Customer not found in your workspace' });
   }
 
+  const previousCustomerSnapshot: Customer = JSON.parse(JSON.stringify(customer));
   const ai = getGenAI();
   const factorsStr = customer.topFactors.map(f => `${f.factor} (+${f.points} pts): ${f.description}`).join('; ');
   const decliningList = customer.analyticsSummary?.decliningFeatures || [];
@@ -2486,7 +3250,11 @@ app.post('/api/churn/recommend', requireAuth, aiRateLimiter, async (req, res) =>
       discount = undefined;
     }
 
-    const script = `Subject: Quick personal check-in regarding ${customer.name}'s account\n\nHi ${customer.name.split(' ')[0] || 'there'},\n\nI was reviewing our account metrics and noticed your team hasn't been as active over the last few weeks (${customer.lastLoginDays} days without login).${featureDropLine}\n\nYour success is our top priority. I want to make sure any blockers—technical, billing, or feature-related—are resolved immediately.\n\nCould we grab 10 minutes this Thursday or Friday for an executive check-in? I'm also happy to apply a ${discount || 'custom concession'} to support your team's budget.\n\nBest regards,\nCustomer Success Team\nChurnveda`;
+    const loginClause =
+      typeof customer.lastLoginDays === 'number' && Number.isFinite(customer.lastLoginDays)
+        ? ` and noticed your team hasn't been as active over the last few weeks (${customer.lastLoginDays} days without login)`
+        : '';
+    const script = `Subject: Quick personal check-in regarding ${customer.name}'s account\n\nHi ${customer.name.split(' ')[0] || 'there'},\n\nI was reviewing our account metrics${loginClause}.${featureDropLine}\n\nYour success is our top priority. I want to make sure any blockers—technical, billing, or feature-related—are resolved immediately.\n\nCould we grab 10 minutes this Thursday or Friday for an executive check-in? I'm also happy to apply a ${discount || 'custom concession'} to support your team's budget.\n\nBest regards,\nCustomer Success Team\nChurnveda`;
 
     const rec = {
       action,
@@ -2500,10 +3268,15 @@ app.post('/api/churn/recommend', requireAuth, aiRateLimiter, async (req, res) =>
     customer.retentionRecommendation = rec as any;
     customer.recommendedAction = rec.action;
     customer.lastAnalyzedAt = new Date().toISOString();
-    await Promise.all([
-      db.customers.upsert(targetWorkspace, customer).catch(() => {}),
-      fbCtx ? firebaseBackend.customers.upsert(fbCtx, customer).catch(() => {}) : Promise.resolve()
-    ]);
+    try {
+      await persistCustomerAndRefreshWeeklyBrief(targetWorkspace, customer, previousCustomerSnapshot, fbCtx);
+    } catch (persistErr: any) {
+      return res.status(500).json({
+        success: false,
+        code: 'BRIEF_PERSISTENCE_FAILED',
+        error: sanitizeErrorMessage(persistErr?.message || 'Failed to persist retention recommendation and refresh weekly brief.')
+      });
+    }
     return res.json({
       success: true,
       recommendation: rec,
@@ -2519,8 +3292,8 @@ Plan: ${customer.plan} ($${customer.mrr}/month MRR)
 Primary Contact: ${customer.email}
 Risk Score: ${customer.riskScore}/100 (${customer.riskCategory})
 Key Risk Factors: ${factorsStr}
-Last Login: ${customer.lastLoginDays} days ago
-Open Support Tickets: ${customer.openTicketsCount}
+Last Login: ${typeof customer.lastLoginDays === 'number' && Number.isFinite(customer.lastLoginDays) ? `${customer.lastLoginDays} days ago` : 'unavailable'}
+Open Support Tickets: ${typeof customer.openTicketsCount === 'number' && Number.isFinite(customer.openTicketsCount) ? customer.openTicketsCount : 'unavailable'}
 Payment Status: ${customer.paymentStatus}
 Declining Features: ${decliningList.join(', ') || 'None'}
 Missed Workflows: ${missedList.join(', ') || 'None'}
@@ -2571,11 +3344,16 @@ Return strictly valid JSON:
     customer.retentionRecommendation = recommendation as any;
     customer.recommendedAction = recommendation.action;
     customer.lastAnalyzedAt = new Date().toISOString();
-    await Promise.all([
-      db.customers.upsert(targetWorkspace, customer).catch(() => {}),
-      fbCtx ? firebaseBackend.customers.upsert(fbCtx, customer).catch(() => {}) : Promise.resolve()
-    ]);
-    res.json({
+    try {
+      await persistCustomerAndRefreshWeeklyBrief(targetWorkspace, customer, previousCustomerSnapshot, fbCtx);
+    } catch (persistErr: any) {
+      return res.status(500).json({
+        success: false,
+        code: 'BRIEF_PERSISTENCE_FAILED',
+        error: sanitizeErrorMessage(persistErr?.message || 'Failed to persist retention recommendation and refresh weekly brief.')
+      });
+    }
+    return res.json({
       success: true,
       recommendation,
       source: genResult.modelUsed
@@ -2593,11 +3371,16 @@ Return strictly valid JSON:
     customer.retentionRecommendation = fallbackRec as any;
     customer.recommendedAction = fallbackRec.action;
     customer.lastAnalyzedAt = new Date().toISOString();
-    await Promise.all([
-      db.customers.upsert(targetWorkspace, customer).catch(() => {}),
-      fbCtx ? firebaseBackend.customers.upsert(fbCtx, customer).catch(() => {}) : Promise.resolve()
-    ]);
-    res.json({ success: true, recommendation: fallbackRec, source: 'fallback' });
+    try {
+      await persistCustomerAndRefreshWeeklyBrief(targetWorkspace, customer, previousCustomerSnapshot, fbCtx);
+    } catch (persistErr: any) {
+      return res.status(500).json({
+        success: false,
+        code: 'BRIEF_PERSISTENCE_FAILED',
+        error: sanitizeErrorMessage(persistErr?.message || 'Failed to persist retention recommendation and refresh weekly brief.')
+      });
+    }
+    return res.json({ success: true, recommendation: fallbackRec, source: 'fallback' });
   }
 });
 
@@ -2615,67 +3398,138 @@ app.post('/api/churn/batch-predict', requireAuth, aiRateLimiter, async (req, res
     });
   }
 
-  const workspaceCustomers = customersDatabase.filter(c => (c.workspaceId || 'ws-default') === targetWorkspace);
-  const targets = customerIds && Array.isArray(customerIds)
-    ? workspaceCustomers.filter(c => customerIds.includes(c.id) || (c.customerId && customerIds.includes(c.customerId)))
-    : workspaceCustomers.slice(0, 15); // limit batch to top 15 for responsiveness
-
-  const ai = getGenAI();
-  let updatedCount = 0;
-
-  for (const cust of targets) {
-    if (ai) {
-      try {
-        // Quick targeted AI check
-        const prompt = `Score churn risk 0-100 for ${cust.name}: MRR $${cust.mrr}, last login ${cust.lastLoginDays}d ago, payment ${cust.paymentStatus}, tickets ${cust.openTicketsCount}. Return JSON: {"risk_score": number, "top_factor": string}`;
-        const genResult = await generateContentWithResilience(ai, {
-          model: 'gemini-3.1-flash-lite',
-          contents: prompt,
-          config: { responseMimeType: 'application/json' }
-        });
-        if (genResult && genResult.text) {
-          const parsed = JSON.parse(genResult.text);
-          if (parsed.risk_score !== undefined) {
-            cust.riskScore = parsed.risk_score;
-            cust.riskCategory = getCategory(cust.riskScore);
-            cust.lastAnalyzedAt = new Date().toISOString();
-            cust.isAiAnalyzed = true;
-            updatedCount++;
-            continue;
-          }
-        }
-      } catch (e) {
-        // fall to algorithmic
-      }
-    }
-
-    const fallback = calculateFallbackChurn(cust);
-    cust.previousRiskScore = fallback.previousRiskScore;
-    cust.riskScore = fallback.riskScore;
-    cust.riskScoreDelta = fallback.riskScoreDelta;
-    cust.riskCategory = fallback.riskCategory;
-    cust.riskConfidence = fallback.riskConfidence;
-    cust.riskDataSource = fallback.riskDataSource;
-    cust.scoringSource = fallback.scoringSource;
-    cust.topFactors = fallback.topFactors;
-    cust.churnProbability = fallback.churnProbability;
-    if (fallback.recommendedAction) cust.recommendedAction = fallback.recommendedAction;
-    cust.lastAnalyzedAt = new Date().toISOString();
-    cust.isAiAnalyzed = false;
-    updatedCount++;
+  const scanUsage = reserveDailyScanSlot(targetWorkspace);
+  if (!scanUsage.allowed) {
+    return sendScanLimitReachedResponse(res, scanUsage);
   }
 
-  const fbCtx = getFirebaseCtx(req);
-  await Promise.all([
-    ...targets.map(t => db.customers.upsert(targetWorkspace, t).catch(() => {})),
-    fbCtx ? firebaseBackend.customers.batchUpsert(fbCtx, targets).catch(() => {}) : Promise.resolve()
-  ]);
+  try {
+    const ai = getGenAI();
+    const planLimits = getWorkspacePlanLimits(targetWorkspace);
+    const rawMax = Number.isFinite(planLimits.customersAnalyzedPerScan) ? planLimits.customersAnalyzedPerScan : 250;
+    const safeBatchCap = ai ? Math.min(rawMax, 50) : Math.min(rawMax, 250);
 
-  res.json({
-    success: true,
-    analyzedCount: updatedCount,
-    message: `Batch analysis completed for ${updatedCount} customers.`
-  });
+    const workspaceCustomers = customersDatabase.filter(c => (c.workspaceId || 'ws-default') === targetWorkspace);
+    const targets = customerIds && Array.isArray(customerIds)
+      ? workspaceCustomers.filter(c => customerIds.includes(c.id) || (c.customerId && customerIds.includes(c.customerId))).slice(0, safeBatchCap)
+      : [...workspaceCustomers].sort((a, b) => (b.riskScore - a.riskScore) || ((b.mrr || 0) - (a.mrr || 0))).slice(0, safeBatchCap);
+
+    let updatedCount = 0;
+
+    for (const cust of targets) {
+      const custCoverage = evaluateCustomerSignalCoverage(cust);
+      if (custCoverage.confidence === 'Insufficient Data') {
+        const insufficient = calculateFallbackChurn(cust);
+        cust.previousRiskScore = insufficient.previousRiskScore;
+        cust.riskScore = 0;
+        cust.riskScoreDelta = insufficient.riskScoreDelta;
+        cust.riskCategory = 'Insufficient Data';
+        cust.riskConfidence = 'Insufficient Data';
+        cust.riskDataSource = insufficient.riskDataSource;
+        cust.scoringSource = 'insufficient-data';
+        cust.analysisOrigin = 'insufficient_data';
+        cust.urgencyLevel = insufficient.urgencyLevel;
+        cust.urgencyLabel = insufficient.urgencyLabel;
+        cust.actionWindow = insufficient.actionWindow;
+        cust.urgencyReason = insufficient.urgencyReason;
+        cust.topFactors = insufficient.topFactors;
+        cust.churnProbability = { day30: 0, day60: 0, day90: 0 };
+        cust.recommendedAction = insufficient.recommendedAction;
+        cust.lastAnalyzedAt = new Date().toISOString();
+        cust.isAiAnalyzed = false;
+        updatedCount++;
+        continue;
+      }
+
+      if (ai) {
+        try {
+          const loginDesc = (custCoverage.hasLoginSignal || custCoverage.hasAnalyticsSignal) && typeof cust.lastLoginDays === 'number' && Number.isFinite(cust.lastLoginDays) ? `${cust.lastLoginDays}d ago` : 'untracked';
+          const ticketsDesc = typeof cust.openTicketsCount === 'number' && Number.isFinite(cust.openTicketsCount) ? cust.openTicketsCount : 'untracked';
+          const prompt = `Score churn risk 0-100 using ONLY verified signals (never let renewal date inflate risk) for ${cust.name}: MRR $${cust.mrr}, last login ${loginDesc}, payment ${cust.paymentStatus}, tickets ${ticketsDesc}. Return JSON: {"risk_score": number, "top_factor": string}`;
+          const genResult = await generateContentWithResilience(ai, {
+            model: 'gemini-3.1-flash-lite',
+            contents: prompt,
+            config: { responseMimeType: 'application/json' }
+          });
+          if (genResult && genResult.text) {
+            const parsed = JSON.parse(genResult.text);
+            const numericScore = Number(parsed?.risk_score);
+            if (Number.isFinite(numericScore)) {
+              cust.riskScore = Math.max(0, Math.min(100, Math.round(numericScore)));
+              cust.riskCategory = getCategory(cust.riskScore);
+              cust.riskConfidence = custCoverage.confidence;
+              cust.scoringSource = (genResult.modelUsed as any) || 'gemini-3.1-flash-lite';
+              cust.analysisOrigin = 'gemini_ai';
+              const u = assessUrgency(cust);
+              cust.urgencyLevel = u.level;
+              cust.urgencyLabel = u.label;
+              cust.actionWindow = u.actionWindow;
+              cust.urgencyReason = u.primaryReason;
+              cust.lastAnalyzedAt = new Date().toISOString();
+              cust.isAiAnalyzed = true;
+              updatedCount++;
+              continue;
+            }
+          }
+        } catch (e) {
+          // fall to algorithmic
+        }
+      }
+
+      const fallback = calculateFallbackChurn(cust);
+      cust.previousRiskScore = fallback.previousRiskScore;
+      cust.riskScore = fallback.riskScore;
+      cust.riskScoreDelta = fallback.riskScoreDelta;
+      cust.riskCategory = fallback.riskCategory;
+      cust.riskConfidence = fallback.riskConfidence;
+      cust.riskDataSource = fallback.riskDataSource;
+      cust.scoringSource = fallback.scoringSource;
+      cust.analysisOrigin = fallback.analysisOrigin;
+      cust.urgencyLevel = fallback.urgencyLevel;
+      cust.urgencyLabel = fallback.urgencyLabel;
+      cust.actionWindow = fallback.actionWindow;
+      cust.urgencyReason = fallback.urgencyReason;
+      cust.topFactors = fallback.topFactors;
+      cust.churnProbability = fallback.churnProbability;
+      if (fallback.recommendedAction) cust.recommendedAction = fallback.recommendedAction;
+      cust.lastAnalyzedAt = new Date().toISOString();
+      cust.isAiAnalyzed = false;
+      updatedCount++;
+    }
+
+    if (targets.length > 0 && updatedCount === 0) {
+      releaseDailyScanSlot(targetWorkspace, scanUsage.date);
+      return res.status(502).json({
+        success: false,
+        error: 'Batch analysis failed to update any customer records. Daily scan quota was not charged.'
+      });
+    }
+
+    const fbCtx = getFirebaseCtx(req);
+    await Promise.all([
+      ...targets.map(t => db.customers.upsert(targetWorkspace, t).catch(() => {})),
+      fbCtx ? firebaseBackend.customers.batchUpsert(fbCtx, targets).catch(() => {}) : Promise.resolve()
+    ]);
+    await computeAndPersistWorkspaceWeeklyBrief(targetWorkspace).catch(() => {});
+
+    res.json({
+      success: true,
+      analyzedCount: updatedCount,
+      quota: {
+        limit: scanUsage.limit,
+        used: scanUsage.current,
+        remaining: scanUsage.remaining,
+        resetsAt: scanUsage.resetsAt
+      },
+      message: `Batch analysis completed for ${updatedCount} customers.`
+    });
+  } catch (err: any) {
+    releaseDailyScanSlot(targetWorkspace, scanUsage.date);
+    return res.status(500).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Batch analysis failed')
+    });
+  }
 });
 
 // 8. Integrations Hub Endpoints (Authenticated + Tenant Scoped + Encrypted DB Backed)
@@ -2683,7 +3537,7 @@ async function syncSingleConnectedIntegration(
   workspaceId: string,
   integrationId: string,
   fbCtx: FirebaseRequestContext | null
-): Promise<{ syncedCount: number; message: string }> {
+): Promise<{ syncedCount: number; message: string; customersMutated?: boolean }> {
   const conn = await db.integrationConnections.get(workspaceId, integrationId);
   const nowIso = new Date().toISOString();
 
@@ -2702,7 +3556,7 @@ async function syncSingleConnectedIntegration(
     }
     try {
       const { syncedCount, customers } = await syncStripeWorkspaceCustomers(workspaceId, String(creds.accessToken));
-      await upsertSyncedWorkspaceCustomers(workspaceId, customers, fbCtx);
+      await upsertSyncedWorkspaceCustomers(workspaceId, customers, fbCtx, { strictPersistence: true });
       await db.integrationConnections.upsert({
         ...conn,
         status: 'connected',
@@ -2711,7 +3565,7 @@ async function syncSingleConnectedIntegration(
         last_error: null,
         metadata_json: { ...(conn.metadata_json || {}), statusText: `Synced ${syncedCount} customer(s) via Stripe` }
       });
-      return { syncedCount, message: `Synced ${syncedCount} Stripe customer account(s).` };
+      return { syncedCount, message: `Synced ${syncedCount} Stripe customer account(s).`, customersMutated: customers.length > 0 };
     } catch (err: any) {
       await db.integrationConnections.upsert({
         ...conn,
@@ -2734,7 +3588,7 @@ async function syncSingleConnectedIntegration(
         String(creds?.accessToken || ''),
         wsCustomers
       );
-      await upsertSyncedWorkspaceCustomers(workspaceId, updatedCustomers, fbCtx);
+      await upsertSyncedWorkspaceCustomers(workspaceId, updatedCustomers, fbCtx, { strictPersistence: true });
       await db.integrationConnections.upsert({
         ...conn,
         status: 'connected',
@@ -2743,7 +3597,7 @@ async function syncSingleConnectedIntegration(
         last_error: null,
         metadata_json: { ...(conn.metadata_json || {}), statusText: `Synced ${syncedCount} Intercom thread(s)` }
       });
-      return { syncedCount, message: `Synced ${syncedCount} Intercom conversations.` };
+      return { syncedCount, message: `Synced ${syncedCount} Intercom conversations.`, customersMutated: updatedCustomers.length > 0 };
     } catch (err: any) {
       await db.integrationConnections.upsert({
         ...conn,
@@ -2778,7 +3632,7 @@ async function syncSingleConnectedIntegration(
         afterCursor: conn.metadata_json?.lastCursor ? String(conn.metadata_json.lastCursor) : null,
         existingCustomers: wsCustomers
       });
-      await upsertSyncedWorkspaceCustomers(workspaceId, updatedCustomers, fbCtx);
+      await upsertSyncedWorkspaceCustomers(workspaceId, updatedCustomers, fbCtx, { strictPersistence: true });
       await db.integrationConnections.upsert({
         ...conn,
         status: 'connected',
@@ -2791,7 +3645,7 @@ async function syncSingleConnectedIntegration(
           statusText: `Synced ${syncedCount} PostHog event(s)`
         }
       });
-      return { syncedCount, message: `Synced ${syncedCount} PostHog events (${updatedCustomers.length} customers updated).` };
+      return { syncedCount, message: `Synced ${syncedCount} PostHog events (${updatedCustomers.length} customers updated).`, customersMutated: updatedCustomers.length > 0 };
     } catch (err: any) {
       await db.integrationConnections.upsert({
         ...conn,
@@ -2818,7 +3672,7 @@ async function syncSingleConnectedIntegration(
         periodDays: Number(conn.metadata_json?.periodDays || 30),
         existingCustomers: wsCustomers
       });
-      await upsertSyncedWorkspaceCustomers(workspaceId, updatedCustomers, fbCtx);
+      await upsertSyncedWorkspaceCustomers(workspaceId, updatedCustomers, fbCtx, { strictPersistence: true });
       await db.integrationConnections.upsert({
         ...conn,
         status: 'connected',
@@ -2827,7 +3681,7 @@ async function syncSingleConnectedIntegration(
         last_error: null,
         metadata_json: { ...(conn.metadata_json || {}), statusText: `Synced ${syncedCount} Mixpanel record(s)` }
       });
-      return { syncedCount, message: `Synced ${syncedCount} Mixpanel product engagement records.` };
+      return { syncedCount, message: `Synced ${syncedCount} Mixpanel product engagement records.`, customersMutated: updatedCustomers.length > 0 };
     } catch (err: any) {
       await db.integrationConnections.upsert({
         ...conn,
@@ -2856,7 +3710,7 @@ async function syncSingleConnectedIntegration(
         periodDays: Number(conn.metadata_json?.periodDays || 30),
         existingCustomers: wsCustomers
       });
-      await upsertSyncedWorkspaceCustomers(workspaceId, updatedCustomers, fbCtx);
+      await upsertSyncedWorkspaceCustomers(workspaceId, updatedCustomers, fbCtx, { strictPersistence: true });
       await db.integrationConnections.upsert({
         ...conn,
         status: 'connected',
@@ -2865,7 +3719,7 @@ async function syncSingleConnectedIntegration(
         last_error: null,
         metadata_json: { ...(conn.metadata_json || {}), statusText: `Synced ${syncedCount} Amplitude event(s)` }
       });
-      return { syncedCount, message: `Synced ${syncedCount} Amplitude analytics records.` };
+      return { syncedCount, message: `Synced ${syncedCount} Amplitude analytics records.`, customersMutated: updatedCustomers.length > 0 };
     } catch (err: any) {
       await db.integrationConnections.upsert({
         ...conn,
@@ -3007,6 +3861,19 @@ app.post('/api/integrations/sync', requireAuth, async (req, res) => {
   if (integrationId) {
     try {
       const syncOut = await syncSingleConnectedIntegration(workspaceId, String(integrationId), fbCtx);
+      if (syncOut.customersMutated) {
+        try {
+          await computeAndPersistWorkspaceWeeklyBrief(workspaceId, { strictPersistence: true });
+        } catch (briefErr: any) {
+          const updated = await buildWorkspaceIntegrationsList(workspaceId);
+          return res.status(500).json({
+            success: false,
+            code: 'BRIEF_PERSISTENCE_FAILED',
+            error: sanitizeErrorMessage(briefErr?.message || 'Integration synced, but failed to persist updated weekly brief.'),
+            integrations: updated
+          });
+        }
+      }
       const updated = await buildWorkspaceIntegrationsList(workspaceId);
       const match = updated.find((i) => i.id === integrationId);
       if (fbCtx && match) {
@@ -3030,13 +3897,33 @@ app.post('/api/integrations/sync', requireAuth, async (req, res) => {
     .map((i) => i.id);
 
   let totalSynced = 0;
+  let anyCustomerMutated = false;
   const errors: string[] = [];
   for (const id of connectedIds) {
     try {
       const out = await syncSingleConnectedIntegration(workspaceId, id, fbCtx);
       totalSynced += out.syncedCount;
+      if (out.customersMutated) {
+        anyCustomerMutated = true;
+      }
     } catch (err: any) {
       errors.push(`${id}: ${sanitizeErrorMessage(err?.message || 'failed')}`);
+    }
+  }
+
+  if (anyCustomerMutated) {
+    try {
+      await computeAndPersistWorkspaceWeeklyBrief(workspaceId, { strictPersistence: true });
+    } catch (briefErr: any) {
+      const updated = await buildWorkspaceIntegrationsList(workspaceId);
+      return res.status(500).json({
+        success: false,
+        code: 'BRIEF_PERSISTENCE_FAILED',
+        syncedCount: totalSynced,
+        errors: [...errors, `weekly_brief: ${sanitizeErrorMessage(briefErr?.message || 'persistence failed')}`],
+        error: sanitizeErrorMessage(briefErr?.message || 'Integrations synced, but failed to persist updated weekly brief.'),
+        integrations: updated
+      });
     }
   }
 
@@ -4066,6 +4953,7 @@ app.post('/api/analytics/usage-intelligence/sync', requireAuth, async (req, res)
 
     const errors: string[] = [];
     let totalSynced = 0;
+    let anyCustomerMutated = false;
     for (const id of targets) {
       try {
         const conn = await db.integrationConnections.get(workspaceId, id);
@@ -4077,8 +4965,23 @@ app.post('/api/analytics/usage-intelligence/sync', requireAuth, async (req, res)
         }
         const out = await syncSingleConnectedIntegration(workspaceId, id, fbCtx);
         totalSynced += out.syncedCount;
+        if (out.customersMutated) {
+          anyCustomerMutated = true;
+        }
       } catch (err: any) {
         errors.push(`${id}: ${sanitizeErrorMessage(err?.message || 'sync failed')}`);
+      }
+    }
+
+    if (anyCustomerMutated) {
+      try {
+        await computeAndPersistWorkspaceWeeklyBrief(workspaceId, { strictPersistence: true });
+      } catch (briefErr: any) {
+        return res.status(500).json({
+          success: false,
+          code: 'BRIEF_PERSISTENCE_FAILED',
+          error: sanitizeErrorMessage(briefErr?.message || 'Usage analytics synced, but failed to persist updated weekly brief.')
+        });
       }
     }
 
@@ -4236,11 +5139,14 @@ app.post('/api/customers/manual', requireAuth, csvImportLimiter, async (req, res
     plan,
     mrr,
     lastLoginDate,
-    paymentStatus = 'Current',
-    failedPaymentsCount = 0,
-    ticketsLast30Days = 0,
-    satisfactionScore = 8,
-    emailOpenRate = 35
+    paymentStatus,
+    failedPaymentsCount,
+    ticketsLast30Days,
+    satisfactionScore,
+    emailOpenRate,
+    usageTrendPercentage,
+    renewalDate,
+    renewalDaysLeft: explicitRenewalDaysLeft
   } = req.body;
 
   const actualName = (customerName || name || '').trim();
@@ -4290,56 +5196,184 @@ app.post('/api/customers/manual', requireAuth, csvImportLimiter, async (req, res
     }
   }
 
-  // Calculate Churn Risk Score
-  let score = 25; // baseline
+  // Parse only explicitly supplied telemetry (NEVER fabricate missing defaults like -12% usage, 3d login, or CSAT 8)
+  const hasExplicitPayment = paymentStatus !== undefined && paymentStatus !== null && String(paymentStatus).trim() !== '';
+  const normPayment = String(paymentStatus || '').trim().toLowerCase();
+  const parsedFailedCount = failedPaymentsCount !== undefined && failedPaymentsCount !== null && failedPaymentsCount !== ''
+    ? Math.max(0, Number(failedPaymentsCount) || 0)
+    : undefined;
+  const hasPaymentTrouble =
+    normPayment === 'failed' ||
+    normPayment === 'disputed' ||
+    normPayment === 'retried' ||
+    (parsedFailedCount !== undefined && parsedFailedCount > 0);
+  const resolvedPaymentStatus: Customer['paymentStatus'] =
+    normPayment === 'disputed'
+      ? 'Disputed'
+      : normPayment === 'failed' || (parsedFailedCount !== undefined && parsedFailedCount > 0)
+      ? 'Failed'
+      : normPayment === 'retried'
+      ? 'Retried'
+      : 'Current';
+
+  const hasExplicitTickets = ticketsLast30Days !== undefined && ticketsLast30Days !== null && ticketsLast30Days !== '';
+  const tickets = hasExplicitTickets ? Math.max(0, Number(ticketsLast30Days) || 0) : 0;
+
+  const hasExplicitSat = satisfactionScore !== undefined && satisfactionScore !== null && satisfactionScore !== '' && !isNaN(Number(satisfactionScore));
+  const satScore = hasExplicitSat ? Number(satisfactionScore) : undefined;
+
+  const hasExplicitOpenRate = emailOpenRate !== undefined && emailOpenRate !== null && emailOpenRate !== '' && !isNaN(Number(emailOpenRate));
+  const openRate = hasExplicitOpenRate ? Number(emailOpenRate) : undefined;
+
+  const hasExplicitUsageTrend = usageTrendPercentage !== undefined && usageTrendPercentage !== null && usageTrendPercentage !== '' && !isNaN(Number(usageTrendPercentage));
+  const parsedUsageTrend = hasExplicitUsageTrend ? Number(usageTrendPercentage) : undefined;
+
+  let resolvedLastLoginDate: string | undefined = undefined;
+  let parsedLastLoginDays: number | undefined = undefined;
+  if (lastLoginDate && String(lastLoginDate).trim()) {
+    const parsedMs = Date.parse(String(lastLoginDate).trim());
+    if (Number.isFinite(parsedMs)) {
+      resolvedLastLoginDate = new Date(parsedMs).toISOString().split('T')[0];
+      parsedLastLoginDays = Math.max(0, Math.floor((Date.now() - parsedMs) / 86400000));
+    }
+  }
+
+  let resolvedRenewalDays: number | undefined = undefined;
+  let resolvedRenewalDate: string | undefined = undefined;
+  if (typeof explicitRenewalDaysLeft === 'number' && Number.isFinite(explicitRenewalDaysLeft)) {
+    resolvedRenewalDays = Math.max(0, Math.round(explicitRenewalDaysLeft));
+  } else if (renewalDate && String(renewalDate).trim() && Number.isFinite(Date.parse(String(renewalDate).trim()))) {
+    resolvedRenewalDate = new Date(Date.parse(String(renewalDate).trim())).toISOString().split('T')[0];
+    resolvedRenewalDays = Math.max(0, Math.round((Date.parse(resolvedRenewalDate) - Date.now()) / 86400000));
+  }
+
+  const hasManualTelemetry = Boolean(
+    hasPaymentTrouble ||
+    (hasExplicitPayment && normPayment !== 'current' ? true : false) ||
+    hasExplicitTickets ||
+    hasExplicitSat ||
+    hasExplicitOpenRate ||
+    hasExplicitUsageTrend ||
+    parsedLastLoginDays !== undefined
+  );
+
+  let score = 0;
+  let category: RiskCategory = 'Insufficient Data';
+  let riskConfidence: 'High' | 'Medium' | 'Low' | 'Insufficient Data' = 'Insufficient Data';
+  let scoringSource: Customer['scoringSource'] = 'insufficient-data';
   const factors: Array<{ factor: string; points: number; description: string; category: any }> = [];
 
-  const normPayment = String(paymentStatus).toLowerCase();
-  if (normPayment === 'failed' || Number(failedPaymentsCount) > 0) {
-    score += 35;
+  if (!hasManualTelemetry) {
     factors.push({
-      factor: 'Payment failure alert',
-      points: 35,
-      description: `${failedPaymentsCount || 1} payment attempt(s) rejected or disputed.`,
-      category: 'payment'
+      factor: 'Insufficient telemetry data',
+      points: 0,
+      description: 'Customer profile saved without login, usage, support, satisfaction, or payment-failure telemetry. Connect a data source or enter behavioral signals to score churn risk.',
+      category: 'usage'
     });
-  }
+  } else {
+    scoringSource = 'rule-based-fallback';
+    score = 25;
+    const signalCategories =
+      (hasPaymentTrouble || numMrr > 0 ? 1 : 0) +
+      (parsedLastLoginDays !== undefined || parsedUsageTrend !== undefined ? 1 : 0) +
+      (hasExplicitTickets ? 1 : 0) +
+      (hasExplicitSat || hasExplicitOpenRate ? 1 : 0);
+    riskConfidence = signalCategories >= 3 ? 'High' : signalCategories === 2 ? 'Medium' : 'Low';
 
-  const tickets = Number(ticketsLast30Days) || 0;
-  if (tickets >= 3) {
-    score += 25;
-    factors.push({
-      factor: 'High support ticket velocity',
-      points: 25,
-      description: `${tickets} open tickets filed in the last 30 days.`,
-      category: 'support'
-    });
-  }
+    if (resolvedPaymentStatus === 'Failed' || resolvedPaymentStatus === 'Disputed') {
+      score += 35;
+      factors.push({
+        factor: 'Payment failure alert',
+        points: 35,
+        description: `${parsedFailedCount || 1} payment attempt(s) rejected or disputed.`,
+        category: 'payment'
+      });
+    } else if (resolvedPaymentStatus === 'Retried') {
+      score += 15;
+      factors.push({
+        factor: 'Payment retry flagged',
+        points: 15,
+        description: 'Recurring invoice retry noted in billing data.',
+        category: 'payment'
+      });
+    }
 
-  const satScore = Number(satisfactionScore);
-  if (!isNaN(satScore) && satScore <= 5) {
-    score += 20;
-    factors.push({
-      factor: 'Low CSAT rating',
-      points: 20,
-      description: `Reported satisfaction score of ${satScore}/10 indicates dissatisfaction.`,
-      category: 'support'
-    });
-  }
+    if (hasExplicitTickets) {
+      if (tickets >= 3) {
+        score += 25;
+        factors.push({
+          factor: 'High support ticket velocity',
+          points: 25,
+          description: `${tickets} open tickets filed in the last 30 days.`,
+          category: 'support'
+        });
+      } else if (tickets >= 1) {
+        score += 10;
+        factors.push({
+          factor: `${tickets} open support ticket${tickets > 1 ? 's' : ''}`,
+          points: 10,
+          description: `${tickets} open support ticket(s) recorded.`,
+          category: 'support'
+        });
+      }
+    }
 
-  const openRate = Number(emailOpenRate);
-  if (!isNaN(openRate) && openRate < 15) {
-    score += 15;
-    factors.push({
-      factor: 'Low email engagement',
-      points: 15,
-      description: `Email open rate dropped to ${openRate}%.`,
-      category: 'email'
-    });
-  }
+    if (satScore !== undefined && satScore <= 5) {
+      score += 20;
+      factors.push({
+        factor: 'Low CSAT rating',
+        points: 20,
+        description: `Reported satisfaction score of ${satScore}/10 indicates dissatisfaction.`,
+        category: 'support'
+      });
+    } else if (satScore !== undefined && satScore >= 8) {
+      score -= 8;
+    }
 
-  score = Math.min(99, Math.max(8, score));
-  const category = getCategory(score);
+    if (openRate !== undefined && openRate < 15) {
+      score += 15;
+      factors.push({
+        factor: 'Low email engagement',
+        points: 15,
+        description: `Email open rate dropped to ${openRate}%.`,
+        category: 'email'
+      });
+    }
+
+    if (parsedLastLoginDays !== undefined) {
+      if (parsedLastLoginDays >= 21) {
+        score += 22;
+        factors.push({
+          factor: `No product activity in ${parsedLastLoginDays} days`,
+          points: 22,
+          description: `Last recorded login was ${parsedLastLoginDays} days ago.`,
+          category: 'usage'
+        });
+      } else if (parsedLastLoginDays >= 14) {
+        score += 12;
+        factors.push({
+          factor: `Account quiet for ${parsedLastLoginDays} days`,
+          points: 12,
+          description: `Last recorded login was ${parsedLastLoginDays} days ago.`,
+          category: 'usage'
+        });
+      }
+    }
+
+    if (parsedUsageTrend !== undefined && parsedUsageTrend <= -25) {
+      const pts = parsedUsageTrend <= -50 ? 22 : 12;
+      score += pts;
+      factors.push({
+        factor: `Usage declined ${Math.abs(parsedUsageTrend)}%`,
+        points: pts,
+        description: `Tracked product usage dropped ${Math.abs(parsedUsageTrend)}%.`,
+        category: 'usage'
+      });
+    }
+
+    score = Math.min(99, Math.max(8, score));
+    category = getCategory(score);
+  }
 
   const cleanDomain = email && email.includes('@') ? email.split('@')[1] : `${actualName.toLowerCase().replace(/[^a-z0-9]/g, '')}.com`;
 
@@ -4361,51 +5395,78 @@ app.post('/api/customers/manual', requireAuth, csvImportLimiter, async (req, res
     mrr: numMrr,
     ltv: numMrr * 12,
     customerSince: new Date().toISOString().split('T')[0],
-    lastLoginDays: lastLoginDate ? Math.max(0, Math.floor((Date.now() - new Date(lastLoginDate).getTime()) / 86400000)) : 3,
+    last_login_date: resolvedLastLoginDate,
+    last_login_days_ago: parsedLastLoginDays,
+    lastLoginDays: parsedLastLoginDays ?? (undefined as any),
+    open_support_tickets: hasExplicitTickets ? tickets : undefined,
+    tickets30Days: hasExplicitTickets ? tickets : undefined,
     openTicketsCount: tickets,
-    paymentStatus: normPayment === 'failed' ? 'Failed' : normPayment === 'retried' ? 'Retried' : 'Current',
-    usageTrendPercentage: -12,
-    emailOpenRate: openRate || 25,
+    payment_status: hasExplicitPayment || hasPaymentTrouble ? resolvedPaymentStatus : undefined,
+    paymentStatus: resolvedPaymentStatus,
+    failedPaymentsCount: parsedFailedCount,
+    satisfactionScore: satScore,
+    npsScore: satScore,
+    usageTrendPercentage: parsedUsageTrend as any,
+    emailOpenRate: openRate as any,
+    renewal_date: resolvedRenewalDate,
+    renewalDaysLeft: resolvedRenewalDays,
     riskScore: score,
+    risk_score: score,
     riskCategory: category,
-    topFactors: factors.length > 0 ? factors : [{ factor: 'Account health benchmark', points: 15, description: 'Initial parameters tracked.', category: 'usage' }],
-    churnProbability: {
-      day30: Math.round(score * 0.75),
-      day60: Math.round(score * 0.88),
-      day90: Math.round(score)
-    },
-    recommendedAction: isAtRiskScore(score) ? 'Schedule urgent customer success review' : 'Maintain standard proactive check-in',
+    risk_level: category,
+    riskConfidence,
+    topFactors: factors.length > 0 ? factors : [{ factor: 'Baseline signals within normal range', points: 0, description: 'Connected parameters are within normal thresholds.', category: 'usage' }],
+    churnProbability: hasManualTelemetry
+      ? {
+          day30: Math.min(95, Math.round(score * 0.72)),
+          day60: Math.min(97, Math.round(score * 0.86)),
+          day90: Math.round(score)
+        }
+      : { day30: 0, day60: 0, day90: 0 },
+    recommendedAction: !hasManualTelemetry
+      ? 'Connect billing or product analytics to establish a usage baseline'
+      : isAtRiskScore(score)
+      ? 'Schedule urgent customer success review'
+      : 'Maintain standard proactive check-in',
     lastAnalyzedAt: new Date().toISOString(),
-    isAiAnalyzed: true,
-    scoringSource: process.env.GEMINI_API_KEY ? 'gemini-3.1-flash-lite' : 'rule-based-fallback',
+    isAiAnalyzed: false,
+    scoringSource,
+    analysisOrigin: hasManualTelemetry ? 'deterministic_rules' : 'insufficient_data',
     supportTickets: [],
-    paymentHistory: [{ id: `INV-${Date.now()}`, date: new Date().toISOString().split('T')[0], amount: numMrr, status: normPayment === 'failed' ? 'Failed' : 'Succeeded', invoiceId: 'in_manual' }],
-    loginHistory: [{ week: 'W1', activeUsers: 2, sessionsCount: 8, durationMinutes: 45 }],
+    paymentHistory: hasExplicitPayment || hasPaymentTrouble
+      ? [{ id: `INV-${Date.now()}`, date: new Date().toISOString().split('T')[0], amount: numMrr, status: resolvedPaymentStatus === 'Failed' || resolvedPaymentStatus === 'Disputed' ? 'Failed' : 'Succeeded', invoiceId: 'in_manual' }]
+      : [],
+    loginHistory: [],
     riskTrend: [{ month: 'Current', score }],
     status: 'active'
   };
 
+  const enrichedCustomer = enrichCustomerWithAttentionMetadata(newCustomer);
+
   // Upsert in customersDatabase by workspaceId + customerId
   if (existingIdx >= 0) {
-    customersDatabase[existingIdx] = { ...customersDatabase[existingIdx], ...newCustomer };
+    customersDatabase[existingIdx] = { ...customersDatabase[existingIdx], ...enrichedCustomer };
   } else {
-    customersDatabase.unshift(newCustomer);
+    customersDatabase.unshift(enrichedCustomer);
   }
 
   const fbCtx = getFirebaseCtx(req);
   try {
     await Promise.all([
-      db.customers.upsert(targetWorkspace, newCustomer),
-      fbCtx ? firebaseBackend.customers.upsert(fbCtx, newCustomer).catch(() => {}) : Promise.resolve()
+      db.customers.upsert(targetWorkspace, enrichedCustomer),
+      fbCtx ? firebaseBackend.customers.upsert(fbCtx, enrichedCustomer).catch(() => {}) : Promise.resolve()
     ]);
+    await computeAndPersistWorkspaceWeeklyBrief(targetWorkspace).catch(() => {});
   } catch (err: any) {
     console.error('[Churnveda DB Error] Failed to persist new customer:', err.message);
   }
 
   res.json({
     success: true,
-    customer: newCustomer,
-    message: 'Customer added and risk score calculated.'
+    customer: enrichedCustomer,
+    message: hasManualTelemetry
+      ? 'Customer added and evaluated via deterministic rules.'
+      : 'Customer profile saved with Insufficient Data status until behavioral telemetry is connected.'
   });
 });
 
@@ -4780,11 +5841,19 @@ Return a strictly valid JSON object matching this schema:
       });
     }
 
-    // STRICT HEADER VALIDATION
+    // HEADER VALIDATION:
+    // - Partial overwrite mode only requires a reliable identifier header (email or customer_id).
+    // - Default / skip new-customer imports require email, mrr, and signup_date.
     const missingHeaders: string[] = [];
-    if (!headerMap['email']) missingHeaders.push('email');
-    if (!headerMap['mrr']) missingHeaders.push('mrr');
-    if (!headerMap['signup_date']) missingHeaders.push('signup_date');
+    if (deduplicationMode === 'overwrite') {
+      if (!headerMap['email'] && !headerMap['customer_id']) {
+        missingHeaders.push('email or customer_id');
+      }
+    } else {
+      if (!headerMap['email']) missingHeaders.push('email');
+      if (!headerMap['mrr']) missingHeaders.push('mrr');
+      if (!headerMap['signup_date']) missingHeaders.push('signup_date');
+    }
 
     if (missingHeaders.length > 0) {
       return res.status(400).json({
@@ -4858,22 +5927,46 @@ Return a strictly valid JSON object matching this schema:
     return res.status(400).json({ success: false, error: 'No customer data, CSV, or PDF provided for import.' });
   }
 
-  // Server-side plan limit authorization check (Requirement 11)
+  // Server-side plan limit authorization check (count only net-new customers in overwrite mode)
   if (!validateOnly) {
-    const currentCount = customersDatabase.filter(c => (c.workspaceId || 'ws-default') === targetWorkspace).length;
+    const existingWsCustomers = customersDatabase.filter(c => (c.workspaceId || 'ws-default') === targetWorkspace);
+    const currentCount = existingWsCustomers.length;
     const planTier = getWorkspacePlanTier(targetWorkspace);
     const planEdition = getWorkspacePlanEdition(targetWorkspace);
     const maxAllowed = getPlanCustomerLimit(planTier, planEdition);
-    if (currentCount + records.length > maxAllowed) {
+
+    let netNewEstimate = records.length;
+    if (deduplicationMode === 'overwrite' || deduplicationMode === 'skip') {
+      const existingIds = new Set(existingWsCustomers.flatMap(c => [c.customerId, c.id].filter(Boolean)));
+      const existingEmails = new Set(existingWsCustomers.map(c => String(c.email || '').toLowerCase()).filter(Boolean));
+      const seenNewKeys = new Set<string>();
+      netNewEstimate = 0;
+      for (const r of records) {
+        const rid = (r['customer_id'] || '').trim();
+        const remail = (r['email'] || '').trim().toLowerCase();
+        const matchesExisting = (rid && existingIds.has(rid)) || (remail && existingEmails.has(remail));
+        if (matchesExisting) continue;
+        if (deduplicationMode === 'skip') continue;
+        const key = rid || remail;
+        if (key && seenNewKeys.has(key)) continue;
+        if (key) seenNewKeys.add(key);
+        netNewEstimate++;
+      }
+    }
+
+    if (currentCount + netNewEstimate > maxAllowed) {
       return res.status(403).json({
         success: false,
-        error: `Importing ${records.length} customers would exceed your plan limit of ${maxAllowed.toLocaleString()} customers (currently ${currentCount} active) for ${planTier} (${getEditionLabel(planEdition)}). Please upgrade your subscription in Billing.`
+        error: `Importing ${netNewEstimate} new customer(s) would exceed your plan limit of ${maxAllowed.toLocaleString()} customers (currently ${currentCount} active) for ${planTier} (${getEditionLabel(planEdition)}). Please upgrade your subscription in Billing.`
       });
     }
   }
 
   const validCustomers: Customer[] = [];
+  const validIndexById = new Map<string, number>();
+  const validIndexByEmail = new Map<string, number>();
   const invalidRows: Array<{ row: number; field: string; reason: string; data: Record<string, string> }> = [];
+  const warnings: Array<{ row: number; rowNumber: number; field: string; value: string; reason: string }> = [];
   let skippedDuplicatesCount = 0;
   let overwrittenCount = 0;
   let newlyAddedCount = 0;
@@ -4902,72 +5995,141 @@ Return a strictly valid JSON object matching this schema:
     const recActionRaw = (row['recommended_action'] || '').trim();
     const ownerRaw = (row['account_owner'] || '').trim();
 
-    // 1. Resolve deterministic customer_id candidate for lookup
+    // 1. Resolve deterministic customer_id candidate & look up existing record (including intra-CSV duplicates)
     const tentativeCustId = rawCustId || (rawEmail ? `cust_${rawEmail.toLowerCase().replace(/[^a-z0-9]/g, '_').slice(0, 28)}` : '') || `cust_imp_${rowNum}`;
+    const emailLower = rawEmail.toLowerCase();
 
-    // 2. Strictly validate email (reject missing/malformed addresses instead of fabricating example.com)
-    if (!rawEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
-      invalidRows.push({
-        row: rowNum,
-        field: 'email',
-        reason: rawEmail ? `Invalid email format "${rawEmail}"` : 'Missing required email address',
-        data: row
-      });
-      return;
-    }
-    const email = rawEmail;
+    const intraIdx = (rawCustId && validIndexById.has(rawCustId))
+      ? validIndexById.get(rawCustId)!
+      : (emailLower && validIndexByEmail.has(emailLower))
+      ? validIndexByEmail.get(emailLower)!
+      : -1;
 
-    // 3. Strictly validate MRR (require valid non-negative numeric amount)
-    const cleanedMrr = String(mrrRaw ?? '').replace(/[\$,€₹,\s]/g, '');
-    const numMrr = Number(cleanedMrr);
-    if (cleanedMrr === '' || isNaN(numMrr) || !Number.isFinite(numMrr) || numMrr < 0) {
-      invalidRows.push({
-        row: rowNum,
-        field: 'mrr',
-        reason: cleanedMrr === '' ? 'Missing required MRR value' : `Invalid MRR amount "${mrrRaw}"`,
-        data: row
-      });
-      return;
-    }
-
-    // 4. Strictly validate signup_date when provided or in CSV import
-    const signupDate = signupDateRaw;
-    if (!signupDate || isNaN(Date.parse(signupDate))) {
-      invalidRows.push({
-        row: rowNum,
-        field: 'signup_date',
-        reason: signupDateRaw ? `Invalid signup_date format "${signupDateRaw}"` : 'Missing required signup_date',
-        data: row
-      });
-      return;
-    }
-
-    // Check Deduplication early so overwrite can preserve omitted columns
     const existingIndex = customersDatabase.findIndex(
       c => (c.workspaceId || 'ws-default') === targetWorkspace &&
-        (c.customerId === tentativeCustId || c.id === tentativeCustId || c.email.toLowerCase() === email.toLowerCase())
+        ((rawCustId && (c.customerId === rawCustId || c.id === rawCustId)) ||
+         (tentativeCustId && (c.customerId === tentativeCustId || c.id === tentativeCustId)) ||
+         (emailLower && c.email.toLowerCase() === emailLower))
     );
 
-    if (existingIndex >= 0 && deduplicationMode === 'skip') {
+    const matchedExistingRecord: Customer | null =
+      intraIdx >= 0
+        ? validCustomers[intraIdx]
+        : existingIndex >= 0
+        ? customersDatabase[existingIndex]
+        : null;
+
+    if (matchedExistingRecord && deduplicationMode === 'skip') {
       skippedDuplicatesCount++;
       return; // Skip duplicate customer
     }
 
     const existingCustomer: Customer | null =
-      existingIndex >= 0 && deduplicationMode === 'overwrite'
-        ? customersDatabase[existingIndex]
+      matchedExistingRecord && deduplicationMode === 'overwrite'
+        ? matchedExistingRecord
         : null;
+
+    // 2. Validate email:
+    // - New customers REQUIRE a valid email address.
+    // - Partial overwrite of an existing customer preserves existing email when omitted/blank, and validates when supplied.
+    let email = existingCustomer?.email || '';
+    if (rawEmail) {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
+        invalidRows.push({
+          row: rowNum,
+          field: 'email',
+          reason: `Invalid email format "${rawEmail}"`,
+          data: row
+        });
+        return;
+      }
+      email = rawEmail;
+    } else if (!existingCustomer) {
+      invalidRows.push({
+        row: rowNum,
+        field: 'email',
+        reason: 'Missing required email address',
+        data: row
+      });
+      return;
+    }
+
+    // 3. Validate MRR:
+    // - New customers REQUIRE a valid non-negative numeric MRR.
+    // - Partial overwrite preserves existing MRR when omitted or blank.
+    const hasMrrCol = hasCol('mrr');
+    const cleanedMrr = String(mrrRaw ?? '').replace(/[\$,€₹,\s]/g, '');
+    let numMrr = existingCustomer?.mrr ?? 0;
+    if (cleanedMrr !== '') {
+      const parsedMrr = Number(cleanedMrr);
+      if (isNaN(parsedMrr) || !Number.isFinite(parsedMrr) || parsedMrr < 0) {
+        invalidRows.push({
+          row: rowNum,
+          field: 'mrr',
+          reason: `Invalid MRR amount "${mrrRaw}"`,
+          data: row
+        });
+        return;
+      }
+      numMrr = parsedMrr;
+    } else if (!existingCustomer) {
+      invalidRows.push({
+        row: rowNum,
+        field: 'mrr',
+        reason: hasMrrCol ? 'Missing required MRR value' : 'Missing required mrr column for new customer',
+        data: row
+      });
+      return;
+    }
+
+    // 4. Validate signup_date:
+    // - New customers REQUIRE a valid, unambiguous signup_date.
+    // - Partial overwrite preserves existing signup_date when omitted, blank, or malformed (emitting a row-level warning on malformed input).
+    let signupDate = existingCustomer?.customerSince || '';
+    if (signupDateRaw) {
+      const parsedSignup = parseCsvDateStrict(signupDateRaw);
+      if (!parsedSignup.valid) {
+        if (existingCustomer) {
+          warnings.push({
+            row: rowNum,
+            rowNumber: rowNum,
+            field: 'signup_date',
+            value: signupDateRaw,
+            reason: `${parsedSignup.reason}; preserved existing signup_date (${existingCustomer.customerSince || 'unset'}).`
+          });
+        } else {
+          invalidRows.push({
+            row: rowNum,
+            field: 'signup_date',
+            reason: parsedSignup.reason || `Invalid signup_date format "${signupDateRaw}"`,
+            data: row
+          });
+          return;
+        }
+      } else {
+        signupDate = parsedSignup.normalized!;
+      }
+    } else if (!existingCustomer) {
+      invalidRows.push({
+        row: rowNum,
+        field: 'signup_date',
+        reason: 'Missing required signup_date for new customer',
+        data: row
+      });
+      return;
+    }
 
     /**
      * PARTIAL CSV OVERWRITE CLEARING POLICY (deduplicationMode = 'overwrite'):
      * - Omitted CSV column (!hasCol): PRESERVE the existing customer field value.
      * - Explicitly supplied blank cell (hasCol && value === ''):
      *   - Optional telemetry/metadata fields -> CLEARED (undefined, or 'Current' for payment_status).
-     *   - Identity/plan fields (customer_name, plan) -> PRESERVED to prevent accidental blanking.
+     *   - Identity/billing core fields (customer_name, email, mrr, signup_date, plan) -> PRESERVED to prevent accidental blanking.
+     * - Malformed/ambiguous date values -> emit row-level warning and PRESERVE existing valid date.
      * - New customers with missing telemetry remain 'Insufficient Data' (riskScore = 0).
      */
     const custId = existingCustomer ? (rawCustId || existingCustomer.customerId || existingCustomer.id) : tentativeCustId;
-    const fallbackName = rawEmail ? rawEmail.split('@')[0].replace(/[._-]/g, ' ').replace(/\b\w/g, l => l.toUpperCase()) : `Account #${rowNum}`;
+    const fallbackName = email ? email.split('@')[0].replace(/[._-]/g, ' ').replace(/\b\w/g, l => l.toUpperCase()) : `Account #${rowNum}`;
     const custName = rawCustName || (existingCustomer?.name || fallbackName);
     const mergedCompanyName = rawCustName || (existingCustomer?.company_name || custName);
 
@@ -4977,10 +6139,11 @@ Return a strictly valid JSON object matching this schema:
         ? existingCustomer.plan || 'Unassigned'
         : normalizeExplicitCustomerPlan(planRaw);
 
-    // 6. Merge optional last_login / last_login_days
+    // 6. Merge optional last_login / last_login_days (with strict date validation + warning preservation)
     const hasLoginCol = hasCol('last_login', 'last_activity_date', 'last_login_date', 'last_login_days_ago', 'last_login_days');
     let daysSinceLogin: number | undefined = undefined;
     let resolvedLastLoginDate: string | undefined = undefined;
+    let lastLoginInvalidWarning = false;
     if (!hasLoginCol && existingCustomer) {
       daysSinceLogin = existingCustomer.last_login_days_ago;
       resolvedLastLoginDate = existingCustomer.last_login_date || existingCustomer.last_activity_date;
@@ -4991,10 +6154,26 @@ Return a strictly valid JSON object matching this schema:
       daysSinceLogin = Math.max(0, Math.round(Number(lastLoginDaysRaw)));
       resolvedLastLoginDate = new Date(Date.now() - daysSinceLogin * 86400000).toISOString().split('T')[0];
     } else if (lastLoginRaw) {
-      const parsedLastLogin = Date.parse(lastLoginRaw);
-      if (!isNaN(parsedLastLogin)) {
-        daysSinceLogin = Math.max(0, Math.floor((Date.now() - parsedLastLogin) / 86400000));
-        resolvedLastLoginDate = new Date(parsedLastLogin).toISOString().split('T')[0];
+      const parsedLogin = parseCsvDateStrict(lastLoginRaw);
+      if (parsedLogin.valid && parsedLogin.normalized) {
+        const parsedMs = Date.parse(parsedLogin.normalized);
+        daysSinceLogin = Math.max(0, Math.floor((Date.now() - parsedMs) / 86400000));
+        resolvedLastLoginDate = parsedLogin.normalized;
+      } else {
+        lastLoginInvalidWarning = true;
+        warnings.push({
+          row: rowNum,
+          rowNumber: rowNum,
+          field: 'last_login_date',
+          value: lastLoginRaw,
+          reason: existingCustomer
+            ? `${parsedLogin.reason}; preserved existing value.`
+            : `${parsedLogin.reason}; ignored invalid date on new row.`
+        });
+        if (existingCustomer) {
+          daysSinceLogin = existingCustomer.last_login_days_ago;
+          resolvedLastLoginDate = existingCustomer.last_login_date || existingCustomer.last_activity_date;
+        }
       }
     }
 
@@ -5070,6 +6249,7 @@ Return a strictly valid JSON object matching this schema:
     const hasRenewalCol = hasCol('renewal_date');
     let mergedRenewalDate: string | undefined = undefined;
     let renewalDaysLeft: number | undefined = undefined;
+    let renewalInvalidWarning = false;
     if (!hasRenewalCol && existingCustomer) {
       mergedRenewalDate = existingCustomer.renewal_date;
       if (mergedRenewalDate && !isNaN(Date.parse(mergedRenewalDate))) {
@@ -5077,9 +6257,31 @@ Return a strictly valid JSON object matching this schema:
       } else if (existingCustomer.renewalDaysLeft !== undefined) {
         renewalDaysLeft = existingCustomer.renewalDaysLeft;
       }
-    } else if (renewalDateRaw && !isNaN(Date.parse(renewalDateRaw))) {
-      mergedRenewalDate = renewalDateRaw;
-      renewalDaysLeft = Math.max(0, Math.round((Date.parse(renewalDateRaw) - Date.now()) / 86400000));
+    } else if (renewalDateRaw) {
+      const parsedRenewal = parseCsvDateStrict(renewalDateRaw);
+      if (parsedRenewal.valid && parsedRenewal.normalized) {
+        mergedRenewalDate = parsedRenewal.normalized;
+        renewalDaysLeft = Math.max(0, Math.round((Date.parse(parsedRenewal.normalized) - Date.now()) / 86400000));
+      } else {
+        renewalInvalidWarning = true;
+        warnings.push({
+          row: rowNum,
+          rowNumber: rowNum,
+          field: 'renewal_date',
+          value: renewalDateRaw,
+          reason: existingCustomer?.renewal_date
+            ? `${parsedRenewal.reason}; preserved existing renewal_date (${existingCustomer.renewal_date}).`
+            : `${parsedRenewal.reason}; ignored invalid date without blocking import.`
+        });
+        if (existingCustomer) {
+          mergedRenewalDate = existingCustomer.renewal_date;
+          if (mergedRenewalDate && !isNaN(Date.parse(mergedRenewalDate))) {
+            renewalDaysLeft = Math.max(0, Math.round((Date.parse(mergedRenewalDate) - Date.now()) / 86400000));
+          } else {
+            renewalDaysLeft = existingCustomer.renewalDaysLeft;
+          }
+        }
+      }
     }
 
     const hasUsageCol = hasCol('usage_score_percent');
@@ -5098,18 +6300,37 @@ Return a strictly valid JSON object matching this schema:
       mergedActiveUsers = Number(activeUsersRaw);
     }
 
-    let usageTrend = 0;
+    let usageTrend: number | undefined = undefined;
     if (mergedUsageScore !== undefined) {
       usageTrend = mergedUsageScore < 50 ? -(50 - mergedUsageScore) : Math.min(40, mergedUsageScore - 50);
-    } else if (daysSinceLogin !== undefined) {
-      usageTrend = daysSinceLogin > 14 ? -35 : 0;
-    } else if (existingCustomer && !hasUsageCol && !hasLoginCol) {
-      usageTrend = existingCustomer.usageTrendPercentage ?? 0;
+    } else if (existingCustomer && !hasUsageCol) {
+      usageTrend = existingCustomer.usageTrendPercentage ?? undefined;
     }
 
-    // Merge optional contact/owner/narrative metadata (omitted -> preserve; blank -> clear)
+    // Merge optional contact/owner/narrative metadata (omitted -> preserve; blank -> clear; invalid date -> warn & preserve)
     const mergedPhone = hasCol('phone') ? ((row['phone'] || '').trim() || undefined) : existingCustomer?.phone;
-    const mergedLastPurchase = hasCol('last_purchase_date') ? ((row['last_purchase_date'] || '').trim() || undefined) : existingCustomer?.last_purchase_date;
+    const rawLastPurchase = (row['last_purchase_date'] || '').trim();
+    let mergedLastPurchase: string | undefined = existingCustomer?.last_purchase_date;
+    if (hasCol('last_purchase_date')) {
+      if (!rawLastPurchase) {
+        mergedLastPurchase = undefined;
+      } else {
+        const parsedPurchase = parseCsvDateStrict(rawLastPurchase);
+        if (parsedPurchase.valid && parsedPurchase.normalized) {
+          mergedLastPurchase = parsedPurchase.normalized;
+        } else {
+          warnings.push({
+            row: rowNum,
+            rowNumber: rowNum,
+            field: 'last_purchase_date',
+            value: rawLastPurchase,
+            reason: existingCustomer?.last_purchase_date
+              ? `${parsedPurchase.reason}; preserved existing value.`
+              : `${parsedPurchase.reason}; ignored invalid date.`
+          });
+        }
+      }
+    }
     const mergedTotalSpent = hasCol('total_spent')
       ? (!isNaN(Number(row['total_spent'])) && Number(row['total_spent']) > 0 ? Number(row['total_spent']) : undefined)
       : existingCustomer?.total_spent;
@@ -5122,14 +6343,14 @@ Return a strictly valid JSON object matching this schema:
     const mergedRiskReason = hasCol('risk_reason') ? (riskReasonRaw || undefined) : existingCustomer?.risk_reason;
     const mergedRecActionInput = hasCol('recommended_action') ? (recActionRaw || undefined) : existingCustomer?.recommended_action;
 
-    // Detect if any telemetry column was explicitly cleared on overwrite
+    // Detect if any telemetry column was explicitly cleared on overwrite (malformed dates do NOT count as explicit clears)
     const clearedAnyTelemetryCol = Boolean(
       existingCustomer && (
-        (hasLoginCol && daysSinceLogin === undefined) ||
+        (hasLoginCol && !lastLoginInvalidWarning && daysSinceLogin === undefined) ||
         (hasTicketsCol && parsedTickets === undefined) ||
         (hasNpsCol && parsedNps === null) ||
         (hasPaymentCol && paymentStatusRaw === '') ||
-        (hasRenewalCol && mergedRenewalDate === undefined) ||
+        (hasRenewalCol && !renewalInvalidWarning && mergedRenewalDate === undefined) ||
         (hasUsageCol && mergedUsageScore === undefined) ||
         (hasRiskCol && parsedExplicitRisk === null) ||
         (hasHealthCol && parsedHealthScore === null)
@@ -5150,12 +6371,12 @@ Return a strictly valid JSON object matching this schema:
         : null;
 
     // Transparent Rule-Based Churn Risk Scoring computed on the MERGED customer record
+    // Note: bare renewal_date without activity, usage, support, NPS, or payment-trouble signals is NOT sufficient evidence to label a customer Healthy/Low Risk.
     const hasRuleTelemetry =
       daysSinceLogin !== undefined ||
       parsedTickets !== undefined ||
       parsedNps !== null ||
       mappedPaymentStatus !== 'Current' ||
-      renewalDaysLeft !== undefined ||
       mergedUsageScore !== undefined;
 
     const hasTelemetrySignal =
@@ -5175,7 +6396,7 @@ Return a strictly valid JSON object matching this schema:
       factors.push({
         factor: 'Insufficient telemetry data',
         points: 0,
-        description: 'Core billing fields imported without login, usage, support, NPS, renewal, or payment-failure telemetry. Connect an analytics or support source before scoring churn risk.',
+        description: 'Core billing fields imported without login, usage, support, NPS, or payment-failure telemetry. Connect an analytics or support source before scoring churn risk.',
         category: 'usage'
       });
     } else {
@@ -5271,15 +6492,7 @@ Return a strictly valid JSON object matching this schema:
         }
       }
 
-      if (renewalDaysLeft !== undefined && renewalDaysLeft <= 30) {
-        riskScore += 10;
-        factors.push({
-          factor: `Renewal in ${renewalDaysLeft} day(s)`,
-          points: 10,
-          description: 'Upcoming contract renewal increases urgency.',
-          category: 'payment'
-        });
-      }
+      // Renewal proximity contributes to Urgency tier (Immediate / This Week / Soon) ONLY, never churn risk probability.
 
       if (externalBaseRisk !== null && externalBaseRisk > riskScore) {
         const label = hasRiskCol
@@ -5331,9 +6544,13 @@ Return a strictly valid JSON object matching this schema:
 
     const domain = email.split('@')[1] || '';
     const effectiveTickets = parsedTickets ?? 0;
-    const effectiveLoginDays = daysSinceLogin ?? 0;
+    const effectiveLoginDays = daysSinceLogin ?? existingCustomer?.lastLoginDays;
+    const effectiveScoringSource = existingCustomer && existingCustomer.isAiAnalyzed && !hasRuleTelemetry && !hasRiskCol && !hasHealthCol && !clearedAnyTelemetryCol
+      ? existingCustomer.scoringSource
+      : scoringSource;
+    const effectiveIsAiAnalyzed = existingCustomer && !hasTelemetrySignal ? false : Boolean(existingCustomer?.isAiAnalyzed && !hasRuleTelemetry);
 
-    const newCustomer: Customer = {
+    const baseCustomer: Customer = {
       ...(existingCustomer || {}),
       id: custId,
       customerId: custId,
@@ -5369,11 +6586,11 @@ Return a strictly valid JSON object matching this schema:
       mrr: numMrr,
       ltv: numMrr * 12,
       customerSince: signupDate,
-      lastLoginDays: effectiveLoginDays,
+      lastLoginDays: effectiveLoginDays as any,
       openTicketsCount: effectiveTickets,
       paymentStatus: mappedPaymentStatus,
-      usageTrendPercentage: usageTrend,
-      emailOpenRate: parsedNps !== null && parsedNps >= 8 ? 65 : (parsedNps !== null ? 30 : (existingCustomer?.emailOpenRate ?? 40)),
+      usageTrendPercentage: usageTrend as any,
+      emailOpenRate: existingCustomer?.emailOpenRate as any,
       npsScore: parsedNps ?? undefined,
       riskScore,
       riskCategory,
@@ -5388,10 +6605,8 @@ Return a strictly valid JSON object matching this schema:
         : { day30: 0, day60: 0, day90: 0 },
       recommendedAction,
       lastAnalyzedAt: new Date().toISOString(),
-      isAiAnalyzed: existingCustomer && !hasTelemetrySignal ? false : Boolean(existingCustomer?.isAiAnalyzed && !hasRuleTelemetry),
-      scoringSource: existingCustomer && existingCustomer.isAiAnalyzed && !hasRuleTelemetry && !hasRiskCol && !hasHealthCol && !clearedAnyTelemetryCol
-        ? existingCustomer.scoringSource
-        : scoringSource,
+      isAiAnalyzed: effectiveIsAiAnalyzed,
+      scoringSource: effectiveScoringSource,
       supportTickets: existingCustomer?.supportTickets || [],
       paymentHistory: existingCustomer?.paymentHistory || [],
       loginHistory: existingCustomer?.loginHistory || [],
@@ -5402,13 +6617,22 @@ Return a strictly valid JSON object matching this schema:
       isDemo: false,
       is_demo_data: false
     };
+    const newCustomer = enrichCustomerWithAttentionMetadata(baseCustomer);
 
-    validCustomers.push(newCustomer);
-
-    if (existingIndex >= 0) {
+    if (intraIdx >= 0) {
+      validCustomers[intraIdx] = newCustomer;
       overwrittenCount++;
     } else {
-      newlyAddedCount++;
+      const pos = validCustomers.length;
+      validCustomers.push(newCustomer);
+      validIndexById.set(newCustomer.id, pos);
+      if (newCustomer.customerId) validIndexById.set(newCustomer.customerId, pos);
+      if (newCustomer.email) validIndexByEmail.set(newCustomer.email.toLowerCase(), pos);
+      if (existingIndex >= 0) {
+        overwrittenCount++;
+      } else {
+        newlyAddedCount++;
+      }
     }
   });
 
@@ -5419,10 +6643,12 @@ Return a strictly valid JSON object matching this schema:
       totalRows: records.length,
       validRowsCount: validCustomers.length,
       failedRowsCount: invalidRows.length,
+      warningsCount: warnings.length,
       skippedDuplicatesCount,
       overwrittenCount,
       newlyAddedCount,
       errors: invalidRows,
+      warnings,
       previewRows: validCustomers.slice(0, 10)
     });
   }
@@ -5450,6 +6676,7 @@ Return a strictly valid JSON object matching this schema:
   if (fbCtx && validCustomers.length > 0) {
     await firebaseBackend.customers.batchUpsert(fbCtx, validCustomers).catch(() => {});
   }
+  await computeAndPersistWorkspaceWeeklyBrief(targetWorkspace).catch(() => {});
 
   // Calculate live workspace dashboard stats
   const workspaceCustomers = customersDatabase.filter(c => (c.workspaceId || 'ws-default') === targetWorkspace);
@@ -5526,11 +6753,13 @@ Return a strictly valid JSON object matching this schema:
     totalRows: records.length,
     validRowsCount: validCustomers.length,
     failedRowsCount: invalidRows.length,
+    warningsCount: warnings.length,
     importedCount: validCustomers.length,
     skippedCount: skippedDuplicatesCount,
     overwrittenCount,
     newlyAddedCount,
     errors: invalidRows,
+    warnings,
     documentSummary,
     fileType: isPdf ? 'pdf' : 'csv',
     storagePath: storedFileMeta.path || null,
@@ -5544,6 +6773,8 @@ Return a strictly valid JSON object matching this schema:
     },
     message: isPdf
       ? `Successfully extracted and imported ${validCustomers.length} customer records from "${fileName}" via Gemini AI.`
+      : warnings.length > 0
+      ? `Imported ${validCustomers.length} customer record(s) with ${warnings.length} row-level warning(s).`
       : `Successfully imported ${validCustomers.length} customer records into Churnveda active retention tracking.`
   });
 });
@@ -5593,57 +6824,143 @@ app.get('/api/alerts', requireAuth, async (req, res) => {
 
 app.post('/api/alerts/trigger-daily', requireAuth, async (req, res) => {
   const targetWorkspace = (req as any).workspaceId as string;
-  const fbCtx = getFirebaseCtx(req);
-  const limits = getWorkspacePlanLimits(targetWorkspace);
-  const topLimit = limits.topAtRiskCustomers || 5;
-  const atRisk = customersDatabase
-    .filter(
-      c =>
-        (c.workspaceId || 'ws-default') === targetWorkspace &&
-        c.status !== 'saved' &&
-        c.status !== 'churned' &&
-        isAtRiskScore(c.riskScore)
-    )
-    .sort((a, b) => (b.riskScore - a.riskScore) || ((b.mrr || 0) - (a.mrr || 0)))
-    .slice(0, topLimit);
-  const totalMrrRisk = atRisk.reduce((acc, c) => acc + c.mrr, 0);
-
-  const newAlert: DailyAlert & { workspaceId?: string } = {
-    id: `alert-${Date.now()}`,
-    workspaceId: targetWorkspace,
-    timestamp: new Date().toISOString(),
-    title: `Daily 9:00 AM Digest: ${atRisk.length} customers moved to high-risk today`,
-    customersCount: atRisk.length,
-    mrrAtRisk: totalMrrRisk,
-    customers: atRisk.map(c => ({
-      id: c.id,
-      name: c.name,
-      score: c.riskScore,
-      mrr: c.mrr,
-      action: c.recommendedAction
-    })),
-    sentViaEmail: true,
-    sentViaSlack: true
-  };
-
-  dailyAlerts.unshift(newAlert);
-  if (fbCtx) {
-    await firebaseBackend.alerts.upsert(fbCtx, newAlert).catch(() => {});
+  const scanQuota = reserveDailyScanSlot(targetWorkspace);
+  if (!scanQuota.allowed) {
+    return sendScanLimitReachedResponse(res, scanQuota);
   }
-  res.json({ success: true, alert: newAlert });
+
+  try {
+    const fbCtx = getFirebaseCtx(req);
+    const limits = getWorkspacePlanLimits(targetWorkspace);
+    const topLimit = limits.topAtRiskCustomers || 5;
+    const atRisk = customersDatabase
+      .filter(
+        c =>
+          (c.workspaceId || 'ws-default') === targetWorkspace &&
+          c.status !== 'saved' &&
+          c.status !== 'churned' &&
+          isAtRiskScore(c.riskScore)
+      )
+      .sort((a, b) => (b.riskScore - a.riskScore) || ((b.mrr || 0) - (a.mrr || 0)))
+      .slice(0, topLimit);
+    const totalMrrRisk = atRisk.reduce((acc, c) => acc + c.mrr, 0);
+
+    const newAlert: DailyAlert & { workspaceId?: string } = {
+      id: `alert-${Date.now()}`,
+      workspaceId: targetWorkspace,
+      timestamp: new Date().toISOString(),
+      title: `Daily 9:00 AM Digest: ${atRisk.length} customers moved to high-risk today`,
+      customersCount: atRisk.length,
+      mrrAtRisk: totalMrrRisk,
+      customers: atRisk.map(c => ({
+        id: c.id,
+        name: c.name,
+        score: c.riskScore,
+        mrr: c.mrr,
+        action: c.recommendedAction
+      })),
+      sentViaEmail: true,
+      sentViaSlack: true
+    };
+
+    dailyAlerts.unshift(newAlert);
+    if (fbCtx) {
+      await firebaseBackend.alerts.upsert(fbCtx, newAlert).catch(() => {});
+    }
+    await computeAndPersistWorkspaceWeeklyBrief(targetWorkspace, { resetGeneratedAt: true }).catch(() => {});
+    res.json({
+      success: true,
+      alert: newAlert,
+      quota: {
+        limit: scanQuota.limit,
+        used: scanQuota.current,
+        remaining: scanQuota.remaining,
+        resetsAt: scanQuota.resetsAt
+      }
+    });
+  } catch (err: any) {
+    releaseDailyScanSlot(targetWorkspace, scanQuota.date);
+    res.status(500).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Daily alert scan failed')
+    });
+  }
+});
+
+// 10B. Weekly Top 5 Attention Brief Endpoints (Authenticated + Tenant Isolated + Persisted in DB)
+app.get('/api/briefs/weekly', requireAuth, async (req, res) => {
+  try {
+    const targetWorkspace = (req as any).workspaceId as string;
+    await hydrateWorkspaceCustomersFromFirebase(getFirebaseCtx(req));
+
+    // Hydrate workspace customers from persistent DB if memory has none after cold restart
+    const hasInMemory = customersDatabase.some(c => (c.workspaceId || 'ws-default') === targetWorkspace);
+    if (!hasInMemory) {
+      const persistedCustomers = await db.customers.listByWorkspace(targetWorkspace).catch(() => []);
+      if (persistedCustomers.length > 0) {
+        customersDatabase.push(...persistedCustomers);
+      }
+    }
+
+    const hasLiveCustomers = customersDatabase.some(c => (c.workspaceId || 'ws-default') === targetWorkspace);
+    const existingBrief = (await db.weeklyBriefs.getLatest(targetWorkspace).catch(() => null)) as WeeklyAttentionBrief | null;
+
+    if (existingBrief && !hasLiveCustomers) {
+      return res.json({ success: true, brief: existingBrief, source: 'persisted' });
+    }
+
+    const toneParam = typeof req.query.tone === 'string' && ['Empathetic', 'Professional', 'Direct'].includes(req.query.tone)
+      ? (req.query.tone as 'Empathetic' | 'Professional' | 'Direct')
+      : 'Empathetic';
+    const brief = await computeAndPersistWorkspaceWeeklyBrief(targetWorkspace, {
+      tone: toneParam,
+      resetGeneratedAt: false
+    });
+    return res.json({ success: true, brief, source: existingBrief ? 'refreshed' : 'generated' });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to load weekly attention brief')
+    });
+  }
+});
+
+app.post('/api/briefs/weekly/generate', requireAuth, async (req, res) => {
+  try {
+    const targetWorkspace = (req as any).workspaceId as string;
+    await hydrateWorkspaceCustomersFromFirebase(getFirebaseCtx(req));
+    const rawTone = req.body?.tone;
+    const tone: 'Empathetic' | 'Professional' | 'Direct' =
+      rawTone === 'Professional' || rawTone === 'Direct' ? rawTone : 'Empathetic';
+    const senderName = typeof req.body?.senderName === 'string' && req.body.senderName.trim()
+      ? req.body.senderName.trim().slice(0, 80)
+      : 'Customer Success Team';
+
+    const brief = await computeAndPersistWorkspaceWeeklyBrief(targetWorkspace, {
+      resetGeneratedAt: true,
+      tone,
+      senderName
+    });
+    return res.json({ success: true, brief });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to generate weekly attention brief')
+    });
+  }
 });
 
 app.post('/api/alerts/test-slack', requireAuth, async (req, res) => {
   const { channel = '#growth-retention', slackWebhook, email } = req.body || {};
   const targetWorkspace = (req as any).workspaceId as string;
   const workspaceCustomers = customersDatabase.filter(c => (c.workspaceId || 'ws-default') === targetWorkspace);
-  const atRisk = workspaceCustomers
-    .filter(c => c.status !== 'saved' && c.status !== 'churned' && isAtRiskScore(c.riskScore))
-    .sort((a, b) => (b.riskScore - a.riskScore) || ((b.mrr || 0) - (a.mrr || 0)));
+  const unifiedBrief = buildWeeklyAttentionBrief({ customers: workspaceCustomers, workspaceId: targetWorkspace });
+  const topAccountPriority = unifiedBrief.top5[0];
+  const topAccount = topAccountPriority?.customer;
+  const qualifyingCount = unifiedBrief.qualifyingCount;
 
-  const topAccount = atRisk[0];
   const summaryLine = topAccount
-    ? `${atRisk.length} at-risk account(s) flagged. Top priority: ${topAccount.name} (Risk ${topAccount.riskScore}/100${topAccount.mrr ? `, $${topAccount.mrr}/mo MRR` : ''}).`
+    ? `${qualifyingCount} qualifying account(s) flagged. Top priority: ${topAccount.name} (Risk ${topAccountPriority.riskScore}/100, Urgency: ${topAccountPriority.urgencyLabel}${topAccount.mrr ? `, $${topAccount.mrr}/mo MRR` : ''}).`
     : `No high-risk accounts flagged across ${workspaceCustomers.length} monitored account(s).`;
 
   const payload = {
@@ -5756,10 +7073,10 @@ app.get('/api/export', requireAuth, async (req, res) => {
     c.ltv,
     c.riskScore,
     sanitizeCsvValue(c.riskCategory),
-    c.lastLoginDays,
-    c.openTicketsCount,
+    typeof c.lastLoginDays === 'number' && Number.isFinite(c.lastLoginDays) ? c.lastLoginDays : '',
+    typeof c.openTicketsCount === 'number' && Number.isFinite(c.openTicketsCount) ? c.openTicketsCount : '',
     sanitizeCsvValue(c.paymentStatus),
-    sanitizeCsvValue(`${c.usageTrendPercentage}%`),
+    typeof c.usageTrendPercentage === 'number' && Number.isFinite(c.usageTrendPercentage) ? sanitizeCsvValue(`${c.usageTrendPercentage}%`) : '',
     sanitizeCsvValue(c.recommendedAction)
   ]);
 
@@ -7767,27 +9084,137 @@ export function getMonthKey(date: Date = new Date()): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
 }
 
-export function checkAndRecordScanUsage(workspaceId: string): { allowed: boolean; limit: number; current: number; error?: string } {
+export function getUtcDateKey(now: Date | number = new Date()): string {
+  const d = typeof now === 'number' ? new Date(now) : now;
+  return d.toISOString().slice(0, 10);
+}
+
+export function getNextUtcMidnightIso(now: Date | number = new Date()): string {
+  const d = typeof now === 'number' ? new Date(now) : now;
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 0, 0, 0)).toISOString();
+}
+
+export interface DailyScanQuotaResult {
+  allowed: boolean;
+  tier: 'starter' | 'growth' | 'pro';
+  edition: PlanEdition;
+  limit: number;
+  current: number;
+  remaining: number;
+  date: string;
+  resetsAt: string;
+  error?: string;
+}
+
+export function getDailyScanQuotaStatus(workspaceId: string, now: Date | number = new Date()): DailyScanQuotaResult {
   const tier = getWorkspacePlanTier(workspaceId);
   const edition = getWorkspacePlanEdition(workspaceId);
   const maxScans = getPlanLimits(tier, edition).aiScansPerDay;
-  const today = new Date().toISOString().slice(0, 10);
-  const current = workspaceDailyScans.get(workspaceId) || { date: today, count: 0 };
-  if (current.date !== today) {
-    current.date = today;
-    current.count = 0;
+  const date = getUtcDateKey(now);
+  const resetsAt = getNextUtcMidnightIso(now);
+  const existing = workspaceDailyScans.get(workspaceId);
+  const count = existing && existing.date === date ? existing.count : 0;
+  const allowed = maxScans === Infinity || count < maxScans;
+  const remaining = maxScans === Infinity ? Infinity : Math.max(0, maxScans - count);
+  return {
+    allowed,
+    tier,
+    edition,
+    limit: maxScans,
+    current: count,
+    remaining,
+    date,
+    resetsAt,
+    ...(allowed
+      ? {}
+      : {
+          error: `Daily AI Employee scan limit reached (${count}/${maxScans}) for your ${tier.toUpperCase()} (${getEditionLabel(edition)}) plan. Quota resets at ${resetsAt}.`
+        })
+  };
+}
+
+/**
+ * Atomically reserves one daily scan slot in Node's synchronous event loop
+ * (zero awaits between check and increment, preventing concurrent request bypass).
+ * Always pair with releaseDailyScanSlot(workspaceId, reservation.date) on failure/dedup.
+ */
+export function reserveDailyScanSlot(workspaceId: string, now: Date | number = new Date()): DailyScanQuotaResult {
+  const tier = getWorkspacePlanTier(workspaceId);
+  const edition = getWorkspacePlanEdition(workspaceId);
+  const maxScans = getPlanLimits(tier, edition).aiScansPerDay;
+  const date = getUtcDateKey(now);
+  const resetsAt = getNextUtcMidnightIso(now);
+
+  let entry = workspaceDailyScans.get(workspaceId);
+  if (!entry || entry.date !== date) {
+    entry = { date, count: 0 };
+    workspaceDailyScans.set(workspaceId, entry);
   }
-  if (maxScans !== Infinity && current.count >= maxScans) {
+
+  if (maxScans !== Infinity && entry.count >= maxScans) {
     return {
       allowed: false,
+      tier,
+      edition,
       limit: maxScans,
-      current: current.count,
-      error: `Daily AI Employee scan limit reached (${current.count}/${maxScans}) for your ${tier.toUpperCase()} (${getEditionLabel(edition)}) plan. Upgrade your plan edition or tier to increase daily scans.`
+      current: entry.count,
+      remaining: 0,
+      date,
+      resetsAt,
+      error: `Daily AI Employee scan limit reached (${entry.count}/${maxScans}) for your ${tier.toUpperCase()} (${getEditionLabel(edition)}) plan. Quota resets at ${resetsAt}.`
     };
   }
-  current.count++;
-  workspaceDailyScans.set(workspaceId, current);
-  return { allowed: true, limit: maxScans, current: current.count };
+
+  entry.count += 1;
+  workspaceDailyScans.set(workspaceId, entry);
+  const remaining = maxScans === Infinity ? Infinity : Math.max(0, maxScans - entry.count);
+  return {
+    allowed: true,
+    tier,
+    edition,
+    limit: maxScans,
+    current: entry.count,
+    remaining,
+    date,
+    resetsAt
+  };
+}
+
+/**
+ * Refunds a reserved daily scan slot when a scan fails or is deduplicated.
+ * Safe across UTC midnight rollover: ignores release if bucket date no longer matches.
+ */
+export function releaseDailyScanSlot(workspaceId: string, dateKey: string): void {
+  const entry = workspaceDailyScans.get(workspaceId);
+  if (!entry || entry.date !== dateKey) return;
+  entry.count = Math.max(0, entry.count - 1);
+  workspaceDailyScans.set(workspaceId, entry);
+}
+
+export function sendScanLimitReachedResponse(res: express.Response, quota: DailyScanQuotaResult) {
+  return res.status(403).json({
+    success: false,
+    code: 'SCAN_LIMIT_REACHED',
+    error: quota.error || 'Daily AI scan limit reached for your plan.',
+    tier: quota.tier,
+    edition: quota.edition,
+    limit: quota.limit,
+    current: quota.current,
+    remaining: 0,
+    resetsAt: quota.resetsAt
+  });
+}
+
+export function checkAndRecordScanUsage(workspaceId: string, now: Date | number = new Date()): { allowed: boolean; limit: number; current: number; date: string; resetsAt: string; error?: string } {
+  const res = reserveDailyScanSlot(workspaceId, now);
+  return {
+    allowed: res.allowed,
+    limit: res.limit,
+    current: res.current,
+    date: res.date,
+    resetsAt: res.resetsAt,
+    error: res.error
+  };
 }
 
 export function filterRecordsByHistoryWindow<T>(
@@ -8114,19 +9541,31 @@ async function activateWorkspaceFromCashfreePayment(params: {
   currency: CashfreeCurrency;
   paidAmount: number;
   paymentMethodType?: string;
+  cashfreeSubscriptionId?: string;
+  cfSubscriptionId?: string;
+  cashfreePlanId?: string;
+  isRenewal?: boolean;
+  eventTimeIso?: string;
   rawEvent?: any;
-  source: 'verify_endpoint' | 'webhook';
+  source: 'verify_endpoint' | 'webhook' | 'subscription_webhook' | 'subscription_verify';
 }): Promise<{ alreadyProcessed: boolean; subscription: DbSubscription; paymentId: string }> {
   const billingPlan = getAuthoritativeBillingPlan(params.tier, params.billingCycle, 'standard');
   const paymentRef = params.cfPaymentId ? `cf_pay_${params.cfPaymentId}` : `cf_ord_${params.orderId}`;
-  const idempotencyKey = `cashfree_paid:${params.orderId}`;
+  const idempotencyKey = params.cashfreeSubscriptionId && params.cfPaymentId
+    ? `cashfree_sub_pay:${params.cashfreeSubscriptionId}:${params.cfPaymentId}`
+    : `cashfree_paid:${params.orderId}`;
 
   const isNew = await db.webhookEvents.recordIfNew(
     paymentRef,
-    params.source === 'webhook' ? 'CASHFREE_PAYMENT_SUCCESS_WEBHOOK' : 'CASHFREE_ORDER_VERIFIED',
+    params.source === 'subscription_webhook'
+      ? 'CASHFREE_SUBSCRIPTION_PAYMENT_SUCCESS'
+      : params.source === 'webhook'
+        ? 'CASHFREE_PAYMENT_SUCCESS_WEBHOOK'
+        : 'CASHFREE_ORDER_VERIFIED',
     idempotencyKey,
     {
       orderId: params.orderId,
+      cashfreeSubscriptionId: params.cashfreeSubscriptionId || null,
       cfPaymentId: params.cfPaymentId || null,
       tier: params.tier,
       billingCycle: params.billingCycle,
@@ -8138,14 +9577,53 @@ async function activateWorkspaceFromCashfreePayment(params: {
   );
 
   const existingSub = subscriptionsDatabase.find(s => s.workspace_id === params.workspaceId);
-  if (!isNew && existingSub && existingSub.payment_verification_status === 'verified' && existingSub.payment_id === paymentRef) {
-    return { alreadyProcessed: true, subscription: existingSub, paymentId: paymentRef };
+  if (
+    !isNew &&
+    existingSub &&
+    existingSub.payment_verification_status === 'verified' &&
+    ((params.isRenewal && existingSub.payment_id === paymentRef) ||
+      (!params.isRenewal && (existingSub.razorpay_verification_order_id === params.orderId || existingSub.payment_id === paymentRef)))
+  ) {
+    return { alreadyProcessed: true, subscription: existingSub, paymentId: existingSub.payment_id || paymentRef };
   }
 
   const now = new Date();
   const nowIso = now.toISOString();
+  const incomingEventIso = params.eventTimeIso || nowIso;
+  const incomingEventMs = new Date(incomingEventIso).getTime();
+  const existingLastEventStr = (existingSub as any)?.last_webhook_event_at;
+  const existingLastEventMs = existingLastEventStr ? new Date(existingLastEventStr).getTime() : 0;
+
+  // Never allow a delayed out-of-order payment webhook to resurrect a newer cancellation or rewind last_webhook_event_at.
+  if (
+    existingSub &&
+    existingSub.status === 'cancelled' &&
+    Number.isFinite(incomingEventMs) &&
+    Number.isFinite(existingLastEventMs) &&
+    existingLastEventMs > 0 &&
+    incomingEventMs < existingLastEventMs
+  ) {
+    return { alreadyProcessed: true, subscription: existingSub, paymentId: existingSub.payment_id || paymentRef };
+  }
+
+  const nextLastWebhookEventAt =
+    Number.isFinite(existingLastEventMs) &&
+    existingLastEventMs > 0 &&
+    (!Number.isFinite(incomingEventMs) || existingLastEventMs > incomingEventMs)
+      ? existingLastEventStr
+      : incomingEventIso;
+
   const periodDays = params.billingCycle === 'annual' ? 365 : 30;
-  const nextBillingIso = new Date(now.getTime() + periodDays * 86400000).toISOString();
+  // On verified renewals, extend from the later of now or existing active period end so early charges preserve full time.
+  let basePeriodMs = now.getTime();
+  if (params.isRenewal && existingSub) {
+    const prevEndStr = (existingSub as any).current_period_end || existingSub.next_billing_at;
+    const prevEndMs = prevEndStr ? new Date(prevEndStr).getTime() : 0;
+    if (Number.isFinite(prevEndMs) && prevEndMs > basePeriodMs) {
+      basePeriodMs = prevEndMs;
+    }
+  }
+  const nextBillingIso = new Date(basePeriodMs + periodDays * 86400000).toISOString();
 
   let userRecord =
     (params.userId ? usersDatabase.find(u => u.id === params.userId) : undefined) ||
@@ -8153,6 +9631,10 @@ async function activateWorkspaceFromCashfreePayment(params: {
   if (!userRecord && params.userId) {
     userRecord = ((await db.users.getById(params.userId).catch(() => null)) as DbUser | null) || undefined;
   }
+
+  const resolvedCashfreePlanId = params.cashfreePlanId || existingSub?.cashfree_plan_id || resolveCashfreePlanId(params.tier, params.billingCycle) || undefined;
+  const resolvedCashfreeSubId = params.cashfreeSubscriptionId || (existingSub as any)?.cashfree_subscription_id || undefined;
+  const resolvedCfSubId = params.cfSubscriptionId || (existingSub as any)?.cf_subscription_id || undefined;
 
   const updatedSub: DbSubscription = {
     ...(existingSub || {
@@ -8174,35 +9656,53 @@ async function activateWorkspaceFromCashfreePayment(params: {
     amount_usd: billingPlan.amount_usd,
     amount_inr: billingPlan.amount_inr,
     payment_id: paymentRef,
+    payment_provider: 'cashfree',
+    provider_subscription_id: resolvedCashfreeSubId,
+    provider_plan_id: resolvedCashfreePlanId,
+    provider_order_id: params.orderId,
+    provider_payment_id: paymentRef,
+    cashfree_subscription_id: resolvedCashfreeSubId,
+    cf_subscription_id: resolvedCfSubId,
+    cashfree_plan_id: resolvedCashfreePlanId,
+    cashfree_order_id: params.orderId,
+    cashfree_payment_id: paymentRef,
+    current_period_end: nextBillingIso,
     status: 'active',
     subscription_status: 'active',
     autopay_status: 'active',
     payment_method_type: params.paymentMethodType || 'cashfree',
     billing_frequency: params.billingCycle,
     next_billing_at: nextBillingIso,
-    mandate_authorized_at: nowIso,
+    mandate_authorized_at: existingSub?.mandate_authorized_at || nowIso,
     payment_verification_status: 'verified',
     razorpay_verification_order_id: params.orderId,
     razorpay_verification_payment_id: paymentRef,
+    refunded_amount: params.isRenewal ? 0 : ((existingSub as any)?.refunded_amount ?? 0),
+    last_webhook_event_at: nextLastWebhookEventAt,
     consent_accepted_at: existingSub?.consent_accepted_at || nowIso,
     updated_at: nowIso
-  };
+  } as any;
 
-  const subIdx = subscriptionsDatabase.findIndex(s => s.workspace_id === params.workspaceId);
-  if (subIdx >= 0) subscriptionsDatabase[subIdx] = updatedSub;
-  else subscriptionsDatabase.push(updatedSub);
-  await db.subscriptions.upsert(updatedSub as any).catch(() => {});
-
-  if (userRecord) {
-    userRecord.selected_plan = params.tier;
-    userRecord.plan_edition = 'standard';
-    userRecord.plan_price = billingPlan.amount_usd;
-    userRecord.billing_plan_id = billingPlan.id;
-    userRecord.billing_status = 'active';
-    userRecord.payment_status = 'paid';
-    userRecord.updated_at = nowIso;
-    await db.users.upsert(userRecord as any).catch(() => {});
-  }
+  const updatedUser: DbUser | null = userRecord
+    ? {
+        ...userRecord,
+        selected_plan: params.tier,
+        plan_edition: 'standard',
+        plan_price: billingPlan.amount_usd,
+        billing_plan_id: billingPlan.id,
+        billing_status: 'active',
+        payment_status: 'paid',
+        autopay_status: 'active',
+        subscription_start_date: userRecord.subscription_start_date || nowIso,
+        current_period_end: nextBillingIso,
+        payment_provider: 'cashfree',
+        provider_subscription_id: resolvedCashfreeSubId || userRecord.provider_subscription_id,
+        provider_plan_id: resolvedCashfreePlanId || userRecord.provider_plan_id,
+        cashfree_subscription_id: resolvedCashfreeSubId || userRecord.cashfree_subscription_id,
+        cashfree_plan_id: resolvedCashfreePlanId || userRecord.cashfree_plan_id,
+        updated_at: nowIso
+      }
+    : null;
 
   const paymentRow: DbSubscriptionPayment = {
     id: `pay_${crypto.randomBytes(8).toString('hex')}`,
@@ -8210,20 +9710,49 @@ async function activateWorkspaceFromCashfreePayment(params: {
     user_id: userRecord?.id || params.userId,
     subscription_id: updatedSub.id,
     razorpay_payment_id: paymentRef,
+    payment_provider: 'cashfree',
+    provider_payment_id: paymentRef,
+    provider_order_id: params.orderId,
+    provider_subscription_id: resolvedCashfreeSubId,
+    cashfree_payment_id: paymentRef,
+    cashfree_order_id: params.orderId,
+    cashfree_subscription_id: resolvedCashfreeSubId,
     currency: params.currency,
     amount_usd: billingPlan.amount_usd,
     amount_cents: billingPlan.amount_cents,
     converted_inr_amount: params.currency === 'INR' ? params.paidAmount : billingPlan.amount_inr,
     settlement_status: 'settled',
+    refunded_amount: 0,
     raw_event: params.rawEvent || { provider: 'cashfree', orderId: params.orderId, source: params.source },
     created_at: nowIso,
     updated_at: nowIso
   };
 
+  // Persist all authoritative billing state BEFORE mutating in-memory caches; roll back webhook_events on failure so provider retries succeed.
+  try {
+    await db.subscriptions.upsert(updatedSub as any);
+    if (updatedUser) {
+      await db.users.upsert(updatedUser as any);
+    }
+    await db.subscriptionPayments.recordPayment(paymentRow);
+  } catch (dbErr) {
+    if (isNew) {
+      await db.webhookEvents.deleteByIdempotencyKey(idempotencyKey).catch(() => {});
+    }
+    throw dbErr;
+  }
+
+  const subIdx = subscriptionsDatabase.findIndex(s => s.workspace_id === params.workspaceId);
+  if (subIdx >= 0) subscriptionsDatabase[subIdx] = updatedSub;
+  else subscriptionsDatabase.push(updatedSub);
+
+  if (userRecord && updatedUser) {
+    Object.assign(userRecord, updatedUser);
+  }
+
   const existingPayIdx = subscriptionPaymentsDatabase.findIndex(p => p.razorpay_payment_id === paymentRef);
   if (existingPayIdx >= 0) subscriptionPaymentsDatabase[existingPayIdx] = paymentRow;
   else subscriptionPaymentsDatabase.push(paymentRow);
-  await db.subscriptionPayments.recordPayment(paymentRow).catch(() => {});
 
   await syncSubscriptionToFirestore({
     userId: userRecord?.id || params.userId || '',
@@ -8237,17 +9766,20 @@ async function activateWorkspaceFromCashfreePayment(params: {
     workspaceId: params.workspaceId,
     actorId: userRecord?.id || params.userId || 'cashfree_webhook',
     actorEmail: userRecord?.email || 'system@cashfree.webhook',
-    action: 'billing.cashfree_payment_verified',
+    action: params.isRenewal ? 'billing.cashfree_renewal_verified' : 'billing.cashfree_payment_verified',
     targetType: 'subscription',
-    targetId: params.orderId,
+    targetId: resolvedCashfreeSubId || params.orderId,
     metadata: {
       provider: 'cashfree',
       orderId: params.orderId,
+      cashfreeSubscriptionId: resolvedCashfreeSubId || null,
       paymentRef,
       tier: params.tier,
       billingCycle: params.billingCycle,
       currency: params.currency,
       paidAmount: params.paidAmount,
+      isRenewal: Boolean(params.isRenewal),
+      nextBillingAt: nextBillingIso,
       source: params.source
     }
   });
@@ -8298,8 +9830,17 @@ app.post('/api/billing/cashfree/create-order', requireAuth, async (req, res) => 
     const rawCycle = String(req.body?.billingCycle || req.body?.billing_cycle || 'monthly').trim().toLowerCase();
     const billingCycle: 'monthly' | 'annual' = rawCycle === 'annual' || rawCycle === 'yearly' ? 'annual' : 'monthly';
 
-    const rawCurrency = String(req.body?.currency || 'INR').trim().toUpperCase();
-    const currency: CashfreeCurrency = rawCurrency === 'USD' ? 'USD' : 'INR';
+    const rawCurrency = req.body?.currency !== undefined && req.body?.currency !== null && String(req.body.currency).trim() !== ''
+      ? req.body.currency
+      : 'INR';
+    const currency = parseCashfreeOrderCurrency(rawCurrency);
+    if (!currency) {
+      return res.status(400).json({
+        success: false,
+        code: 'INVALID_CURRENCY',
+        error: `Unsupported Cashfree order currency: ${String(rawCurrency)}. Only INR and USD are supported.`
+      });
+    }
 
     const customerPhone = sanitizeCashfreePhone(req.body?.customerPhone ?? req.body?.phone ?? (authUser as any).phone);
     if (!customerPhone) {
@@ -8444,6 +9985,9 @@ app.post('/api/billing/cashfree/verify-order', requireAuth, async (req, res) => 
     if (taggedWorkspace && taggedWorkspace !== workspaceId) {
       return res.status(403).json({ success: false, error: 'Order workspace mismatch.' });
     }
+    if (/^cv_(?:str|grw|ent)[my]_/i.test(orderId) && !verifyCashfreeOrderWorkspaceHash(orderId, workspaceId)) {
+      return res.status(403).json({ success: false, code: 'WORKSPACE_MISMATCH', error: 'Order ID does not belong to this workspace.' });
+    }
 
     if (cfOrder.order_status !== 'PAID') {
       return res.status(402).json({
@@ -8457,7 +10001,24 @@ app.post('/api/billing/cashfree/verify-order', requireAuth, async (req, res) => 
     const tier = normalizePlanTier(tracked?.tier || cfOrder.order_tags?.tier || authUser.selected_plan || 'starter');
     const billingCycle: 'monthly' | 'annual' =
       (tracked?.billingCycle || cfOrder.order_tags?.billing_cycle) === 'annual' ? 'annual' : 'monthly';
-    const currency: CashfreeCurrency = String(cfOrder.order_currency || 'INR').toUpperCase() === 'USD' ? 'USD' : 'INR';
+    const currency = parseCashfreeOrderCurrency(cfOrder.order_currency);
+    if (!currency) {
+      return res.status(400).json({
+        success: false,
+        verified: false,
+        code: 'INVALID_CURRENCY',
+        error: `Unsupported Cashfree order currency: ${String(cfOrder.order_currency || 'unknown')}.`
+      });
+    }
+    const taggedCurrency = cfOrder.order_tags?.currency ? parseCashfreeOrderCurrency(cfOrder.order_tags.currency) : null;
+    if (cfOrder.order_tags?.currency && taggedCurrency !== currency) {
+      return res.status(400).json({
+        success: false,
+        verified: false,
+        code: 'CURRENCY_MISMATCH',
+        error: 'Verified Cashfree order currency does not match the tagged currency.'
+      });
+    }
     const billingPlan = getAuthoritativeBillingPlan(tier, billingCycle, 'standard');
     const expectedAmount = currency === 'INR' ? billingPlan.amount_inr : billingPlan.amount_usd;
 
@@ -8521,7 +10082,15 @@ app.post('/api/billing/cashfree/webhook', async (req, res) => {
       });
     }
 
-    const rawBody: Buffer | string = (req as any).rawBody || JSON.stringify(req.body || {});
+    const rawBodyBuf = (req as any).rawBody;
+    if (!Buffer.isBuffer(rawBodyBuf)) {
+      return res.status(400).json({
+        success: false,
+        code: 'RAW_BODY_REQUIRED',
+        error: 'Raw webhook request body is required for signature verification.'
+      });
+    }
+    const rawBody: Buffer = rawBodyBuf;
     const timestamp = req.headers['x-webhook-timestamp'] as string | undefined;
     const signature = req.headers['x-webhook-signature'] as string | undefined;
 
@@ -8543,19 +10112,20 @@ app.post('/api/billing/cashfree/webhook', async (req, res) => {
     const eventType = String(req.body?.type || '').trim();
     const orderData = req.body?.data?.order || {};
     const paymentData = req.body?.data?.payment || {};
-    const orderId = String(orderData.order_id || '').trim();
+    const refundData = req.body?.data?.refund || {};
+    const orderId = String(orderData.order_id || refundData.order_id || '').trim();
+    const eventTimeTag = String(req.body?.event_time || timestamp || '');
 
     if (eventType === 'PAYMENT_SUCCESS_WEBHOOK' && isValidCashfreeOrderId(orderId)) {
       const tracked = pendingCashfreeOrders.get(orderId);
       let workspaceId = tracked?.workspaceId || orderData.order_tags?.workspace_id || '';
       let userId = tracked?.userId || orderData.order_tags?.user_id || '';
       let rawTier = tracked?.tier || orderData.order_tags?.tier || '';
-      let rawCycle = tracked?.billingCycle || orderData.order_tags?.billing_cycle || '';
+      let rawCycle = String(tracked?.billingCycle || orderData.order_tags?.billing_cycle || '').trim().toLowerCase();
       let verifiedAmount = Number(paymentData.payment_amount ?? orderData.order_amount ?? 0);
-      let currency: CashfreeCurrency =
-        String(paymentData.payment_currency || orderData.order_currency || 'INR').toUpperCase() === 'USD' ? 'USD' : 'INR';
+      let rawCurrency: unknown = paymentData.payment_currency || orderData.order_currency || '';
 
-      // If Cashfree API credentials are configured, re-fetch order server-side as source of truth
+      // If Cashfree API credentials are configured and tags are missing, re-fetch order server-side as source of truth
       if (cfg.configured && (!workspaceId || !rawTier)) {
         const remoteOrder = await fetchCashfreeOrder(orderId);
         if (remoteOrder.order_status !== 'PAID') {
@@ -8564,17 +10134,50 @@ app.post('/api/billing/cashfree/webhook', async (req, res) => {
         workspaceId = workspaceId || remoteOrder.order_tags?.workspace_id || '';
         userId = userId || remoteOrder.order_tags?.user_id || '';
         rawTier = rawTier || remoteOrder.order_tags?.tier || '';
-        rawCycle = rawCycle || remoteOrder.order_tags?.billing_cycle || '';
+        rawCycle = rawCycle || String(remoteOrder.order_tags?.billing_cycle || '').trim().toLowerCase();
         verifiedAmount = Number(remoteOrder.order_amount);
-        currency = String(remoteOrder.order_currency || currency).toUpperCase() === 'USD' ? 'USD' : 'INR';
+        rawCurrency = remoteOrder.order_currency || rawCurrency;
       }
 
       if (!workspaceId || !['starter', 'growth', 'pro'].includes(rawTier)) {
         return res.status(400).json({ success: false, error: 'Missing authoritative workspace or tier tags on order.' });
       }
+      if (/^cv_(?:str|grw|ent)[my]_/i.test(orderId) && !verifyCashfreeOrderWorkspaceHash(orderId, workspaceId)) {
+        return res.status(403).json({
+          success: false,
+          code: 'WORKSPACE_MISMATCH',
+          error: 'Order ID workspace hash does not match order_tags.workspace_id.'
+        });
+      }
+      if (rawCycle !== 'monthly' && rawCycle !== 'annual') {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_BILLING_CYCLE',
+          error: `Invalid billing cycle tag: ${rawCycle || 'missing'}.`
+        });
+      }
+      const currency = parseCashfreeOrderCurrency(rawCurrency);
+      if (!currency) {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_CURRENCY',
+          error: `Unsupported webhook currency: ${String(rawCurrency || 'missing')}.`
+        });
+      }
+      if (
+        paymentData.payment_currency &&
+        orderData.order_currency &&
+        parseCashfreeOrderCurrency(paymentData.payment_currency) !== parseCashfreeOrderCurrency(orderData.order_currency)
+      ) {
+        return res.status(400).json({
+          success: false,
+          code: 'CURRENCY_MISMATCH',
+          error: 'Payment currency does not match order currency.'
+        });
+      }
 
       const tier = normalizePlanTier(rawTier);
-      const billingCycle: 'monthly' | 'annual' = rawCycle === 'annual' ? 'annual' : 'monthly';
+      const billingCycle: 'monthly' | 'annual' = rawCycle;
       const billingPlan = getAuthoritativeBillingPlan(tier, billingCycle, 'standard');
       const expectedAmount = currency === 'INR' ? billingPlan.amount_inr : billingPlan.amount_usd;
 
@@ -8582,7 +10185,7 @@ app.post('/api/billing/cashfree/webhook', async (req, res) => {
         return res.status(400).json({ success: false, code: 'AMOUNT_MISMATCH', error: 'Webhook amount mismatch.' });
       }
 
-      await activateWorkspaceFromCashfreePayment({
+      const activated = await activateWorkspaceFromCashfreePayment({
         orderId,
         cfPaymentId: paymentData.cf_payment_id ? String(paymentData.cf_payment_id) : undefined,
         workspaceId,
@@ -8596,21 +10199,436 @@ app.post('/api/billing/cashfree/webhook', async (req, res) => {
         source: 'webhook'
       });
 
-      return res.json({ success: true, handled: eventType, orderId });
+      return res.json({ success: true, handled: eventType, orderId, alreadyProcessed: activated.alreadyProcessed });
     }
 
-    if (eventType === 'PAYMENT_FAILED_WEBHOOK' || eventType === 'PAYMENT_USER_DROPPED_WEBHOOK') {
+    if (
+      eventType === 'PAYMENT_PENDING_WEBHOOK' ||
+      eventType === 'PAYMENT_FAILED_WEBHOOK' ||
+      eventType === 'PAYMENT_USER_DROPPED_WEBHOOK'
+    ) {
       const wsId = orderData.order_tags?.workspace_id || pendingCashfreeOrders.get(orderId)?.workspaceId || 'unknown';
-      await db.auditLogs.record({
-        workspaceId: wsId,
-        actorId: 'cashfree_webhook',
-        actorEmail: 'system@cashfree.webhook',
-        action: eventType === 'PAYMENT_FAILED_WEBHOOK' ? 'billing.cashfree_payment_failed' : 'billing.cashfree_payment_dropped',
-        targetType: 'order',
-        targetId: orderId || 'unknown',
-        metadata: { provider: 'cashfree', eventType, paymentMessage: paymentData.payment_message || null }
+      const cfPayId = paymentData.cf_payment_id ? String(paymentData.cf_payment_id) : orderId || 'unknown';
+      const idemKey = `cashfree_${eventType.toLowerCase()}:${orderId || 'unknown'}:${cfPayId}`;
+      const isNew = await db.webhookEvents.recordIfNew(
+        `cf_${eventType.toLowerCase()}_${cfPayId}`,
+        `CASHFREE_${eventType}`,
+        idemKey,
+        { orderId, cfPaymentId: paymentData.cf_payment_id || null, paymentMessage: paymentData.payment_message || null },
+        wsId !== 'unknown' ? wsId : undefined
+      );
+      if (isNew) {
+        const action =
+          eventType === 'PAYMENT_PENDING_WEBHOOK'
+            ? 'billing.cashfree_payment_pending'
+            : eventType === 'PAYMENT_FAILED_WEBHOOK'
+              ? 'billing.cashfree_payment_failed'
+              : 'billing.cashfree_payment_dropped';
+        await db.auditLogs.record({
+          workspaceId: wsId,
+          actorId: 'cashfree_webhook',
+          actorEmail: 'system@cashfree.webhook',
+          action,
+          targetType: 'order',
+          targetId: orderId || 'unknown',
+          metadata: { provider: 'cashfree', eventType, paymentMessage: paymentData.payment_message || null, eventTime: eventTimeTag }
+        });
+      }
+      return res.json({ success: true, handled: eventType, orderId, duplicate: !isNew });
+    }
+
+    if (eventType === 'REFUND_STATUS_WEBHOOK') {
+      const refundId = String(refundData.cf_refund_id || refundData.refund_id || `ref_${orderId || 'unknown'}`).trim();
+      const refundStatus = String(refundData.refund_status || '').trim().toUpperCase();
+      const refundAmountRaw = refundData.refund_amount;
+      const refundAmountNum = refundAmountRaw !== undefined && refundAmountRaw !== null ? Number(refundAmountRaw) : NaN;
+      const wsId = orderData.order_tags?.workspace_id || refundData.order_tags?.workspace_id || 'unknown';
+      const idemKey = `cashfree_refund:${refundId}:${refundStatus}`;
+      const isNew = await db.webhookEvents.recordIfNew(
+        `cf_ref_${refundId}_${refundStatus.toLowerCase()}`,
+        'CASHFREE_REFUND_STATUS_WEBHOOK',
+        idemKey,
+        { orderId, refundId, refundStatus, refundAmount: Number.isFinite(refundAmountNum) ? refundAmountNum : null },
+        wsId !== 'unknown' ? wsId : undefined
+      );
+
+      let accessRevoked = false;
+      let refundType: 'full' | 'partial' | 'unknown' = 'unknown';
+      if (isNew && refundStatus === 'SUCCESS') {
+        try {
+          const explicitPayRef = refundData.cf_payment_id ? `cf_pay_${refundData.cf_payment_id}` : '';
+          const payByOrder =
+            (explicitPayRef
+              ? subscriptionPaymentsDatabase.find((p) => p.razorpay_payment_id === explicitPayRef || p.cashfree_payment_id === explicitPayRef)
+              : undefined) ||
+            (orderId
+              ? subscriptionPaymentsDatabase.find((p) => p.cashfree_order_id === orderId || p.provider_order_id === orderId || (p.raw_event as any)?.orderId === orderId)
+              : undefined);
+          const matchedSub =
+            (payByOrder ? subscriptionsDatabase.find((s) => s.workspace_id === payByOrder.workspace_id) : undefined) ||
+            subscriptionsDatabase.find(
+              (s) =>
+                (orderId && (s.razorpay_verification_order_id === orderId || (s as any).cashfree_order_id === orderId)) ||
+                (wsId !== 'unknown' && s.workspace_id === wsId && s.razorpay_verification_order_id === orderId)
+            );
+          const targetWs = payByOrder?.workspace_id || matchedSub?.workspace_id || (wsId !== 'unknown' ? wsId : '');
+          if (targetWs && (!orderId || !/^cv_(?:str|grw|ent)[my]_/i.test(orderId) || verifyCashfreeOrderWorkspaceHash(orderId, targetWs))) {
+            const paymentRef =
+              payByOrder?.razorpay_payment_id ||
+              explicitPayRef ||
+              (orderId && matchedSub && matchedSub.razorpay_verification_order_id === orderId ? matchedSub.payment_id : '') ||
+              (orderId ? `cf_ord_${orderId}` : '');
+            const nowIso = new Date().toISOString();
+            const payRow =
+              payByOrder ||
+              (paymentRef
+                ? subscriptionPaymentsDatabase.find((p) => p.razorpay_payment_id === paymentRef || p.cashfree_payment_id === paymentRef)
+                : undefined);
+
+            const isCurrentActivePayment = Boolean(
+              matchedSub && (!paymentRef || matchedSub.payment_id === paymentRef || matchedSub.razorpay_verification_order_id === orderId)
+            );
+
+            // Determine original paid amount in the refund's currency to distinguish full vs partial refund
+            const refundCurrency = parseCashfreeOrderCurrency(refundData.refund_currency || payRow?.currency || (matchedSub as any)?.currency);
+            const originalPaidAmount = Number(
+              refundCurrency === 'INR'
+                ? (payRow?.converted_inr_amount ?? (matchedSub as any)?.amount_inr ?? (matchedSub as any)?.amount ?? 0)
+                : (payRow?.amount_usd ?? (matchedSub as any)?.amount_usd ?? (matchedSub as any)?.amount ?? 0)
+            );
+            const prevRefunded = Number(payRow?.refunded_amount ?? (isCurrentActivePayment ? (matchedSub as any)?.refunded_amount : 0) ?? 0);
+            const cumulativeRefunded = Number.isFinite(refundAmountNum) && refundAmountNum > 0
+              ? Number((prevRefunded + refundAmountNum).toFixed(2))
+              : originalPaidAmount;
+            const isFullRefund =
+              !Number.isFinite(refundAmountNum) ||
+              originalPaidAmount <= 0 ||
+              cumulativeRefunded >= originalPaidAmount - 0.01;
+            refundType = isFullRefund ? 'full' : 'partial';
+
+            const newSettlementStatus: DbSubscriptionPayment['settlement_status'] = isFullRefund ? 'refunded' : 'partially_refunded';
+            if (paymentRef) {
+              await db.subscriptionPayments.updateSettlement(paymentRef, {
+                settlement_status: newSettlementStatus,
+                refunded_amount: cumulativeRefunded,
+                last_refund_id: refundId
+              });
+            }
+
+            let nextSub: DbSubscription | null = null;
+            if (matchedSub && isCurrentActivePayment) {
+              const incomingMs = eventTimeTag ? new Date(eventTimeTag).getTime() : NaN;
+              const prevMs = (matchedSub as any).last_webhook_event_at ? new Date((matchedSub as any).last_webhook_event_at).getTime() : 0;
+              const monotonicEventAt =
+                Number.isFinite(prevMs) && prevMs > 0 && (!Number.isFinite(incomingMs) || prevMs > incomingMs)
+                  ? (matchedSub as any).last_webhook_event_at
+                  : (eventTimeTag || nowIso);
+              nextSub = {
+                ...matchedSub,
+                refunded_amount: cumulativeRefunded,
+                last_webhook_event_at: monotonicEventAt,
+                updated_at: nowIso,
+                ...(isFullRefund
+                  ? {
+                      status: 'cancelled' as const,
+                      subscription_status: 'cancelled',
+                      autopay_status: 'cancelled' as const,
+                      payment_verification_status: 'failed' as const
+                    }
+                  : {})
+              };
+              await db.subscriptions.upsert(nextSub as any);
+            }
+
+            const userRecord = usersDatabase.find((u) => u.workspace_id === targetWs);
+            let nextUser: DbUser | null = null;
+            if (isFullRefund && isCurrentActivePayment && userRecord) {
+              nextUser = {
+                ...userRecord,
+                billing_status: 'cancelled',
+                autopay_status: 'cancelled',
+                payment_status: 'failed',
+                updated_at: nowIso
+              };
+              await db.users.upsert(nextUser as any);
+            }
+
+            // Apply in-memory updates only after DB persistence succeeds
+            if (payRow) {
+              payRow.settlement_status = newSettlementStatus;
+              payRow.refunded_amount = cumulativeRefunded;
+              payRow.last_refund_id = refundId;
+              payRow.updated_at = nowIso;
+            }
+            if (matchedSub && nextSub) {
+              Object.assign(matchedSub, nextSub);
+            }
+            if (userRecord && nextUser) {
+              Object.assign(userRecord, nextUser);
+            }
+
+            if (isFullRefund && isCurrentActivePayment) {
+              await syncSubscriptionToFirestore({
+                userId: userRecord?.id || matchedSub?.user_id || '',
+                workspaceId: targetWs,
+                tier: matchedSub?.tier || (userRecord?.selected_plan as any) || 'starter',
+                billingCycle: matchedSub?.billing_cycle || 'monthly',
+                status: 'cancelled'
+              }).catch(() => {});
+              accessRevoked = Boolean(matchedSub || userRecord);
+            }
+
+            await db.auditLogs.record({
+              workspaceId: targetWs,
+              actorId: 'cashfree_webhook',
+              actorEmail: 'system@cashfree.webhook',
+              action: isFullRefund ? 'billing.cashfree_full_refund_processed' : 'billing.cashfree_partial_refund_processed',
+              targetType: 'order',
+              targetId: orderId || refundId,
+              metadata: {
+                provider: 'cashfree',
+                refundId,
+                refundStatus,
+                refundType,
+                refundAmount: Number.isFinite(refundAmountNum) ? refundAmountNum : null,
+                cumulativeRefunded,
+                originalPaidAmount,
+                isCurrentActivePayment,
+                accessRevoked
+              }
+            });
+          }
+        } catch (dbErr) {
+          await db.webhookEvents.deleteByIdempotencyKey(idemKey).catch(() => {});
+          throw dbErr;
+        }
+      }
+      return res.json({ success: true, handled: eventType, orderId, refundId, refundStatus, refundType, duplicate: !isNew, accessRevoked });
+    }
+
+    if (eventType === 'SUBSCRIPTION_PAYMENT_SUCCESS') {
+      const subDetails = req.body?.data?.subscription_details || req.body?.data?.subscription || {};
+      const payDetails = req.body?.data?.payment_details || req.body?.data?.payment || {};
+      const subId = String(subDetails.subscription_id || '').trim();
+      const cfPayId = payDetails.cf_payment_id ? String(payDetails.cf_payment_id).trim() : '';
+      if (!isValidCashfreeSubscriptionId(subId) || !cfPayId) {
+        return res.status(400).json({ success: false, code: 'INVALID_SUBSCRIPTION_WEBHOOK', error: 'Missing subscription_id or cf_payment_id.' });
+      }
+
+      const matchedSub =
+        subscriptionsDatabase.find((s) => (s as any).cashfree_subscription_id === subId || s.provider_subscription_id === subId) ||
+        (await db.subscriptions.getBySubscriptionId(subId).catch(() => null)) ||
+        undefined;
+      const tags = subDetails.subscription_tags || {};
+      const workspaceId = matchedSub?.workspace_id || String(tags.workspace_id || '').trim();
+      if (!workspaceId) {
+        return res.status(400).json({ success: false, code: 'WORKSPACE_NOT_FOUND', error: 'Cannot resolve workspace for subscription payment.' });
+      }
+      if (/^cvsub_(?:str|grw|ent)[my]_/i.test(subId) && !verifyCashfreeSubscriptionWorkspaceHash(subId, workspaceId)) {
+        return res.status(403).json({ success: false, code: 'WORKSPACE_MISMATCH', error: 'Subscription ID does not match workspace ownership.' });
+      }
+      if (tags.workspace_id && String(tags.workspace_id).trim() !== workspaceId) {
+        return res.status(403).json({ success: false, code: 'WORKSPACE_MISMATCH', error: 'Subscription tag workspace mismatch.' });
+      }
+
+      const rawTier = String(matchedSub?.tier || tags.tier || '').trim().toLowerCase();
+      const rawCycle = String(matchedSub?.billing_cycle || tags.billing_cycle || '').trim().toLowerCase();
+      if (!['starter', 'growth', 'pro'].includes(rawTier) || (rawCycle !== 'monthly' && rawCycle !== 'annual')) {
+        return res.status(400).json({ success: false, code: 'INVALID_PLAN_METADATA', error: 'Invalid tier or billing cycle on subscription.' });
+      }
+      const currency = parseCashfreeOrderCurrency(payDetails.currency || payDetails.payment_currency || (matchedSub as any)?.currency);
+      if (!currency) {
+        return res.status(400).json({ success: false, code: 'INVALID_CURRENCY', error: 'Unsupported subscription payment currency.' });
+      }
+      const tier = normalizePlanTier(rawTier);
+      const billingCycle: 'monthly' | 'annual' = rawCycle;
+      const billingPlan = getAuthoritativeBillingPlan(tier, billingCycle, 'standard');
+      const paidAmount = Number(payDetails.payment_amount ?? 0);
+      const expectedAmount = currency === 'INR' ? billingPlan.amount_inr : billingPlan.amount_usd;
+      if (Math.abs(paidAmount - expectedAmount) > 0.01) {
+        return res.status(400).json({ success: false, code: 'AMOUNT_MISMATCH', error: 'Subscription payment amount does not match authoritative plan price.' });
+      }
+
+      const isRenewal = Boolean(matchedSub && matchedSub.payment_verification_status === 'verified' && matchedSub.status === 'active');
+      const activated = await activateWorkspaceFromCashfreePayment({
+        orderId: String(payDetails.order_id || `cfsub_ord_${cfPayId}`),
+        cfPaymentId: cfPayId,
+        workspaceId,
+        userId: matchedSub?.user_id || tags.user_id || undefined,
+        tier,
+        billingCycle,
+        currency,
+        paidAmount,
+        paymentMethodType: payDetails.payment_group || 'cashfree_subscription',
+        cashfreeSubscriptionId: subId,
+        cfSubscriptionId: subDetails.cf_subscription_id ? String(subDetails.cf_subscription_id) : undefined,
+        cashfreePlanId: subDetails.plan_id || matchedSub?.cashfree_plan_id || undefined,
+        isRenewal,
+        eventTimeIso: req.body?.event_time || new Date().toISOString(),
+        rawEvent: req.body,
+        source: 'subscription_webhook'
       });
-      return res.json({ success: true, handled: eventType, orderId });
+
+      return res.json({
+        success: true,
+        handled: eventType,
+        subscriptionId: subId,
+        paymentId: activated.paymentId,
+        isRenewal,
+        alreadyProcessed: activated.alreadyProcessed,
+        nextBillingAt: activated.subscription.next_billing_at
+      });
+    }
+
+    if (eventType === 'SUBSCRIPTION_PAYMENT_FAILED') {
+      const subDetails = req.body?.data?.subscription_details || req.body?.data?.subscription || {};
+      const payDetails = req.body?.data?.payment_details || req.body?.data?.payment || {};
+      const subId = String(subDetails.subscription_id || '').trim();
+      const cfPayId = String(payDetails.cf_payment_id || eventTimeTag || 'unknown').trim();
+      const matchedSub =
+        (subId ? subscriptionsDatabase.find((s) => (s as any).cashfree_subscription_id === subId || s.provider_subscription_id === subId) : undefined) ||
+        (subId ? await db.subscriptions.getBySubscriptionId(subId).catch(() => null) : null) ||
+        undefined;
+      const wsId = matchedSub?.workspace_id || String(subDetails.subscription_tags?.workspace_id || 'unknown');
+      const idemKey = `cashfree_sub_fail:${subId || 'unknown'}:${cfPayId}`;
+      const isNew = await db.webhookEvents.recordIfNew(
+        `cf_sub_fail_${crypto.createHash('sha256').update(idemKey).digest('hex').slice(0, 16)}`,
+        'CASHFREE_SUBSCRIPTION_PAYMENT_FAILED',
+        idemKey,
+        { subscriptionId: subId, cfPaymentId: cfPayId, reason: payDetails.payment_message || payDetails.failure_details || null },
+        wsId !== 'unknown' ? wsId : undefined
+      );
+
+      let staleIgnored = false;
+      if (isNew && matchedSub) {
+        const eventTimeIso = String(req.body?.event_time || new Date().toISOString());
+        const eventTimeMs = new Date(eventTimeIso).getTime();
+        const lastEventMs = (matchedSub as any).last_webhook_event_at ? new Date((matchedSub as any).last_webhook_event_at).getTime() : 0;
+        if (Number.isFinite(eventTimeMs) && Number.isFinite(lastEventMs) && lastEventMs > 0 && eventTimeMs < lastEventMs) {
+          staleIgnored = true;
+        } else {
+          try {
+            const nowIso = new Date().toISOString();
+            const failReason = String(payDetails.payment_message || 'Recurring payment failed').slice(0, 240);
+            const nextSub: DbSubscription = {
+              ...matchedSub,
+              status: 'past_due',
+              subscription_status: 'past_due',
+              autopay_status: 'failed',
+              mandate_failure_reason: failReason,
+              last_webhook_event_at: eventTimeIso,
+              updated_at: nowIso
+            };
+            await db.subscriptions.upsert(nextSub as any);
+
+            const userRecord = usersDatabase.find((u) => u.workspace_id === matchedSub.workspace_id);
+            let nextUser: DbUser | null = null;
+            if (userRecord) {
+              nextUser = {
+                ...userRecord,
+                billing_status: 'past_due',
+                autopay_status: 'failed',
+                payment_status: 'failed',
+                updated_at: nowIso
+              };
+              await db.users.upsert(nextUser as any);
+            }
+
+            Object.assign(matchedSub, nextSub);
+            if (userRecord && nextUser) Object.assign(userRecord, nextUser);
+
+            await db.auditLogs.record({
+              workspaceId: matchedSub.workspace_id,
+              actorId: 'cashfree_webhook',
+              actorEmail: 'system@cashfree.webhook',
+              action: 'billing.cashfree_recurring_payment_failed',
+              targetType: 'subscription',
+              targetId: subId,
+              metadata: { provider: 'cashfree', cfPayId, reason: failReason }
+            });
+          } catch (dbErr) {
+            await db.webhookEvents.deleteByIdempotencyKey(idemKey).catch(() => {});
+            throw dbErr;
+          }
+        }
+      }
+      return res.json({ success: true, handled: eventType, subscriptionId: subId, duplicate: !isNew, staleIgnored });
+    }
+
+    if (eventType === 'SUBSCRIPTION_STATUS_CHANGED') {
+      const subDetails = req.body?.data?.subscription_details || req.body?.data?.subscription || {};
+      const subId = String(subDetails.subscription_id || '').trim();
+      const cfStatus = String(subDetails.subscription_status || subDetails.status || '').trim().toUpperCase();
+      const eventTimeIso = String(req.body?.event_time || new Date().toISOString());
+      const eventTimeMs = new Date(eventTimeIso).getTime();
+      const idemKey = `cashfree_sub_status:${subId || 'unknown'}:${cfStatus}:${eventTimeIso}`;
+      const matchedSub =
+        (subId ? subscriptionsDatabase.find((s) => (s as any).cashfree_subscription_id === subId || s.provider_subscription_id === subId) : undefined) ||
+        (subId ? await db.subscriptions.getBySubscriptionId(subId).catch(() => null) : null) ||
+        undefined;
+      const wsId = matchedSub?.workspace_id || String(subDetails.subscription_tags?.workspace_id || 'unknown');
+
+      const isNew = await db.webhookEvents.recordIfNew(
+        `cf_sub_st_${crypto.createHash('sha256').update(idemKey).digest('hex').slice(0, 16)}`,
+        'CASHFREE_SUBSCRIPTION_STATUS_CHANGED',
+        idemKey,
+        { eventType, subscriptionId: subId, status: cfStatus, eventTime: eventTimeIso },
+        wsId !== 'unknown' ? wsId : undefined
+      );
+
+      let staleIgnored = false;
+      if (isNew && matchedSub) {
+        const lastEventMs = (matchedSub as any).last_webhook_event_at ? new Date((matchedSub as any).last_webhook_event_at).getTime() : 0;
+        if (Number.isFinite(eventTimeMs) && Number.isFinite(lastEventMs) && lastEventMs > 0 && eventTimeMs < lastEventMs) {
+          staleIgnored = true;
+        } else {
+          try {
+            const nowIso = new Date().toISOString();
+            const userRecord = usersDatabase.find((u) => u.workspace_id === matchedSub.workspace_id);
+            const nextSub: DbSubscription = { ...matchedSub, last_webhook_event_at: eventTimeIso, updated_at: nowIso };
+            let nextUser: DbUser | null = null;
+
+            if (cfStatus === 'CANCELLED' || cfStatus === 'CUSTOMER_CANCELLED') {
+              nextSub.status = 'cancelled';
+              nextSub.subscription_status = 'cancelled';
+              nextSub.autopay_status = 'cancelled';
+              if (userRecord) {
+                nextUser = { ...userRecord, billing_status: 'cancelled', autopay_status: 'cancelled', updated_at: nowIso };
+              }
+            } else if (cfStatus === 'ON_HOLD' || cfStatus === 'CARD_EXPIRED' || cfStatus === 'EXPIRED' || cfStatus === 'LINK_EXPIRED') {
+              nextSub.status = 'past_due';
+              nextSub.subscription_status = 'past_due';
+              nextSub.autopay_status = cfStatus === 'CARD_EXPIRED' || cfStatus === 'EXPIRED' || cfStatus === 'LINK_EXPIRED' ? 'expired' : 'failed';
+              if (userRecord) {
+                nextUser = { ...userRecord, billing_status: 'past_due', autopay_status: nextSub.autopay_status, updated_at: nowIso };
+              }
+            } else if (cfStatus === 'CUSTOMER_PAUSED') {
+              nextSub.autopay_status = 'pending';
+              if (userRecord) {
+                nextUser = { ...userRecord, autopay_status: 'pending', updated_at: nowIso };
+              }
+            } else if (cfStatus === 'ACTIVE') {
+              // Never grant paid access from SUBSCRIPTION_STATUS_CHANGED alone; only mark mandate active.
+              nextSub.autopay_status = 'active';
+              if (userRecord) {
+                nextUser = { ...userRecord, autopay_status: 'active', updated_at: nowIso };
+              }
+            }
+
+            await db.subscriptions.upsert(nextSub as any);
+            if (nextUser) {
+              await db.users.upsert(nextUser as any);
+            }
+
+            Object.assign(matchedSub, nextSub);
+            if (userRecord && nextUser) Object.assign(userRecord, nextUser);
+          } catch (dbErr) {
+            await db.webhookEvents.deleteByIdempotencyKey(idemKey).catch(() => {});
+            throw dbErr;
+          }
+        }
+      }
+      return res.json({ success: true, handled: eventType, subscriptionId: subId, status: cfStatus, duplicate: !isNew, staleIgnored });
     }
 
     return res.json({ success: true, ignored: true, eventType });
@@ -8683,8 +10701,8 @@ app.get('/api/billing/subscription-details', requireAuth, (req, res) => {
     currentPlan,
     autopay: {
       status: derivedAutopayStatus,
-      subscriptionId: subscription?.razorpay_subscription_id || verification?.razorpay_subscription_id || null,
-      planId: resolveCashfreePlanId(tier, cycle === 'annual' ? 'annual' : 'monthly') || null,
+      subscriptionId: subscription?.provider_subscription_id || subscription?.cashfree_subscription_id || subscription?.razorpay_subscription_id || verification?.razorpay_subscription_id || null,
+      planId: subscription?.cashfree_plan_id || subscription?.provider_plan_id || resolveCashfreePlanId(tier, cycle === 'annual' ? 'annual' : 'monthly') || null,
       mandateId: subscription?.razorpay_mandate_id || verification?.razorpay_mandate_id || null,
       tokenId: subscription?.razorpay_token_id || verification?.razorpay_token_id || null,
       paymentMethodType: subscription?.payment_method_type || verification?.payment_method_type || null,
@@ -8714,9 +10732,8 @@ app.get('/api/billing/limits', requireAuth, async (req, res) => {
 
   // Current real-time usage metrics
   const activeCustomers = customersDatabase.filter(c => (c.workspaceId || 'ws-default') === workspaceId).length;
-  const today = new Date().toISOString().slice(0, 10);
-  const scanData = workspaceDailyScans.get(workspaceId);
-  const scansToday = (scanData && scanData.date === today) ? scanData.count : 0;
+  const scanQuotaStatus = getDailyScanQuotaStatus(workspaceId);
+  const scansToday = scanQuotaStatus.current;
 
   const monthKey = getMonthKey();
   const msgData = workspaceMonthlyMessages.get(workspaceId);
@@ -8745,6 +10762,7 @@ app.get('/api/billing/limits', requireAuth, async (req, res) => {
       customersLimit: limits.customers,
       scansToday,
       scansDailyLimit: limits.aiScansPerDay,
+      scansResetsAt: scanQuotaStatus.resetsAt,
       messagesThisMonth,
       messagesMonthlyLimit: limits.aiRetentionMessagesPerMonth,
       whatsappThisMonth,
@@ -8771,28 +10789,57 @@ app.get('/api/billing/limits', requireAuth, async (req, res) => {
   });
 });
 
-// 15B5. Cancel Subscription / Trial Endpoint
+// 15B5. Cancel Subscription / Trial Endpoint (Synchronized with Cashfree Subscriptions API when linked)
 const cancelSubscriptionHandler = async (req: express.Request, res: express.Response) => {
   const authUser = (req as any).user as DbUser;
   const workspaceId = (req as any).workspaceId as string;
   const user = authUser;
 
   const sub = subscriptionsDatabase.find(s => s.workspace_id === workspaceId);
+  const cfSubId = (sub as any)?.cashfree_subscription_id || (user as any)?.cashfree_subscription_id;
+  let merchantCancelled = false;
+  let merchantCancelError: string | undefined;
 
+  if (cfSubId && getCashfreeConfig().configured) {
+    try {
+      await cancelCashfreeSubscription(cfSubId);
+      merchantCancelled = true;
+    } catch (err: any) {
+      merchantCancelError = sanitizeErrorMessage(err?.message || 'Cashfree merchant cancellation failed.');
+      console.warn('[Cashfree Cancel Subscription Warning]:', merchantCancelError);
+      await db.auditLogs.record({
+        workspaceId,
+        actorId: authUser.id,
+        actorEmail: authUser.email,
+        action: 'billing.cashfree_cancel_failed',
+        targetType: 'subscription',
+        targetId: cfSubId,
+        metadata: { cashfreeSubscriptionId: cfSubId, merchantCancelError }
+      });
+      return res.status(502).json({
+        success: false,
+        code: 'MERCHANT_CANCEL_FAILED',
+        merchantCancelled: false,
+        merchantCancelError,
+        error: 'Unable to cancel recurring billing with Cashfree right now. Your subscription remains active so billing state stays accurate—please retry or contact support.'
+      });
+    }
+  }
+
+  const nowIso = new Date().toISOString();
   if (user) {
     user.billing_status = 'cancelled';
-    user.updated_at = new Date().toISOString();
-    try {
-      await db.users.upsert(user as any);
-    } catch (e: any) {}
+    user.autopay_status = 'cancelled';
+    user.updated_at = nowIso;
+    await db.users.upsert(user as any);
   }
 
   if (sub) {
     sub.status = 'cancelled';
-    sub.updated_at = new Date().toISOString();
-    try {
-      await db.subscriptions.upsert(sub as any);
-    } catch (e: any) {}
+    sub.subscription_status = 'cancelled';
+    sub.autopay_status = 'cancelled';
+    sub.updated_at = nowIso;
+    await db.subscriptions.upsert(sub as any);
   }
 
   // Synchronize to Firestore
@@ -8803,7 +10850,7 @@ const cancelSubscriptionHandler = async (req: express.Request, res: express.Resp
     billingCycle: sub?.billing_cycle || 'monthly',
     status: 'cancelled',
     razorpaySubscriptionId: sub?.razorpay_subscription_id
-  });
+  }).catch(() => {});
 
   await db.auditLogs.record({
     workspaceId,
@@ -8811,15 +10858,412 @@ const cancelSubscriptionHandler = async (req: express.Request, res: express.Resp
     actorEmail: authUser.email,
     action: 'billing.subscription_cancelled',
     targetType: 'subscription',
-    targetId: sub?.id || workspaceId
+    targetId: cfSubId || sub?.id || workspaceId,
+    metadata: {
+      cashfreeSubscriptionId: cfSubId || null,
+      merchantCancelled
+    }
   });
 
   res.json({
     success: true,
-    message: 'Subscription has been cancelled. Your account will not be charged again.',
-    billingStatus: 'cancelled'
+    message: merchantCancelled
+      ? 'Subscription has been cancelled in Churnveda and Cashfree. Your account will not be charged again.'
+      : 'Subscription has been cancelled locally. No Cashfree recurring mandate is linked to this workspace.',
+    billingStatus: 'cancelled',
+    merchantCancelled
   });
 };
+
+// 15A3. Cashfree Periodic Subscriptions & Refund Endpoints (Official PG v2025-01-01)
+app.post('/api/billing/cashfree/create-subscription', requireAuth, async (req, res) => {
+  try {
+    const cfg = getCashfreeConfig();
+    if (!cfg.configured) {
+      return res.status(503).json({
+        success: false,
+        code: cfg.configError || 'PAYMENT_GATEWAY_NOT_CONFIGURED',
+        provider: 'cashfree',
+        error: cfg.configError === 'UNKNOWN_KEY_PREFIX'
+          ? 'Cashfree credentials have an unrecognized key prefix. Failing closed.'
+          : cfg.configError === 'MISMATCHED_KEY_ENV'
+            ? 'Cashfree TEST app ID cannot be combined with a production secret key.'
+            : 'Cashfree credentials (CASHFREE_APP_ID and CASHFREE_SECRET_KEY) are not configured yet.'
+      });
+    }
+
+    const authUser = (req as any).user as DbUser;
+    const workspaceId = (req as any).workspaceId as string;
+
+    const requestedEdition = req.body?.planEdition ?? req.body?.plan_edition;
+    if (requestedEdition && normalizePlanEdition(requestedEdition, 'standard') === 'founding') {
+      return res.status(403).json({
+        success: false,
+        code: 'FOUNDING_ELIGIBILITY_UNAVAILABLE',
+        error: 'Founding Member Edition pricing has been discontinued.'
+      });
+    }
+
+    const tier = normalizePlanTier(String(req.body?.tier || authUser.selected_plan || 'starter').trim().toLowerCase());
+    if (!['starter', 'growth', 'pro'].includes(tier)) {
+      return res.status(400).json({ success: false, error: 'Invalid plan tier.' });
+    }
+    const rawCycle = String(req.body?.billingCycle || req.body?.billing_cycle || 'monthly').trim().toLowerCase();
+    if (rawCycle !== 'monthly' && rawCycle !== 'annual' && rawCycle !== 'yearly') {
+      return res.status(400).json({ success: false, code: 'INVALID_BILLING_CYCLE', error: 'Invalid billing cycle.' });
+    }
+    const billingCycle: 'monthly' | 'annual' = rawCycle === 'annual' || rawCycle === 'yearly' ? 'annual' : 'monthly';
+    const customerPhone = sanitizeCashfreePhone(req.body?.customerPhone ?? req.body?.phone ?? (authUser as any).phone);
+    if (!customerPhone) {
+      return res.status(400).json({
+        success: false,
+        code: 'CUSTOMER_PHONE_REQUIRED',
+        error: 'Please enter a valid phone number (10–15 digits) for Cashfree subscription authorization.'
+      });
+    }
+
+    const cashfreePlanId = resolveCashfreePlanId(tier, billingCycle, cfg.mode);
+    if (!cashfreePlanId) {
+      return res.status(503).json({
+        success: false,
+        code: 'CASHFREE_PLAN_ID_MISSING',
+        error: `No Cashfree ${cfg.mode} plan ID is configured for ${tier}_${billingCycle}.`
+      });
+    }
+
+    const planKey = `${tier}_${billingCycle}` as CashfreePlanKey;
+    const planMeta = CASHFREE_PLAN_AUDIT_METADATA[planKey];
+
+    const billingPlan = getAuthoritativeBillingPlan(tier, billingCycle, 'standard');
+
+    // Live merchant plan verification (checks status, currency, amount, interval & max_cycles)
+    const remotePlan = await fetchCashfreePlan(cashfreePlanId);
+    if (remotePlan.plan_status && String(remotePlan.plan_status).toUpperCase() !== 'ACTIVE') {
+      return res.status(409).json({
+        success: false,
+        code: 'PLAN_CONFIGURATION_MISMATCH',
+        planId: cashfreePlanId,
+        error: `Cashfree plan ${cashfreePlanId} is not ACTIVE (status: ${remotePlan.plan_status}).`
+      });
+    }
+    if (remotePlan.plan_max_cycles !== undefined && remotePlan.plan_max_cycles < 2) {
+      return res.status(409).json({
+        success: false,
+        code: 'PLAN_AUTO_RENEWAL_BLOCKED',
+        planId: cashfreePlanId,
+        maxCycles: remotePlan.plan_max_cycles,
+        error: `Cashfree plan ${cashfreePlanId} only permits ${remotePlan.plan_max_cycles} debit(s). Update max cycles in Cashfree Dashboard before enabling recurring billing.`
+      });
+    }
+    const remoteCurrency = parseCashfreeOrderCurrency(remotePlan.plan_currency);
+    if (!remoteCurrency) {
+      return res.status(409).json({
+        success: false,
+        code: 'PLAN_CONFIGURATION_MISMATCH',
+        planId: cashfreePlanId,
+        error: `Cashfree plan ${cashfreePlanId} uses unsupported currency: ${String(remotePlan.plan_currency || 'missing')}.`
+      });
+    }
+    const expectedPlanAmount = remoteCurrency === 'INR' ? billingPlan.amount_inr : billingPlan.amount_usd;
+    if (
+      remotePlan.plan_recurring_amount !== undefined &&
+      Math.abs(Number(remotePlan.plan_recurring_amount) - expectedPlanAmount) > 0.01
+    ) {
+      return res.status(409).json({
+        success: false,
+        code: 'PLAN_CONFIGURATION_MISMATCH',
+        planId: cashfreePlanId,
+        error: `Cashfree plan ${cashfreePlanId} amount (${remotePlan.plan_recurring_amount} ${remoteCurrency}) does not match Churnveda pricing (${expectedPlanAmount} ${remoteCurrency}).`
+      });
+    }
+    const expectedIntervalType = billingCycle === 'annual' ? 'YEAR' : 'MONTH';
+    if (remotePlan.plan_interval_type && String(remotePlan.plan_interval_type).toUpperCase() !== expectedIntervalType) {
+      return res.status(409).json({
+        success: false,
+        code: 'PLAN_CONFIGURATION_MISMATCH',
+        planId: cashfreePlanId,
+        error: `Cashfree plan ${cashfreePlanId} interval (${remotePlan.plan_interval_type}) does not match ${expectedIntervalType}.`
+      });
+    }
+    if (remotePlan.plan_intervals !== undefined && Number(remotePlan.plan_intervals) !== 1) {
+      return res.status(409).json({
+        success: false,
+        code: 'PLAN_CONFIGURATION_MISMATCH',
+        planId: cashfreePlanId,
+        error: `Cashfree plan ${cashfreePlanId} interval count (${remotePlan.plan_intervals}) must be 1.`
+      });
+    }
+
+    const subscriptionId = buildCashfreeSubscriptionId(workspaceId, tier, billingCycle);
+    const canonicalBase = resolveCanonicalSiteUrl();
+    const returnUrl = `${canonicalBase}/?view=billing&cf_sub_id=${encodeURIComponent(subscriptionId)}`;
+
+    const cfSub = await createCashfreeSubscription({
+      subscriptionId,
+      planId: cashfreePlanId,
+      customerEmail: authUser.email,
+      customerName: authUser.full_name || authUser.company_name || 'Churnveda Customer',
+      customerPhone,
+      returnUrl,
+      subscriptionNote: `Churnveda ${tier.toUpperCase()} (${billingCycle})`,
+      subscriptionTags: {
+        workspace_id: workspaceId,
+        user_id: authUser.id,
+        tier,
+        billing_cycle: billingCycle,
+        plan_id: billingPlan.id
+      },
+      paymentMethods: ['card']
+    });
+
+    const nowIso = new Date().toISOString();
+    const existingSub = subscriptionsDatabase.find(s => s.workspace_id === workspaceId);
+    // Do NOT overwrite an already-active subscription's live IDs or autopay_status with an unverified checkout attempt.
+    if (!existingSub || existingSub.status !== 'active') {
+      const pendingSub: DbSubscription = {
+        ...(existingSub || { id: `sub_cf_${workspaceId}`, created_at: nowIso }),
+        id: existingSub?.id || `sub_cf_${workspaceId}`,
+        workspace_id: workspaceId,
+        user_id: authUser.id,
+        email: authUser.email,
+        tier,
+        plan_edition: 'standard',
+        billing_cycle: billingCycle,
+        billing_interval: billingCycle,
+        billing_plan_id: billingPlan.id,
+        razorpay_plan_id: '',
+        payment_provider: 'cashfree',
+        provider_subscription_id: cfSub.subscription_id,
+        provider_plan_id: cashfreePlanId,
+        cashfree_subscription_id: cfSub.subscription_id,
+        cf_subscription_id: cfSub.cf_subscription_id ? String(cfSub.cf_subscription_id) : undefined,
+        cashfree_plan_id: cashfreePlanId,
+        currency: remoteCurrency,
+        amount_usd: billingPlan.amount_usd,
+        amount_inr: billingPlan.amount_inr,
+        status: 'pending',
+        autopay_status: 'pending',
+        payment_verification_status: 'pending',
+        updated_at: nowIso
+      } as any;
+      await db.subscriptions.upsert(pendingSub as any);
+      const subIdx = subscriptionsDatabase.findIndex(s => s.workspace_id === workspaceId);
+      if (subIdx >= 0) subscriptionsDatabase[subIdx] = pendingSub;
+      else subscriptionsDatabase.push(pendingSub);
+    }
+
+    await db.auditLogs.record({
+      workspaceId,
+      actorId: authUser.id,
+      actorEmail: authUser.email,
+      action: 'billing.cashfree_subscription_created',
+      targetType: 'subscription',
+      targetId: cfSub.subscription_id,
+      metadata: { provider: 'cashfree', mode: cfg.mode, tier, billingCycle, cashfreePlanId, currency: remoteCurrency, amount: expectedPlanAmount }
+    });
+
+    return res.status(201).json({
+      success: true,
+      provider: 'cashfree',
+      mode: cfg.mode,
+      subscriptionId: cfSub.subscription_id,
+      cfSubscriptionId: cfSub.cf_subscription_id || null,
+      subscriptionSessionId: cfSub.subscription_session_id || null,
+      planId: billingPlan.id,
+      cashfreePlanId,
+      autoRenewalSupported: planMeta.autoRenewalSupported,
+      ...(planMeta.warning ? { warning: planMeta.warning } : {}),
+      returnUrl
+    });
+  } catch (err: any) {
+    const status = err?.status && err.status >= 400 && err.status < 600 ? err.status : 502;
+    return res.status(status).json({
+      success: false,
+      code: err?.code || 'CASHFREE_SUBSCRIPTION_ERROR',
+      error: sanitizeErrorMessage(err?.message || 'Unable to create Cashfree subscription.')
+    });
+  }
+});
+
+app.post('/api/billing/cashfree/verify-subscription', requireAuth, async (req, res) => {
+  try {
+    const cfg = getCashfreeConfig();
+    if (!cfg.configured) {
+      return res.status(503).json({ success: false, code: cfg.configError || 'PAYMENT_GATEWAY_NOT_CONFIGURED', error: 'Cashfree is not configured.' });
+    }
+    const authUser = (req as any).user as DbUser;
+    const workspaceId = (req as any).workspaceId as string;
+    const subscriptionId = String(req.body?.subscriptionId || req.body?.subscription_id || '').trim();
+    if (!isValidCashfreeSubscriptionId(subscriptionId)) {
+      return res.status(400).json({ success: false, error: 'Invalid Cashfree subscription ID.' });
+    }
+    const isCvSubId = /^cvsub_(?:str|grw|ent)[my]_/i.test(subscriptionId);
+    if (isCvSubId && !verifyCashfreeSubscriptionWorkspaceHash(subscriptionId, workspaceId)) {
+      return res.status(403).json({ success: false, code: 'WORKSPACE_MISMATCH', error: 'Subscription does not belong to this workspace.' });
+    }
+
+    const localMatch =
+      subscriptionsDatabase.find((s) => s.cashfree_subscription_id === subscriptionId || s.provider_subscription_id === subscriptionId) ||
+      (await db.subscriptions.getBySubscriptionId(subscriptionId).catch(() => null));
+    if (localMatch && localMatch.workspace_id && localMatch.workspace_id !== workspaceId) {
+      return res.status(403).json({ success: false, code: 'WORKSPACE_MISMATCH', error: 'Subscription belongs to a different workspace.' });
+    }
+
+    const cfSub = await fetchCashfreeSubscription(subscriptionId);
+    const taggedWs = cfSub.subscription_tags?.workspace_id ? String(cfSub.subscription_tags.workspace_id).trim() : '';
+    if (taggedWs && taggedWs !== workspaceId) {
+      return res.status(403).json({ success: false, code: 'WORKSPACE_MISMATCH', error: 'Subscription workspace mismatch.' });
+    }
+    // Require at least one positive workspace binding (cvsub hash, tag, or owned local DB row)
+    const hasPositiveBinding =
+      (isCvSubId && verifyCashfreeSubscriptionWorkspaceHash(subscriptionId, workspaceId)) ||
+      taggedWs === workspaceId ||
+      Boolean(localMatch && localMatch.workspace_id === workspaceId);
+    if (!hasPositiveBinding) {
+      return res.status(403).json({ success: false, code: 'WORKSPACE_BINDING_REQUIRED', error: 'Subscription ownership could not be verified for this workspace.' });
+    }
+
+    const payments = await fetchCashfreeSubscriptionPayments(subscriptionId);
+    const successPay = payments.find((p) => p.payment_status === 'SUCCESS');
+    if (!successPay || !successPay.cf_payment_id) {
+      return res.status(402).json({
+        success: false,
+        verified: false,
+        subscriptionStatus: cfSub.subscription_status,
+        error: 'No verified successful subscription payment found yet.'
+      });
+    }
+
+    const planLookup = resolveTierCycleByCashfreePlanId(cfSub.plan_details?.plan_id, cfg.mode);
+    const rawTier = String(planLookup?.tier || cfSub.subscription_tags?.tier || localMatch?.tier || '').trim().toLowerCase();
+    const rawCycle = String(planLookup?.billingCycle || cfSub.subscription_tags?.billing_cycle || localMatch?.billing_cycle || '').trim().toLowerCase();
+    if (!['starter', 'growth', 'pro'].includes(rawTier) || (rawCycle !== 'monthly' && rawCycle !== 'annual')) {
+      return res.status(400).json({ success: false, code: 'INVALID_PLAN_METADATA', error: 'Unable to determine authoritative plan tier or billing cycle for subscription.' });
+    }
+    const tier = normalizePlanTier(rawTier);
+    const billingCycle: 'monthly' | 'annual' = rawCycle;
+    if (cfSub.subscription_tags?.tier && planLookup && normalizePlanTier(cfSub.subscription_tags.tier) !== planLookup.tier) {
+      return res.status(400).json({ success: false, code: 'PLAN_MISMATCH', error: 'Subscription plan ID does not match tagged tier.' });
+    }
+
+    const currency = parseCashfreeOrderCurrency(successPay.payment_currency || cfSub.plan_details?.plan_currency);
+    if (!currency) {
+      return res.status(400).json({ success: false, code: 'INVALID_CURRENCY', error: 'Unsupported subscription currency.' });
+    }
+    const billingPlan = getAuthoritativeBillingPlan(tier, billingCycle, 'standard');
+    const expectedAmount = currency === 'INR' ? billingPlan.amount_inr : billingPlan.amount_usd;
+    if (Math.abs(Number(successPay.payment_amount) - expectedAmount) > 0.01) {
+      return res.status(400).json({ success: false, code: 'AMOUNT_MISMATCH', error: 'Verified subscription payment amount mismatch.' });
+    }
+
+    const existingWsSub = subscriptionsDatabase.find((s) => s.workspace_id === workspaceId);
+    const isRenewal = Boolean(existingWsSub && existingWsSub.payment_verification_status === 'verified' && existingWsSub.status === 'active');
+
+    const activated = await activateWorkspaceFromCashfreePayment({
+      orderId: successPay.order_id || `cfsub_ord_${successPay.cf_payment_id}`,
+      cfPaymentId: String(successPay.cf_payment_id),
+      workspaceId,
+      userId: authUser.id,
+      tier,
+      billingCycle,
+      currency,
+      paidAmount: Number(successPay.payment_amount),
+      paymentMethodType: successPay.payment_group || 'cashfree_subscription',
+      cashfreeSubscriptionId: subscriptionId,
+      cfSubscriptionId: cfSub.cf_subscription_id ? String(cfSub.cf_subscription_id) : undefined,
+      cashfreePlanId: cfSub.plan_details?.plan_id || undefined,
+      isRenewal,
+      eventTimeIso: successPay.payment_time || new Date().toISOString(),
+      rawEvent: { cfSub, successPay },
+      source: 'subscription_verify'
+    });
+
+    return res.json({
+      success: true,
+      verified: true,
+      alreadyProcessed: activated.alreadyProcessed,
+      paymentId: activated.paymentId,
+      isRenewal,
+      subscription: activated.subscription
+    });
+  } catch (err: any) {
+    const status = err?.status && err.status >= 400 && err.status < 600 ? err.status : 502;
+    return res.status(status).json({ success: false, code: err?.code || 'CASHFREE_VERIFY_ERROR', error: sanitizeErrorMessage(err?.message || 'Unable to verify Cashfree subscription.') });
+  }
+});
+
+app.post('/api/billing/cashfree/refund', requireAuth, async (req, res) => {
+  try {
+    const authUser = (req as any).user as DbUser;
+    if (authUser.role !== 'Admin') {
+      return res.status(403).json({ success: false, error: 'Only workspace Admins can initiate refunds.' });
+    }
+    const cfg = getCashfreeConfig();
+    if (!cfg.configured) {
+      return res.status(503).json({ success: false, code: cfg.configError || 'PAYMENT_GATEWAY_NOT_CONFIGURED', error: 'Cashfree is not configured.' });
+    }
+    const workspaceId = (req as any).workspaceId as string;
+    const orderId = String(req.body?.orderId || req.body?.order_id || '').trim();
+    const refundAmount = Number(req.body?.refundAmount ?? req.body?.amount ?? 0);
+    if (!isValidCashfreeOrderId(orderId) || !Number.isFinite(refundAmount) || refundAmount <= 0) {
+      return res.status(400).json({ success: false, error: 'Valid orderId and positive refundAmount are required.' });
+    }
+    if (/^cv_(?:str|grw|ent)[my]_/i.test(orderId) && !verifyCashfreeOrderWorkspaceHash(orderId, workspaceId)) {
+      return res.status(403).json({ success: false, code: 'WORKSPACE_MISMATCH', error: 'Order does not belong to this workspace.' });
+    }
+
+    const payRow = subscriptionPaymentsDatabase.find(
+      (p) =>
+        p.workspace_id === workspaceId &&
+        (p.cashfree_order_id === orderId || p.provider_order_id === orderId || (p.raw_event as any)?.orderId === orderId)
+    );
+    if (!payRow) {
+      return res.status(404).json({
+        success: false,
+        code: 'PAYMENT_NOT_FOUND',
+        error: 'No verified payment record found for this order in your workspace.'
+      });
+    }
+    const maxRefundable =
+      Number(payRow.currency === 'INR' ? (payRow.converted_inr_amount ?? 0) : payRow.amount_usd) - Number(payRow.refunded_amount ?? 0);
+    if (refundAmount > maxRefundable + 0.01) {
+      return res.status(400).json({ success: false, code: 'REFUND_EXCEEDS_PAYMENT', error: `Refund amount exceeds refundable balance (${maxRefundable.toFixed(2)}).` });
+    }
+
+    const refundId = `cvref_${crypto.randomBytes(8).toString('hex')}`;
+    const cfRefund = await createCashfreeRefund({
+      orderId,
+      refundId,
+      refundAmount,
+      refundNote: typeof req.body?.reason === 'string' ? req.body.reason : undefined
+    });
+
+    await db.auditLogs.record({
+      workspaceId,
+      actorId: authUser.id,
+      actorEmail: authUser.email,
+      action: 'billing.cashfree_refund_initiated',
+      targetType: 'order',
+      targetId: orderId,
+      metadata: {
+        provider: 'cashfree',
+        refundId,
+        cfRefundId: cfRefund.cf_refund_id || null,
+        refundAmount,
+        currency: payRow.currency,
+        refundStatus: cfRefund.refund_status
+      }
+    });
+
+    return res.status(201).json({
+      success: true,
+      refund: cfRefund
+    });
+  } catch (err: any) {
+    const status = err?.status && err.status >= 400 && err.status < 600 ? err.status : 502;
+    return res.status(status).json({ success: false, code: err?.code || 'CASHFREE_REFUND_ERROR', error: sanitizeErrorMessage(err?.message || 'Unable to initiate Cashfree refund.') });
+  }
+});
 
 app.post('/api/billing/cancel-trial', requireAuth, cancelSubscriptionHandler);
 app.post('/api/cancel-subscription', requireAuth, cancelSubscriptionHandler);
@@ -10400,6 +12844,74 @@ app.post('/api/whatsapp/webhook', async (req, res) => {
             await db.unsubscribes.add('whatsapp', from).catch(() => {});
           }
         }
+
+        // Handle Meta WhatsApp delivery receipts for reconciliation by provider_message_id
+        const statuses = Array.isArray(change?.value?.statuses) ? change.value.statuses : [];
+        for (const st of statuses) {
+          const wamid = String(st?.id || '').trim();
+          const stName = String(st?.status || '').trim().toLowerCase();
+          if (!wamid || !['sent', 'delivered', 'read', 'failed'].includes(stName)) continue;
+          const tsIso = st?.timestamp && Number.isFinite(Number(st.timestamp))
+            ? new Date(Number(st.timestamp) * 1000).toISOString()
+            : new Date().toISOString();
+
+          const matchedMsg = await db.retentionMessages.findByProviderMessageId(wamid).catch(() => null);
+          const matchedQueue = matchedMsg ? null : await db.outboundQueue.findByProviderMessageId(wamid).catch(() => null);
+          const wsId = matchedMsg?.workspace_id || matchedQueue?.workspace_id;
+          const msgId = matchedMsg?.id || matchedQueue?.message_id;
+          if (!wsId || !msgId) continue;
+
+          if (stName === 'failed') {
+            const errTitle = sanitizeErrorMessage(String(st?.errors?.[0]?.title || st?.errors?.[0]?.message || 'WhatsApp delivery failed'));
+            await db.outboundQueue.reconcileConfirmedNotSent(wsId, msgId, errTitle, tsIso).catch(() => {});
+            await db.retentionMessages.syncStatusFromQueue({
+              workspaceId: wsId,
+              messageId: msgId,
+              status: matchedMsg?.status === 'sent' ? 'sent' : 'failed',
+              deliveryStatus: 'failed',
+              error: errTitle,
+              failedAt: tsIso,
+              lastAttemptAt: tsIso
+            }).catch(() => {});
+            await db.outboundAttempts.record({
+              workspace_id: wsId,
+              message_id: msgId,
+              attempt_number: 1,
+              channel: 'whatsapp',
+              provider: 'whatsapp_webhook',
+              outcome: 'webhook_status',
+              provider_message_id: wamid,
+              error: errTitle,
+              started_at: tsIso,
+              completed_at: tsIso
+            }).catch(() => {});
+          } else {
+            await db.outboundQueue.reconcileConfirmedSent(wsId, msgId, wamid, tsIso).catch(() => {});
+            await db.messageApprovals.resolveReconciledSent(wsId, msgId, wamid, { email: 'whatsapp_webhook' }, `Meta webhook status: ${stName}`).catch(() => {});
+            await db.retentionMessages.syncStatusFromQueue({
+              workspaceId: wsId,
+              messageId: msgId,
+              status: 'sent',
+              sentVia: 'whatsapp',
+              deliveryStatus: stName,
+              providerMessageId: wamid,
+              sentAt: matchedMsg?.sent_at || tsIso,
+              lastAttemptAt: tsIso
+            }).catch(() => {});
+            await db.outboundAttempts.record({
+              workspace_id: wsId,
+              message_id: msgId,
+              attempt_number: 1,
+              channel: 'whatsapp',
+              provider: 'whatsapp_webhook',
+              outcome: 'webhook_status',
+              provider_message_id: wamid,
+              reconciliation_note: `Meta webhook confirmed ${stName}`,
+              started_at: tsIso,
+              completed_at: tsIso
+            }).catch(() => {});
+          }
+        }
       }
     }
 
@@ -10409,13 +12921,525 @@ app.post('/api/whatsapp/webhook', async (req, res) => {
   }
 });
 
+// 18B-0. List Persisted Canonical Retention Messages for Authenticated Workspace
+app.get('/api/messages', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const rows = await db.retentionMessages.listByWorkspace(workspaceId);
+    const messages = rows.map(mapDbRetentionMessageToClient);
+    return res.json({ success: true, messages });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to load workspace messages.')
+    });
+  }
+});
+
+// 18B-0b. Edit Message Draft (Persists user-edited content/subject; invalidates approval if changed)
+app.post('/api/messages/:messageId/edit', requireAuth, async (req, res) => {
+  try {
+    const authUser = (req as any).user as DbUser;
+    const workspaceId = (req as any).workspaceId as string;
+    const messageId = String(req.params.messageId || '').trim();
+    const { content, subject, channel, customerId, customerName, customerEmail, customerPhone, reason, purpose } = req.body || {};
+
+    if (!messageId || messageId.length > 160) {
+      return res.status(400).json({ success: false, error: 'Valid messageId is required.' });
+    }
+    if (typeof content !== 'string' || !content.trim()) {
+      return res.status(400).json({ success: false, error: 'Message content cannot be empty.' });
+    }
+
+    let existing = await db.retentionMessages.get(workspaceId, messageId);
+    const approval = await db.messageApprovals.get(workspaceId, messageId);
+    const queueItem = await getQueueItemAsync(messageId, workspaceId);
+
+    if (
+      existing?.status === 'sent' ||
+      approval?.status === 'sent' ||
+      queueItem?.status === 'SENT'
+    ) {
+      return res.status(409).json({
+        success: false,
+        code: 'MESSAGE_ALREADY_SENT',
+        error: 'Sent messages cannot be edited.'
+      });
+    }
+    if (
+      existing?.status === 'sending' ||
+      approval?.status === 'sending' ||
+      queueItem?.status === 'SENDING'
+    ) {
+      return res.status(409).json({
+        success: false,
+        code: 'MESSAGE_SEND_IN_PROGRESS',
+        error: 'Cannot edit a message while it is actively processing.'
+      });
+    }
+
+    // If caller provides a messageId that does not exist yet in this workspace, ensure customer belongs to workspace
+    if (!existing) {
+      const targetChannel: 'whatsapp' | 'email' = channel === 'whatsapp' ? 'whatsapp' : 'email';
+      const targetCustomerId = String(customerId || approval?.customer_id || '').trim();
+      if (!targetCustomerId) {
+        return res.status(404).json({ success: false, code: 'MESSAGE_NOT_FOUND', error: 'Message not found in this workspace.' });
+      }
+      const wsCustomer = customersDatabase.find(
+        (c) => (c.workspaceId || 'ws-default') === workspaceId && c.id === targetCustomerId
+      ) || (await db.customers.listByWorkspace(workspaceId).catch(() => [])).find((c) => c.id === targetCustomerId);
+      if (!wsCustomer) {
+        return res.status(404).json({ success: false, code: 'CUSTOMER_NOT_FOUND', error: 'Customer not found in this workspace.' });
+      }
+      const nowIso = new Date().toISOString();
+      existing = {
+        id: messageId,
+        workspace_id: workspaceId,
+        customer_id: wsCustomer.id,
+        customer_name: String(customerName || wsCustomer.name || wsCustomer.company_name || 'Customer'),
+        company_name: wsCustomer.company_name || null,
+        customer_email: String(customerEmail || wsCustomer.email || ''),
+        customer_phone: customerPhone ? String(customerPhone) : ((wsCustomer as any).phone || null),
+        channel: targetChannel,
+        subject: targetChannel === 'email' ? (subject !== undefined ? String(subject) : '') : null,
+        content: String(content),
+        generated_subject: null,
+        generated_content: null,
+        content_source: 'user_edited',
+        is_user_edited: true,
+        edited_by_user_id: authUser.id,
+        edited_by_email: authUser.email,
+        edited_at: nowIso,
+        purpose: purpose ? String(purpose) : null,
+        reason: reason ? String(reason) : '',
+        status: 'ready',
+        mrr_protected: wsCustomer.mrr ?? null,
+        created_at: nowIso,
+        updated_at: nowIso
+      };
+    }
+
+    const nextSubject = existing.channel === 'email'
+      ? (subject !== undefined ? String(subject) : (existing.subject ?? ''))
+      : null;
+    const nextContent = String(content);
+    const contentChanged =
+      nextContent !== existing.content ||
+      String(nextSubject ?? '').trim() !== String(existing.subject ?? '').trim();
+
+    let approvalInvalidated = false;
+    const nowIso = new Date().toISOString();
+
+    // Any edit to an approved/queued message requires admin privilege and invalidates the old approval
+    const hasActiveApproval =
+      approval?.status === 'approved' ||
+      existing.status === 'approved' ||
+      existing.status === 'queued' ||
+      queueItem?.status === 'QUEUED';
+
+    if (hasActiveApproval && contentChanged) {
+      const isAdmin = await isUserWorkspaceAdmin(authUser, workspaceId);
+      if (!isAdmin) {
+        return res.status(403).json({
+          success: false,
+          code: 'FORBIDDEN',
+          error: 'Only workspace owners or admins can edit an approved message.'
+        });
+      }
+      if (approval?.status === 'approved') {
+        const rev = await db.messageApprovals.revoke({
+          workspaceId,
+          messageId,
+          revokedByUserId: authUser.id,
+          revokedByEmail: authUser.email
+        });
+        if (!rev.ok) {
+          const denied = rev as { ok: false; statusCode: number; code: string; error: string };
+          return res.status(denied.statusCode).json({
+            success: false,
+            code: denied.code,
+            error: denied.error
+          });
+        }
+        approvalInvalidated = true;
+      }
+      if (queueItem?.status === 'QUEUED') {
+        await db.outboundQueue.failIfQueued(
+          workspaceId,
+          messageId,
+          'Approval invalidated because message content was edited.'
+        );
+        approvalInvalidated = true;
+      }
+    }
+
+    const nextStatus: DbRetentionMessage['status'] = approvalInvalidated
+      ? 'ready'
+      : existing.status === 'failed'
+      ? 'ready'
+      : existing.status;
+
+    const updated = await db.retentionMessages.save({
+      ...existing,
+      subject: nextSubject,
+      content: nextContent,
+      content_source: 'user_edited',
+      is_user_edited: true,
+      edited_by_user_id: authUser.id,
+      edited_by_email: authUser.email,
+      edited_at: nowIso,
+      status: nextStatus,
+      ...(approvalInvalidated
+        ? {
+            approved_by_user_id: null,
+            approved_by_email: null,
+            approved_at: null,
+            revoked_by_user_id: authUser.id,
+            revoked_by_email: authUser.email,
+            revoked_at: nowIso,
+            queued_at: null,
+            failure_reason: 'Approval revoked after draft edit. Re-approval required before sending.'
+          }
+        : {}),
+      updated_at: nowIso
+    });
+
+    await computeAndPersistWorkspaceWeeklyBrief(workspaceId).catch(() => {});
+
+    return res.json({
+      success: true,
+      approvalInvalidated,
+      message: mapDbRetentionMessageToClient(updated)
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to save message edit.')
+    });
+  }
+});
+
+// 18B-0c. Regenerate Message Draft (Protects user-edited drafts unless overwriteEdited=true; revokes approval)
+app.post('/api/messages/:messageId/regenerate', requireAuth, async (req, res) => {
+  try {
+    const authUser = (req as any).user as DbUser;
+    const workspaceId = (req as any).workspaceId as string;
+    const messageId = String(req.params.messageId || '').trim();
+    const { overwriteEdited = false, tone } = req.body || {};
+
+    if (!messageId || messageId.length > 160) {
+      return res.status(400).json({ success: false, error: 'Valid messageId is required.' });
+    }
+
+    const existing = await db.retentionMessages.get(workspaceId, messageId);
+    if (!existing) {
+      return res.status(404).json({ success: false, code: 'MESSAGE_NOT_FOUND', error: 'Message not found in this workspace.' });
+    }
+
+    const approval = await db.messageApprovals.get(workspaceId, messageId);
+    const queueItem = await getQueueItemAsync(messageId, workspaceId);
+
+    if (existing.status === 'sent' || approval?.status === 'sent' || queueItem?.status === 'SENT') {
+      return res.status(409).json({
+        success: false,
+        code: 'MESSAGE_ALREADY_SENT',
+        error: 'Sent messages cannot be regenerated.'
+      });
+    }
+    if (existing.status === 'sending' || approval?.status === 'sending' || queueItem?.status === 'SENDING') {
+      return res.status(409).json({
+        success: false,
+        code: 'MESSAGE_SEND_IN_PROGRESS',
+        error: 'Cannot regenerate a message while it is actively processing.'
+      });
+    }
+
+    // Never silently overwrite user-edited drafts!
+    if ((existing.is_user_edited || existing.content_source === 'user_edited') && overwriteEdited !== true) {
+      return res.status(409).json({
+        success: false,
+        code: 'EDITED_DRAFT_PROTECTED',
+        error: 'This draft has been edited by a user. Confirm overwrite to replace your edited content with newly generated copy.'
+      });
+    }
+
+    const hasActiveApproval =
+      approval?.status === 'approved' ||
+      existing.status === 'approved' ||
+      existing.status === 'queued' ||
+      queueItem?.status === 'QUEUED';
+
+    let approvalInvalidated = false;
+    const nowIso = new Date().toISOString();
+
+    if (hasActiveApproval) {
+      const isAdmin = await isUserWorkspaceAdmin(authUser, workspaceId);
+      if (!isAdmin) {
+        return res.status(403).json({
+          success: false,
+          code: 'FORBIDDEN',
+          error: 'Only workspace owners or admins can regenerate an approved message.'
+        });
+      }
+      if (approval?.status === 'approved') {
+        const rev = await db.messageApprovals.revoke({
+          workspaceId,
+          messageId,
+          revokedByUserId: authUser.id,
+          revokedByEmail: authUser.email
+        });
+        if (!rev.ok) {
+          const denied = rev as { ok: false; statusCode: number; code: string; error: string };
+          return res.status(denied.statusCode).json({
+            success: false,
+            code: denied.code,
+            error: denied.error
+          });
+        }
+        approvalInvalidated = true;
+      }
+      if (queueItem?.status === 'QUEUED') {
+        await db.outboundQueue.failIfQueued(
+          workspaceId,
+          messageId,
+          'Approval invalidated because draft was regenerated.'
+        );
+        approvalInvalidated = true;
+      }
+    }
+
+    const wsCustomer =
+      customersDatabase.find((c) => (c.workspaceId || 'ws-default') === workspaceId && c.id === existing.customer_id) ||
+      (await db.customers.listByWorkspace(workspaceId).catch(() => [])).find((c) => c.id === existing.customer_id);
+
+    const customerForDraft: Customer = wsCustomer || ({
+      id: existing.customer_id,
+      name: existing.customer_name || 'Customer',
+      company_name: existing.company_name || undefined,
+      email: existing.customer_email || '',
+      phone: existing.customer_phone || undefined
+    } as Customer);
+
+    const effectiveTone: 'Empathetic' | 'Professional' | 'Direct' =
+      tone === 'Direct' || tone === 'Professional' || tone === 'Empathetic' ? tone : 'Direct';
+    const urgency = assessUrgency(customerForDraft);
+    const nextAction = selectSpecificNextAction(customerForDraft, urgency);
+    const drafts = buildCustomerDraftMessages(customerForDraft, nextAction.actionType, nextAction.concreteNextAction, effectiveTone);
+
+    const nextSubject = existing.channel === 'email' ? drafts.emailSubject : null;
+    const nextContent = existing.channel === 'whatsapp' ? drafts.whatsappDraft : drafts.emailDraft;
+
+    const updated = await db.retentionMessages.save({
+      ...existing,
+      subject: nextSubject,
+      content: nextContent,
+      generated_subject: nextSubject,
+      generated_content: nextContent,
+      content_source: 'generated',
+      is_user_edited: false,
+      edited_by_user_id: null,
+      edited_by_email: null,
+      edited_at: null,
+      purpose: nextAction.actionType,
+      status: 'ready',
+      approved_by_user_id: null,
+      approved_by_email: null,
+      approved_at: null,
+      ...(approvalInvalidated
+        ? {
+            revoked_by_user_id: authUser.id,
+            revoked_by_email: authUser.email,
+            revoked_at: nowIso,
+            queued_at: null,
+            failure_reason: 'Approval revoked after draft regeneration. Re-approval required.'
+          }
+        : {}),
+      updated_at: nowIso
+    });
+
+    await computeAndPersistWorkspaceWeeklyBrief(workspaceId).catch(() => {});
+
+    return res.json({
+      success: true,
+      approvalInvalidated,
+      message: mapDbRetentionMessageToClient(updated)
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to regenerate message.')
+    });
+  }
+});
+
+// 18B-0d. Reject Message Draft (Server-persisted; revokes active approval & fails queued job)
+app.post('/api/messages/:messageId/reject', requireAuth, async (req, res) => {
+  try {
+    const authUser = (req as any).user as DbUser;
+    const workspaceId = (req as any).workspaceId as string;
+    const messageId = String(req.params.messageId || '').trim();
+    const { channel, customerId, customerName, customerEmail, customerPhone, subject, content, reason } = req.body || {};
+
+    if (!messageId || messageId.length > 160) {
+      return res.status(400).json({ success: false, error: 'Valid messageId is required.' });
+    }
+
+    let existing = await db.retentionMessages.get(workspaceId, messageId);
+    const approval = await db.messageApprovals.get(workspaceId, messageId);
+    const queueItem = await getQueueItemAsync(messageId, workspaceId);
+
+    if (existing?.status === 'sent' || approval?.status === 'sent' || queueItem?.status === 'SENT') {
+      return res.status(409).json({
+        success: false,
+        code: 'MESSAGE_ALREADY_SENT',
+        error: 'Sent messages cannot be rejected.'
+      });
+    }
+    if (existing?.status === 'sending' || approval?.status === 'sending' || queueItem?.status === 'SENDING') {
+      return res.status(409).json({
+        success: false,
+        code: 'MESSAGE_SEND_IN_PROGRESS',
+        error: 'Cannot reject a message while it is actively processing.'
+      });
+    }
+
+    const hasActiveApproval =
+      approval?.status === 'approved' ||
+      existing?.status === 'approved' ||
+      existing?.status === 'queued' ||
+      queueItem?.status === 'QUEUED';
+
+    const nowIso = new Date().toISOString();
+    let approvalRevoked = false;
+
+    if (hasActiveApproval) {
+      const isAdmin = await isUserWorkspaceAdmin(authUser, workspaceId);
+      if (!isAdmin) {
+        return res.status(403).json({
+          success: false,
+          code: 'FORBIDDEN',
+          error: 'Only workspace owners or admins can reject an approved message.'
+        });
+      }
+      if (approval?.status === 'approved') {
+        const rev = await db.messageApprovals.revoke({
+          workspaceId,
+          messageId,
+          revokedByUserId: authUser.id,
+          revokedByEmail: authUser.email
+        });
+        if (!rev.ok) {
+          const denied = rev as { ok: false; statusCode: number; code: string; error: string };
+          return res.status(denied.statusCode).json({
+            success: false,
+            code: denied.code,
+            error: denied.error
+          });
+        }
+        approvalRevoked = true;
+      }
+      if (queueItem?.status === 'QUEUED') {
+        await db.outboundQueue.failIfQueued(workspaceId, messageId, 'Message rejected by reviewer.');
+        approvalRevoked = true;
+      }
+    }
+
+    if (!existing) {
+      const targetChannel: 'whatsapp' | 'email' = channel === 'whatsapp' ? 'whatsapp' : 'email';
+      const targetCustomerId = String(customerId || approval?.customer_id || 'cust-generic').trim();
+      existing = {
+        id: messageId,
+        workspace_id: workspaceId,
+        customer_id: targetCustomerId,
+        customer_name: String(customerName || 'Customer'),
+        customer_email: String(customerEmail || ''),
+        customer_phone: customerPhone ? String(customerPhone) : null,
+        channel: targetChannel,
+        subject: subject !== undefined ? String(subject) : null,
+        content: String(content || ''),
+        content_source: 'generated',
+        is_user_edited: false,
+        reason: String(reason || ''),
+        status: 'rejected',
+        created_at: nowIso,
+        updated_at: nowIso
+      };
+    }
+
+    const updated = await db.retentionMessages.save({
+      ...existing,
+      status: 'rejected',
+      rejected_by_user_id: authUser.id,
+      rejected_by_email: authUser.email,
+      rejected_at: nowIso,
+      ...(approvalRevoked
+        ? {
+            approved_by_user_id: null,
+            approved_by_email: null,
+            approved_at: null,
+            revoked_by_user_id: authUser.id,
+            revoked_by_email: authUser.email,
+            revoked_at: nowIso,
+            queued_at: null
+          }
+        : {}),
+      updated_at: nowIso
+    });
+
+    await computeAndPersistWorkspaceWeeklyBrief(workspaceId).catch(() => {});
+
+    return res.json({
+      success: true,
+      approvalRevoked,
+      message: mapDbRetentionMessageToClient(updated)
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to reject message.')
+    });
+  }
+});
+
+// 18B-0e. Record Manual Copy (Never downgrades approved/queued/sending/sent/rejected)
+app.post('/api/messages/:messageId/copy', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const messageId = String(req.params.messageId || '').trim();
+    if (!messageId) {
+      return res.status(400).json({ success: false, error: 'Valid messageId is required.' });
+    }
+    const existing = await db.retentionMessages.get(workspaceId, messageId);
+    if (!existing) {
+      return res.status(404).json({ success: false, code: 'MESSAGE_NOT_FOUND', error: 'Message not found in this workspace.' });
+    }
+    const nowIso = new Date().toISOString();
+    const keepStatus = ['approved', 'queued', 'sending', 'sent', 'rejected'].includes(existing.status);
+    const updated = await db.retentionMessages.save({
+      ...existing,
+      status: keepStatus ? existing.status : 'copied',
+      copied_at: nowIso,
+      updated_at: nowIso
+    });
+    if (!keepStatus) {
+      await computeAndPersistWorkspaceWeeklyBrief(workspaceId).catch(() => {});
+    }
+    return res.json({ success: true, message: mapDbRetentionMessageToClient(updated) });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to record copy status.')
+    });
+  }
+});
+
 // 18B-1. Persist Explicit Human Approval for an Outbound Retention Message (Owner/Admin only; never auto-sends)
 app.post('/api/messages/:messageId/approve', requireWorkspaceAdmin, async (req, res) => {
   try {
     const authUser = (req as any).user as DbUser;
     const workspaceId = (req as any).workspaceId as string;
     const messageId = String(req.params.messageId || '').trim();
-    const { channel, customerId, recipientEmail, recipientPhone, subject, content } = req.body || {};
+    const { channel, customerId, recipientEmail, recipientPhone, subject, content, customerName, reason } = req.body || {};
 
     if (!messageId || messageId.length > 160) {
       return res.status(400).json({ success: false, error: 'Valid messageId is required.' });
@@ -10448,6 +13472,44 @@ app.post('/api/messages/:messageId/approve', requireWorkspaceAdmin, async (req, 
         error: denied.error
       });
     }
+
+    // Keep durable retention_messages row synchronized with approved content/status
+    const existingMsg = await db.retentionMessages.get(workspaceId, messageId);
+    const nowIso = result.approval.approved_at || new Date().toISOString();
+    const normalizedSubj = channel === 'email' ? (subject !== undefined ? String(subject) : (existingMsg?.subject ?? null)) : null;
+    await db.retentionMessages.save({
+      ...(existingMsg || {
+        id: messageId,
+        workspace_id: workspaceId,
+        customer_id: customerId ? String(customerId) : 'cust-generic',
+        customer_name: String(customerName || 'Customer'),
+        customer_email: channel === 'email' ? String(recipientEmail || '') : '',
+        customer_phone: channel === 'whatsapp' ? String(recipientPhone || '') : null,
+        channel,
+        content_source: 'generated' as const,
+        is_user_edited: false,
+        reason: String(reason || ''),
+        created_at: nowIso
+      }),
+      subject: normalizedSubj,
+      content: String(content),
+      customer_email: channel === 'email' ? String(recipientEmail || existingMsg?.customer_email || '') : (existingMsg?.customer_email || ''),
+      customer_phone: channel === 'whatsapp' ? String(recipientPhone || existingMsg?.customer_phone || '') : (existingMsg?.customer_phone || null),
+      status: 'approved',
+      approved_by_user_id: authUser.id,
+      approved_by_email: authUser.email,
+      approved_at: nowIso,
+      revoked_by_user_id: null,
+      revoked_by_email: null,
+      revoked_at: null,
+      rejected_by_user_id: null,
+      rejected_by_email: null,
+      rejected_at: null,
+      failure_reason: null,
+      updated_at: nowIso
+    }).catch(() => {});
+
+    await computeAndPersistWorkspaceWeeklyBrief(workspaceId).catch(() => {});
 
     return res.json({
       success: true,
@@ -10496,6 +13558,30 @@ app.post('/api/messages/:messageId/revoke-approval', requireWorkspaceAdmin, asyn
       });
     }
 
+    // Also fail any QUEUED outbound job so worker cannot dispatch after revocation
+    await db.outboundQueue.failIfQueued(workspaceId, messageId, 'Approval revoked by administrator.').catch(() => {});
+
+    // Synchronize durable retention_messages back to 'ready' (preserving user-edited content!)
+    const existingMsg = await db.retentionMessages.get(workspaceId, messageId);
+    if (existingMsg && existingMsg.status !== 'sent' && existingMsg.status !== 'sending') {
+      const nowIso = result.approval.revoked_at || new Date().toISOString();
+      await db.retentionMessages.save({
+        ...existingMsg,
+        status: 'ready',
+        approved_by_user_id: null,
+        approved_by_email: null,
+        approved_at: null,
+        revoked_by_user_id: authUser.id,
+        revoked_by_email: authUser.email,
+        revoked_at: nowIso,
+        queued_at: null,
+        failure_reason: 'Approval revoked by administrator.',
+        updated_at: nowIso
+      }).catch(() => {});
+    }
+
+    await computeAndPersistWorkspaceWeeklyBrief(workspaceId).catch(() => {});
+
     return res.json({
       success: true,
       approval: {
@@ -10541,6 +13627,514 @@ app.get('/api/messages/:messageId/approval', requireAuth, async (req, res) => {
     return res.status(500).json({
       success: false,
       error: sanitizeErrorMessage(err?.message || 'Failed to load approval status.')
+    });
+  }
+});
+
+// 18B-1. Durable Attempt History for a Message (Workspace-Scoped)
+app.get('/api/messages/:messageId/attempts', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const messageId = String(req.params.messageId || '').trim();
+    if (!messageId) {
+      return res.status(400).json({ success: false, error: 'Missing messageId.' });
+    }
+    const existing = await db.retentionMessages.get(workspaceId, messageId);
+    const queueRow = existing ? null : await db.outboundQueue.get(workspaceId, messageId);
+    const rows = await db.outboundAttempts.listByMessage(workspaceId, messageId);
+    if (!existing && !queueRow && rows.length === 0) {
+      return res.status(404).json({ success: false, error: 'Message not found in this workspace.' });
+    }
+    const attempts = rows.map((a) => ({
+      id: a.id,
+      workspaceId: a.workspace_id,
+      messageId: a.message_id,
+      attemptNumber: a.attempt_number,
+      workerId: a.worker_id || undefined,
+      channel: a.channel,
+      provider: a.provider,
+      outcome: a.outcome,
+      providerMessageId: a.provider_message_id || undefined,
+      error: a.error || undefined,
+      startedAt: a.started_at,
+      completedAt: a.completed_at || undefined,
+      reconciledByUserId: a.reconciled_by_user_id || undefined,
+      reconciledByEmail: a.reconciled_by_email || undefined,
+      reconciledAt: a.reconciled_at || undefined,
+      reconciliationNote: a.reconciliation_note || undefined
+    }));
+    return res.json({ success: true, attempts });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to load message attempts.')
+    });
+  }
+});
+
+// 18B-2. Authorized Manual Reconciliation for DELIVERY_UNKNOWN / Interrupted Sends
+app.post('/api/messages/:messageId/reconcile', requireWorkspaceAdmin, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const authUser = (req as any).user as { id?: string; email?: string } | undefined;
+    const actor = {
+      userId: String(authUser?.id || (req as any).userId || '').trim() || null,
+      email: String(authUser?.email || (req as any).userEmail || '').trim() || null
+    };
+    const messageId = String(req.params.messageId || '').trim();
+    const decision = String(req.body?.decision || '').trim();
+    const providerMessageId = String(req.body?.providerMessageId || '').trim();
+    const note = String(req.body?.note || '').trim().slice(0, 1000);
+
+    if (!messageId) {
+      return res.status(400).json({ success: false, error: 'Missing messageId.' });
+    }
+    if (decision !== 'confirm_sent' && decision !== 'confirm_not_sent') {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid reconciliation decision. Allowed values: "confirm_sent" or "confirm_not_sent".'
+      });
+    }
+
+    const existingMsg = await db.retentionMessages.get(workspaceId, messageId);
+    const existingQueue = await db.outboundQueue.get(workspaceId, messageId);
+    if (!existingMsg && !existingQueue) {
+      return res.status(404).json({ success: false, error: 'Message not found in this workspace.' });
+    }
+
+    const currentStatus = existingMsg?.status || normalizeMessageStatus(existingQueue?.status);
+    if (currentStatus === 'sent' && decision === 'confirm_not_sent') {
+      return res.status(409).json({
+        success: false,
+        code: 'MESSAGE_ALREADY_SENT',
+        error: 'Cannot mark an already-confirmed sent message as not sent.'
+      });
+    }
+    if (currentStatus !== 'delivery_unknown' && existingQueue?.status !== 'DELIVERY_UNKNOWN' && currentStatus !== 'sending') {
+      return res.status(409).json({
+        success: false,
+        code: 'NOT_RECONCILABLE',
+        error: `Message is currently "${currentStatus}" and does not require unknown-delivery reconciliation.`
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    const priorAttempts = await db.outboundAttempts.listByMessage(workspaceId, messageId);
+    const nextAttemptNumber = priorAttempts.length + 1;
+    const channel: 'whatsapp' | 'email' = existingMsg?.channel || existingQueue?.channel || 'email';
+
+    if (decision === 'confirm_sent') {
+      const verifiedProviderId =
+        providerMessageId ||
+        existingMsg?.provider_message_id ||
+        existingQueue?.provider_message_id ||
+        '';
+      if (!verifiedProviderId) {
+        return res.status(400).json({
+          success: false,
+          code: 'PROVIDER_ID_REQUIRED',
+          error: 'Confirming a message as sent requires a verified providerMessageId receipt (never fabricate a receipt).'
+        });
+      }
+
+      await db.outboundQueue.reconcileConfirmedSent(workspaceId, messageId, verifiedProviderId, nowIso).catch(() => {});
+      await db.messageApprovals.resolveReconciledSent(workspaceId, messageId, verifiedProviderId, actor, note || 'Admin confirmed sent during reconciliation').catch(() => {});
+
+      const customerId = existingMsg?.customer_id || existingQueue?.customer_id || 'unknown';
+      const recipient =
+        channel === 'email'
+          ? (existingMsg?.customer_email || existingQueue?.recipient_email || '')
+          : (existingMsg?.customer_phone || existingQueue?.recipient_phone || '');
+      const content = existingMsg?.content || existingQueue?.content || '';
+      if (content) {
+        await recordPersistentOutboundSend({
+          workspaceId,
+          messageId,
+          channel,
+          customerId,
+          recipient,
+          content,
+          providerMessageId: verifiedProviderId
+        }).catch(() => {});
+      }
+
+      const attempt = await db.outboundAttempts.record({
+        workspace_id: workspaceId,
+        message_id: messageId,
+        attempt_number: nextAttemptNumber,
+        channel,
+        provider: 'manual_reconciliation',
+        outcome: 'reconciled_sent',
+        provider_message_id: verifiedProviderId,
+        started_at: nowIso,
+        completed_at: nowIso,
+        reconciled_by_user_id: actor.userId,
+        reconciled_by_email: actor.email,
+        reconciled_at: nowIso,
+        reconciliation_note: note || 'Admin confirmed delivery via provider logs.'
+      });
+
+      const savedMsg = existingMsg
+        ? await db.retentionMessages.save({
+            ...existingMsg,
+            status: 'sent',
+            provider_message_id: verifiedProviderId,
+            delivery_status: existingMsg.delivery_status === 'delivered' || existingMsg.delivery_status === 'read' ? existingMsg.delivery_status : 'accepted',
+            sent_at: existingMsg.sent_at || nowIso,
+            failure_reason: null,
+            reconciled_by_user_id: actor.userId,
+            reconciled_by_email: actor.email,
+            reconciled_at: nowIso,
+            reconciliation_note: note || 'Admin confirmed delivery via provider logs.',
+            updated_at: nowIso
+          })
+        : null;
+
+      await db.auditLogs.record({
+        workspaceId,
+        actorId: actor.userId || undefined,
+        actorEmail: actor.email || undefined,
+        action: 'message.reconciled_sent',
+        targetType: 'message',
+        targetId: messageId,
+        ipAddress: req.ip,
+        userAgent: req.get('user-agent') || undefined,
+        metadata: { channel, providerMessageId: verifiedProviderId, note: note || undefined }
+      }).catch(() => {});
+
+      return res.json({
+        success: true,
+        decision,
+        message: savedMsg ? mapDbRetentionMessageToClient(savedMsg) : undefined,
+        attempt,
+        attemptCount: nextAttemptNumber
+      });
+    }
+
+    // decision === 'confirm_not_sent'
+    const reasonText = note || 'Admin confirmed provider did not send the message. Approval revoked — explicit re-approval is required before retrying.';
+    await db.outboundQueue.reconcileConfirmedNotSent(workspaceId, messageId, reasonText, nowIso).catch(() => {});
+    await db.messageApprovals.resolveReconciledNotSent(workspaceId, messageId, actor, reasonText).catch(() => {});
+
+    const attempt = await db.outboundAttempts.record({
+      workspace_id: workspaceId,
+      message_id: messageId,
+      attempt_number: nextAttemptNumber,
+      channel,
+      provider: 'manual_reconciliation',
+      outcome: 'reconciled_not_sent',
+      error: reasonText,
+      started_at: nowIso,
+      completed_at: nowIso,
+      reconciled_by_user_id: actor.userId,
+      reconciled_by_email: actor.email,
+      reconciled_at: nowIso,
+      reconciliation_note: reasonText
+    });
+
+    const savedMsg = existingMsg
+      ? await db.retentionMessages.save({
+          ...existingMsg,
+          status: 'ready',
+          delivery_status: 'not_connected',
+          approved_at: null,
+          approved_by_email: null,
+          approved_by_user_id: null,
+          revoked_at: nowIso,
+          revoked_by_email: actor.email,
+          revoked_by_user_id: actor.userId,
+          failure_reason: reasonText,
+          reconciled_by_user_id: actor.userId,
+          reconciled_by_email: actor.email,
+          reconciled_at: nowIso,
+          reconciliation_note: reasonText,
+          updated_at: nowIso
+        })
+      : null;
+
+    await db.auditLogs.record({
+      workspaceId,
+      actorId: actor.userId || undefined,
+      actorEmail: actor.email || undefined,
+      action: 'message.reconciled_not_sent',
+      targetType: 'message',
+      targetId: messageId,
+      ipAddress: req.ip,
+      userAgent: req.get('user-agent') || undefined,
+      metadata: { channel, note: reasonText }
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      decision,
+      requiresReapproval: true,
+      message: savedMsg ? mapDbRetentionMessageToClient(savedMsg) : undefined,
+      attempt,
+      attemptCount: nextAttemptNumber
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to reconcile message delivery.')
+    });
+  }
+});
+
+// 18B-3. Record Client-Side Gmail OAuth Send Outcome Server-Side (Does NOT force Gmail into outbound queue)
+app.post('/api/messages/:messageId/record-gmail-sent', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const authUser = (req as any).user as { id?: string; email?: string } | undefined;
+    const actor = {
+      userId: String(authUser?.id || (req as any).userId || '').trim() || null,
+      email: String(authUser?.email || (req as any).userEmail || '').trim() || null
+    };
+    const requestedMessageId = String(req.params.messageId || '').trim();
+    const {
+      outcome,
+      gmailMessageId,
+      gmailThreadId,
+      customerId,
+      customerName,
+      companyName,
+      customerEmail,
+      subject,
+      content,
+      error: clientError,
+      purpose,
+      lifecycleKey,
+      reason,
+      mrrProtected
+    } = req.body || {};
+
+    if (!customerId || !content) {
+      return res.status(400).json({
+        success: false,
+        error: 'Missing required fields: customerId and content are required.'
+      });
+    }
+
+    const normalizedOutcome = String(outcome || '').trim().toLowerCase();
+    if (normalizedOutcome !== 'confirmed' && normalizedOutcome !== 'uncertain' && normalizedOutcome !== 'failed') {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid outcome. Allowed values: "confirmed", "uncertain", or "failed".'
+      });
+    }
+
+    const cleanGmailId = String(gmailMessageId || '').trim();
+    if (normalizedOutcome === 'confirmed' && !cleanGmailId) {
+      return res.status(400).json({
+        success: false,
+        code: 'GMAIL_MESSAGE_ID_REQUIRED',
+        error: 'A confirmed Gmail send requires a verified Gmail API message ID. Record uncertain outcomes as "uncertain".'
+      });
+    }
+
+    // Verify customer belongs to this workspace when present in the workspace catalog (prevents cross-workspace ID binding)
+    const wsCustomer = await db.customers.getById(workspaceId, String(customerId)).catch(() => null);
+    if (!wsCustomer) {
+      const otherWsExists = await db.retentionMessages.get(workspaceId, requestedMessageId).catch(() => null);
+      if (!otherWsExists) {
+        return res.status(404).json({
+          success: false,
+          code: 'CUSTOMER_NOT_IN_WORKSPACE',
+          error: 'Customer not found in the authenticated workspace.'
+        });
+      }
+    }
+
+    const scopeKey = typeof lifecycleKey === 'string' && lifecycleKey.trim()
+      ? lifecycleKey.trim()
+      : undefined;
+    const canonicalId =
+      requestedMessageId && requestedMessageId !== 'auto'
+        ? requestedMessageId
+        : buildCanonicalMessageId(workspaceId, String(customerId), 'email', scopeKey);
+
+    const existing = await db.retentionMessages.get(workspaceId, canonicalId);
+    const nowIso = new Date().toISOString();
+    const priorAttempts = await db.outboundAttempts.listByMessage(workspaceId, canonicalId);
+    const attemptNumber = priorAttempts.length + 1;
+    const providerReceiptId = cleanGmailId ? (cleanGmailId.startsWith('gmail:') ? cleanGmailId : `gmail:${cleanGmailId}`) : null;
+    const safeClientError = clientError ? sanitizeErrorMessage(String(clientError)) : null;
+
+    if (normalizedOutcome === 'confirmed') {
+      const base: DbRetentionMessage = existing || {
+        id: canonicalId,
+        workspace_id: workspaceId,
+        customer_id: String(customerId),
+        customer_name: String(customerName || wsCustomer?.name || 'Customer'),
+        company_name: companyName ?? wsCustomer?.company_name ?? null,
+        customer_email: String(customerEmail || wsCustomer?.email || ''),
+        customer_phone: wsCustomer?.phone || null,
+        channel: 'email',
+        subject: subject !== undefined ? String(subject) : null,
+        content: String(content),
+        generated_subject: subject !== undefined ? String(subject) : null,
+        generated_content: String(content),
+        content_source: 'user_edited',
+        is_user_edited: true,
+        purpose: purpose ? String(purpose) : 'Gmail outreach',
+        lifecycle_key: scopeKey || null,
+        reason: String(reason || 'Manual Gmail retention outreach'),
+        status: 'sent',
+        mrr_protected: mrrProtected !== undefined ? Number(mrrProtected) : (wsCustomer?.mrr ?? null),
+        created_at: nowIso,
+        updated_at: nowIso
+      };
+
+      const savedMsg = await db.retentionMessages.save({
+        ...base,
+        subject: subject !== undefined ? String(subject) : base.subject,
+        content: String(content),
+        status: 'sent',
+        sent_via: 'gmail',
+        provider_message_id: providerReceiptId,
+        // Honest status: Gmail API acceptance confirms the message entered Gmail's sent pipeline, NOT recipient inbox delivery.
+        delivery_status: 'accepted',
+        sent_at: nowIso,
+        last_attempt_at: nowIso,
+        failure_reason: null,
+        lifecycle_key: base.lifecycle_key || scopeKey || null,
+        updated_at: nowIso
+      });
+
+      await recordPersistentOutboundSend({
+        workspaceId,
+        messageId: canonicalId,
+        channel: 'email',
+        customerId: String(customerId),
+        recipient: savedMsg.customer_email || 'gmail-recipient',
+        content: String(content),
+        providerMessageId: providerReceiptId!
+      }).catch(() => {});
+
+      await db.outboundAttempts.record({
+        workspace_id: workspaceId,
+        message_id: canonicalId,
+        attempt_number: attemptNumber,
+        channel: 'email',
+        provider: 'gmail_oauth',
+        outcome: 'gmail_confirmed',
+        provider_message_id: providerReceiptId,
+        reconciliation_note: gmailThreadId ? `Gmail thread ${String(gmailThreadId).slice(0, 120)}` : 'Accepted by Gmail API',
+        started_at: nowIso,
+        completed_at: nowIso,
+        reconciled_by_user_id: actor.userId,
+        reconciled_by_email: actor.email
+      }).catch(() => {});
+
+      return res.json({
+        success: true,
+        outcome: 'confirmed',
+        message: mapDbRetentionMessageToClient(savedMsg),
+        providerMessageId: providerReceiptId,
+        deliveryStatus: 'accepted'
+      });
+    }
+
+    if (normalizedOutcome === 'uncertain') {
+      const uncertaintyMsg =
+        safeClientError ||
+        'Gmail send outcome is uncertain (request timed out or returned no Gmail message ID). Check your Gmail Sent folder before retrying.';
+      const base: DbRetentionMessage = existing || {
+        id: canonicalId,
+        workspace_id: workspaceId,
+        customer_id: String(customerId),
+        customer_name: String(customerName || wsCustomer?.name || 'Customer'),
+        company_name: companyName ?? wsCustomer?.company_name ?? null,
+        customer_email: String(customerEmail || wsCustomer?.email || ''),
+        customer_phone: wsCustomer?.phone || null,
+        channel: 'email',
+        subject: subject !== undefined ? String(subject) : null,
+        content: String(content),
+        generated_subject: subject !== undefined ? String(subject) : null,
+        generated_content: String(content),
+        content_source: 'user_edited',
+        is_user_edited: true,
+        purpose: purpose ? String(purpose) : 'Gmail outreach',
+        lifecycle_key: scopeKey || null,
+        reason: String(reason || 'Manual Gmail retention outreach'),
+        status: 'delivery_unknown',
+        mrr_protected: mrrProtected !== undefined ? Number(mrrProtected) : (wsCustomer?.mrr ?? null),
+        created_at: nowIso,
+        updated_at: nowIso
+      };
+
+      const savedMsg = await db.retentionMessages.save({
+        ...base,
+        status: base.status === 'sent' ? 'sent' : 'delivery_unknown',
+        sent_via: 'gmail',
+        provider_message_id: base.status === 'sent' ? base.provider_message_id : null,
+        delivery_status: base.status === 'sent' ? base.delivery_status : 'unknown',
+        failure_reason: uncertaintyMsg,
+        last_attempt_at: nowIso,
+        lifecycle_key: base.lifecycle_key || scopeKey || null,
+        updated_at: nowIso
+      });
+
+      await db.outboundAttempts.record({
+        workspace_id: workspaceId,
+        message_id: canonicalId,
+        attempt_number: attemptNumber,
+        channel: 'email',
+        provider: 'gmail_oauth',
+        outcome: 'gmail_uncertain',
+        error: uncertaintyMsg,
+        started_at: nowIso,
+        completed_at: nowIso,
+        reconciled_by_user_id: actor.userId,
+        reconciled_by_email: actor.email
+      }).catch(() => {});
+
+      return res.json({
+        success: true,
+        outcome: 'uncertain',
+        message: mapDbRetentionMessageToClient(savedMsg),
+        deliveryStatus: savedMsg.delivery_status
+      });
+    }
+
+    // normalizedOutcome === 'failed' — preserve draft status, never fabricate 'sent'
+    const failMsg = safeClientError || 'Gmail API rejected the send request.';
+    await db.outboundAttempts.record({
+      workspace_id: workspaceId,
+      message_id: canonicalId,
+      attempt_number: attemptNumber,
+      channel: 'email',
+      provider: 'gmail_oauth',
+      outcome: 'gmail_failed',
+      error: failMsg,
+      started_at: nowIso,
+      completed_at: nowIso,
+      reconciled_by_user_id: actor.userId,
+      reconciled_by_email: actor.email
+    }).catch(() => {});
+
+    if (existing && existing.status !== 'sent' && existing.status !== 'delivery_unknown') {
+      const updated = await db.retentionMessages.save({
+        ...existing,
+        failure_reason: failMsg,
+        last_attempt_at: nowIso,
+        updated_at: nowIso
+      });
+      return res.json({
+        success: true,
+        outcome: 'failed',
+        message: mapDbRetentionMessageToClient(updated)
+      });
+    }
+
+    return res.json({
+      success: true,
+      outcome: 'failed',
+      message: existing ? mapDbRetentionMessageToClient(existing) : undefined
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to record Gmail send outcome.')
     });
   }
 });
@@ -10688,88 +14282,204 @@ app.post('/api/messages/send', requireAuth, messagingLimiter, async (req, res) =
         }
 
         const waEndpoint = `https://graph.facebook.com/v18.0/${waCfg.phoneNumberId}/messages`;
-        let lastWaErr = 'WhatsApp connection failed';
-        for (let attempt = 1; attempt <= 3; attempt++) {
-          try {
-            const waRes = await fetch(waEndpoint, {
-              method: 'POST',
-              signal: AbortSignal.timeout(10000),
-              headers: {
-                'Authorization': `Bearer ${waCfg.accessToken}`,
-                'Content-Type': 'application/json'
-              },
-              body: JSON.stringify({
-                messaging_product: 'whatsapp',
-                recipient_type: 'individual',
-                to: phoneValidation.normalized,
-                type: 'text',
-                text: {
-                  preview_url: false,
-                  body: content
-                }
-              })
-            });
+        const attemptStartedAt = new Date().toISOString();
+        try {
+          const waRes = await fetch(waEndpoint, {
+            method: 'POST',
+            signal: AbortSignal.timeout(10000),
+            headers: {
+              'Authorization': `Bearer ${waCfg.accessToken}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+              messaging_product: 'whatsapp',
+              recipient_type: 'individual',
+              to: phoneValidation.normalized,
+              type: 'text',
+              text: {
+                preview_url: false,
+                body: content
+              }
+            })
+          });
 
-            const waData = await waRes.json().catch(() => ({}));
-            if (waRes.ok) {
-              const providerMessageId = waData?.messages?.[0]?.id || `wamid_${Date.now()}`;
-              await db.messageApprovals.markSent(targetWorkspace, String(messageId), providerMessageId, claimToken).catch(() => {});
-              finalizedSent = true;
-              await recordPersistentOutboundSend({
+          const waData = await waRes.json().catch(() => ({}));
+          if (waRes.ok) {
+            const providerMessageId = typeof waData?.messages?.[0]?.id === 'string'
+              ? waData.messages[0].id.trim()
+              : '';
+            if (!providerMessageId) {
+              // Never fabricate a provider receipt; lock approval and require manual reconciliation.
+              const errMsg = 'WhatsApp API returned HTTP 2xx without a provider message ID. Delivery status is unknown — reconcile before retrying.';
+              await db.outboundAttempts.record({
+                workspace_id: targetWorkspace,
+                message_id: String(messageId),
+                attempt_number: 1,
+                channel: 'whatsapp',
+                provider: 'whatsapp',
+                outcome: 'ambiguous_unknown',
+                error: errMsg,
+                started_at: attemptStartedAt,
+                completed_at: new Date().toISOString()
+              }).catch(() => {});
+              await db.retentionMessages.syncStatusFromQueue({
                 workspaceId: targetWorkspace,
                 messageId: String(messageId),
-                channel: 'whatsapp',
-                customerId: customerId ? String(customerId) : undefined,
-                recipient: phoneValidation.normalized,
-                content: String(content),
-                providerMessageId
-              });
-              const fbCtx = getFirebaseCtx(req);
-              if (fbCtx) {
-                await firebaseBackend.outboundMessages.upsert(fbCtx, {
-                  id: messageId,
-                  customerId,
-                  customerName,
-                  channel: 'whatsapp',
-                  recipient: String(recipientPhone || ''),
-                  content,
-                  status: 'SENT',
-                  providerMessageId
-                }).catch(() => {});
-              }
-              return res.json({
-                success: true,
-                status: 'SENT',
+                status: 'delivery_unknown',
+                sentVia: 'whatsapp',
+                deliveryStatus: 'unknown',
+                error: errMsg
+              }).catch(() => {});
+              finalizedSent = true;
+              return res.status(202).json({
+                success: false,
+                status: 'DELIVERY_UNKNOWN',
+                code: 'DELIVERY_UNKNOWN',
                 messageId,
                 channel: 'whatsapp',
-                providerMessageId,
-                sentAt: new Date().toISOString(),
-                message: `WhatsApp message successfully dispatched to ${recipientPhone}.`
+                error: errMsg
               });
             }
 
-            const rawErr = waData?.error?.message || waData?.error?.error_user_msg || `Meta API HTTP ${waRes.status}`;
-            lastWaErr = sanitizeErrorMessage(rawErr);
-            if (waRes.status >= 400 && waRes.status < 500) {
-              return res.status(400).json({
-                success: false,
-                status: 'FAILED',
-                error: `WhatsApp delivery rejected: ${lastWaErr}`
-              });
+            await db.messageApprovals.markSent(targetWorkspace, String(messageId), providerMessageId, claimToken).catch(() => {});
+            finalizedSent = true;
+            await recordPersistentOutboundSend({
+              workspaceId: targetWorkspace,
+              messageId: String(messageId),
+              channel: 'whatsapp',
+              customerId: customerId ? String(customerId) : undefined,
+              recipient: phoneValidation.normalized,
+              content: String(content),
+              providerMessageId
+            });
+            await db.outboundAttempts.record({
+              workspace_id: targetWorkspace,
+              message_id: String(messageId),
+              attempt_number: 1,
+              channel: 'whatsapp',
+              provider: 'whatsapp',
+              outcome: 'sent',
+              provider_message_id: providerMessageId,
+              started_at: attemptStartedAt,
+              completed_at: new Date().toISOString()
+            }).catch(() => {});
+            await db.retentionMessages.syncStatusFromQueue({
+              workspaceId: targetWorkspace,
+              messageId: String(messageId),
+              status: 'sent',
+              sentVia: 'whatsapp',
+              deliveryStatus: 'accepted',
+              providerMessageId,
+              sentAt: new Date().toISOString()
+            }).catch(() => {});
+            const fbCtx = getFirebaseCtx(req);
+            if (fbCtx) {
+              await firebaseBackend.outboundMessages.upsert(fbCtx, {
+                id: messageId,
+                customerId,
+                customerName,
+                channel: 'whatsapp',
+                recipient: String(recipientPhone || ''),
+                content,
+                status: 'SENT',
+                providerMessageId
+              }).catch(() => {});
             }
-          } catch (networkErr: any) {
-            lastWaErr = sanitizeErrorMessage(networkErr?.message || 'Network error calling WhatsApp API');
+            return res.json({
+              success: true,
+              status: 'SENT',
+              messageId,
+              channel: 'whatsapp',
+              providerMessageId,
+              deliveryStatus: 'accepted',
+              sentAt: new Date().toISOString(),
+              message: `WhatsApp message accepted for delivery to ${recipientPhone}.`
+            });
           }
-          if (attempt < 3) {
-            await new Promise(resolve => setTimeout(resolve, 400 * Math.pow(2, attempt - 1)));
+
+          const rawErr = waData?.error?.message || waData?.error?.error_user_msg || `Meta API HTTP ${waRes.status}`;
+          const lastWaErr = sanitizeErrorMessage(rawErr);
+          if (waRes.status >= 400 && waRes.status < 500) {
+            await db.outboundAttempts.record({
+              workspace_id: targetWorkspace,
+              message_id: String(messageId),
+              attempt_number: 1,
+              channel: 'whatsapp',
+              provider: 'whatsapp',
+              outcome: 'failed',
+              error: lastWaErr,
+              started_at: attemptStartedAt,
+              completed_at: new Date().toISOString()
+            }).catch(() => {});
+            return res.status(400).json({
+              success: false,
+              status: 'FAILED',
+              error: `WhatsApp delivery rejected: ${lastWaErr}`
+            });
           }
+
+          // 5xx / 502-504: outcome may be ambiguous; do NOT auto-retry POST in a blind loop.
+          const ambiguousErr = `WhatsApp provider returned HTTP ${waRes.status} (${lastWaErr}). Delivery status is unknown — reconcile before retrying.`;
+          await db.outboundAttempts.record({
+            workspace_id: targetWorkspace,
+            message_id: String(messageId),
+            attempt_number: 1,
+            channel: 'whatsapp',
+            provider: 'whatsapp',
+            outcome: 'ambiguous_unknown',
+            error: ambiguousErr,
+            started_at: attemptStartedAt,
+            completed_at: new Date().toISOString()
+          }).catch(() => {});
+          await db.retentionMessages.syncStatusFromQueue({
+            workspaceId: targetWorkspace,
+            messageId: String(messageId),
+            status: 'delivery_unknown',
+            sentVia: 'whatsapp',
+            deliveryStatus: 'unknown',
+            error: ambiguousErr
+          }).catch(() => {});
+          finalizedSent = true;
+          return res.status(502).json({
+            success: false,
+            status: 'DELIVERY_UNKNOWN',
+            code: 'DELIVERY_UNKNOWN',
+            messageId,
+            channel: 'whatsapp',
+            error: ambiguousErr
+          });
+        } catch (networkErr: any) {
+          const lastWaErr = sanitizeErrorMessage(networkErr?.message || 'Network error calling WhatsApp API');
+          const ambiguousErr = `WhatsApp request ended without confirmation (${lastWaErr}). Delivery status is unknown — reconcile before retrying.`;
+          await db.outboundAttempts.record({
+            workspace_id: targetWorkspace,
+            message_id: String(messageId),
+            attempt_number: 1,
+            channel: 'whatsapp',
+            provider: 'whatsapp',
+            outcome: 'ambiguous_unknown',
+            error: ambiguousErr,
+            started_at: attemptStartedAt,
+            completed_at: new Date().toISOString()
+          }).catch(() => {});
+          await db.retentionMessages.syncStatusFromQueue({
+            workspaceId: targetWorkspace,
+            messageId: String(messageId),
+            status: 'delivery_unknown',
+            sentVia: 'whatsapp',
+            deliveryStatus: 'unknown',
+            error: ambiguousErr
+          }).catch(() => {});
+          finalizedSent = true;
+          return res.status(502).json({
+            success: false,
+            status: 'DELIVERY_UNKNOWN',
+            code: 'DELIVERY_UNKNOWN',
+            messageId,
+            channel: 'whatsapp',
+            error: ambiguousErr
+          });
         }
-
-        return res.status(502).json({
-          success: false,
-          status: 'FAILED',
-          error: `WhatsApp connection failed after retries: ${lastWaErr}`
-        });
       }
 
       // 3. DISPATCH THROUGH REAL RESEND EMAIL API
@@ -10835,90 +14545,210 @@ app.post('/api/messages/send', requireAuth, messagingLimiter, async (req, res) =
           : `${content}\n\n---\nUnsubscribe: ${unsubscribeUrl}\n${postalAddress}`;
         const htmlBody = `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 14px; line-height: 1.6; color: #111827;"><div style="white-space: pre-wrap;">${escapeHtml(content)}</div><hr style="margin: 24px 0 12px; border: 0; border-top: 1px solid #e5e7eb;" /><div style="font-size: 12px; color: #6b7280; line-height: 1.5;"><p style="margin: 0 0 4px;"><a href="${unsubscribeUrl}" style="color: #1e3a8a; text-decoration: underline;">Unsubscribe from future emails</a></p><p style="margin: 0;">${escapeHtml(postalAddress)}</p></div></div>`;
 
-        let lastResendErr = 'Resend connection failed';
-        for (let attempt = 1; attempt <= 3; attempt++) {
-          try {
-            const resendRes = await fetch('https://api.resend.com/emails', {
-              method: 'POST',
-              signal: AbortSignal.timeout(10000),
+        const attemptStartedAt = new Date().toISOString();
+        const resendIdempotencyKey = crypto
+          .createHash('sha256')
+          .update(`${targetWorkspace}\0${messageId}\0email\0${content}`)
+          .digest('hex')
+          .slice(0, 48);
+        try {
+          const resendRes = await fetch('https://api.resend.com/emails', {
+            method: 'POST',
+            signal: AbortSignal.timeout(10000),
+            headers: {
+              'Authorization': `Bearer ${resendCfg.apiKey}`,
+              'Content-Type': 'application/json',
+              'Idempotency-Key': resendIdempotencyKey
+            },
+            body: JSON.stringify({
+              from: resendCfg.fromEmail,
+              to: [recipientEmailClean],
+              subject: emailSubject,
               headers: {
-                'Authorization': `Bearer ${resendCfg.apiKey}`,
-                'Content-Type': 'application/json'
+                'List-Unsubscribe': `<${unsubscribeUrl}>`,
+                'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click'
               },
-              body: JSON.stringify({
-                from: resendCfg.fromEmail,
-                to: [recipientEmailClean],
-                subject: emailSubject,
-                headers: {
-                  'List-Unsubscribe': `<${unsubscribeUrl}>`,
-                  'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click'
-                },
-                text: textWithFooter,
-                html: htmlBody
-              })
-            });
+              text: textWithFooter,
+              html: htmlBody
+            })
+          });
 
-            const resendData = await resendRes.json().catch(() => ({}));
-            if (resendRes.ok) {
-              const providerMessageId = resendData?.id || `resend_${Date.now()}`;
-              await db.messageApprovals.markSent(targetWorkspace, String(messageId), providerMessageId, claimToken).catch(() => {});
-              finalizedSent = true;
-              await recordPersistentOutboundSend({
+          const resendData = await resendRes.json().catch(() => ({}));
+          if (resendRes.ok) {
+            const providerMessageId = typeof resendData?.id === 'string'
+              ? resendData.id.trim()
+              : '';
+            if (!providerMessageId) {
+              const errMsg = 'Resend API returned HTTP 2xx without a provider email ID. Delivery status is unknown — reconcile before retrying.';
+              await db.outboundAttempts.record({
+                workspace_id: targetWorkspace,
+                message_id: String(messageId),
+                attempt_number: 1,
+                channel: 'email',
+                provider: 'resend',
+                outcome: 'ambiguous_unknown',
+                error: errMsg,
+                started_at: attemptStartedAt,
+                completed_at: new Date().toISOString()
+              }).catch(() => {});
+              await db.retentionMessages.syncStatusFromQueue({
                 workspaceId: targetWorkspace,
                 messageId: String(messageId),
-                channel: 'email',
-                customerId: customerId ? String(customerId) : undefined,
-                recipient: recipientEmailClean,
-                content: String(content),
-                providerMessageId
-              });
-              const fbCtx = getFirebaseCtx(req);
-              if (fbCtx) {
-                await firebaseBackend.outboundMessages.upsert(fbCtx, {
-                  id: messageId,
-                  customerId,
-                  customerName,
-                  channel: 'email',
-                  recipient: recipientEmailClean,
-                  subject: emailSubject,
-                  content,
-                  status: 'SENT',
-                  providerMessageId
-                }).catch(() => {});
-              }
-              return res.json({
-                success: true,
-                status: 'SENT',
+                status: 'delivery_unknown',
+                sentVia: 'resend',
+                deliveryStatus: 'unknown',
+                error: errMsg
+              }).catch(() => {});
+              finalizedSent = true;
+              return res.status(202).json({
+                success: false,
+                status: 'DELIVERY_UNKNOWN',
+                code: 'DELIVERY_UNKNOWN',
                 messageId,
                 channel: 'email',
-                providerMessageId,
-                sentAt: new Date().toISOString(),
-                message: `Email successfully dispatched to ${recipientEmail} via Resend API.`
+                error: errMsg
               });
             }
 
-            const rawErr = resendData?.message || resendData?.name || `Resend API HTTP ${resendRes.status}`;
-            lastResendErr = sanitizeErrorMessage(rawErr);
-            if (resendRes.status >= 400 && resendRes.status < 500) {
-              return res.status(400).json({
-                success: false,
-                status: 'FAILED',
-                error: `Resend API rejected email send: ${lastResendErr}`
-              });
+            await db.messageApprovals.markSent(targetWorkspace, String(messageId), providerMessageId, claimToken).catch(() => {});
+            finalizedSent = true;
+            await recordPersistentOutboundSend({
+              workspaceId: targetWorkspace,
+              messageId: String(messageId),
+              channel: 'email',
+              customerId: customerId ? String(customerId) : undefined,
+              recipient: recipientEmailClean,
+              content: String(content),
+              providerMessageId
+            });
+            await db.outboundAttempts.record({
+              workspace_id: targetWorkspace,
+              message_id: String(messageId),
+              attempt_number: 1,
+              channel: 'email',
+              provider: 'resend',
+              outcome: 'sent',
+              provider_message_id: providerMessageId,
+              started_at: attemptStartedAt,
+              completed_at: new Date().toISOString()
+            }).catch(() => {});
+            await db.retentionMessages.syncStatusFromQueue({
+              workspaceId: targetWorkspace,
+              messageId: String(messageId),
+              status: 'sent',
+              sentVia: 'resend',
+              deliveryStatus: 'accepted',
+              providerMessageId,
+              sentAt: new Date().toISOString()
+            }).catch(() => {});
+            const fbCtx = getFirebaseCtx(req);
+            if (fbCtx) {
+              await firebaseBackend.outboundMessages.upsert(fbCtx, {
+                id: messageId,
+                customerId,
+                customerName,
+                channel: 'email',
+                recipient: recipientEmailClean,
+                subject: emailSubject,
+                content,
+                status: 'SENT',
+                providerMessageId
+              }).catch(() => {});
             }
-          } catch (networkErr: any) {
-            lastResendErr = sanitizeErrorMessage(networkErr?.message || 'Network error calling Resend API');
+            return res.json({
+              success: true,
+              status: 'SENT',
+              messageId,
+              channel: 'email',
+              providerMessageId,
+              deliveryStatus: 'accepted',
+              sentAt: new Date().toISOString(),
+              message: `Email accepted by Resend API for ${recipientEmail}.`
+            });
           }
-          if (attempt < 3) {
-            await new Promise(resolve => setTimeout(resolve, 400 * Math.pow(2, attempt - 1)));
+
+          const rawErr = resendData?.message || resendData?.name || `Resend API HTTP ${resendRes.status}`;
+          const lastResendErr = sanitizeErrorMessage(rawErr);
+          if (resendRes.status >= 400 && resendRes.status < 500) {
+            await db.outboundAttempts.record({
+              workspace_id: targetWorkspace,
+              message_id: String(messageId),
+              attempt_number: 1,
+              channel: 'email',
+              provider: 'resend',
+              outcome: 'failed',
+              error: lastResendErr,
+              started_at: attemptStartedAt,
+              completed_at: new Date().toISOString()
+            }).catch(() => {});
+            return res.status(400).json({
+              success: false,
+              status: 'FAILED',
+              error: `Resend API rejected email send: ${lastResendErr}`
+            });
           }
+
+          const ambiguousErr = `Resend API returned HTTP ${resendRes.status} (${lastResendErr}). Delivery status is unknown — reconcile before retrying.`;
+          await db.outboundAttempts.record({
+            workspace_id: targetWorkspace,
+            message_id: String(messageId),
+            attempt_number: 1,
+            channel: 'email',
+            provider: 'resend',
+            outcome: 'ambiguous_unknown',
+            error: ambiguousErr,
+            started_at: attemptStartedAt,
+            completed_at: new Date().toISOString()
+          }).catch(() => {});
+          await db.retentionMessages.syncStatusFromQueue({
+            workspaceId: targetWorkspace,
+            messageId: String(messageId),
+            status: 'delivery_unknown',
+            sentVia: 'resend',
+            deliveryStatus: 'unknown',
+            error: ambiguousErr
+          }).catch(() => {});
+          finalizedSent = true;
+          return res.status(502).json({
+            success: false,
+            status: 'DELIVERY_UNKNOWN',
+            code: 'DELIVERY_UNKNOWN',
+            messageId,
+            channel: 'email',
+            error: ambiguousErr
+          });
+        } catch (networkErr: any) {
+          const lastResendErr = sanitizeErrorMessage(networkErr?.message || 'Network error calling Resend API');
+          const ambiguousErr = `Resend request ended without confirmation (${lastResendErr}). Delivery status is unknown — reconcile before retrying.`;
+          await db.outboundAttempts.record({
+            workspace_id: targetWorkspace,
+            message_id: String(messageId),
+            attempt_number: 1,
+            channel: 'email',
+            provider: 'resend',
+            outcome: 'ambiguous_unknown',
+            error: ambiguousErr,
+            started_at: attemptStartedAt,
+            completed_at: new Date().toISOString()
+          }).catch(() => {});
+          await db.retentionMessages.syncStatusFromQueue({
+            workspaceId: targetWorkspace,
+            messageId: String(messageId),
+            status: 'delivery_unknown',
+            sentVia: 'resend',
+            deliveryStatus: 'unknown',
+            error: ambiguousErr
+          }).catch(() => {});
+          finalizedSent = true;
+          return res.status(502).json({
+            success: false,
+            status: 'DELIVERY_UNKNOWN',
+            code: 'DELIVERY_UNKNOWN',
+            messageId,
+            channel: 'email',
+            error: ambiguousErr
+          });
         }
-
-        return res.status(502).json({
-          success: false,
-          status: 'FAILED',
-          error: `Resend connection failed after retries: ${lastResendErr}`
-        });
       }
     } finally {
       if (!finalizedSent) {
@@ -10986,15 +14816,15 @@ app.post('/api/queue/enqueue', requireAuth, messagingLimiter, async (req, res) =
         if (!approvalCheck.allowed) {
           const denied = approvalCheck as { allowed: false; statusCode: number; code: string; error: string };
           if (denied.code === 'MESSAGE_ALREADY_SENT' || denied.code === 'MESSAGE_SEND_IN_PROGRESS') {
-            return { kind: 'duplicate' as const, queueItem: getQueueItem(String(msg.messageId), workspaceId) };
+            return { kind: 'duplicate' as const, queueItem: await getQueueItemAsync(String(msg.messageId), workspaceId) };
           }
           return { kind: 'denied' as const, denied };
         }
 
-        // Prevent duplicate queue jobs OR quota double-charges across concurrent requests
-        const existingQueued = getQueueItem(String(msg.messageId), workspaceId);
+        // Prevent duplicate queue jobs OR quota double-charges across concurrent requests (DB-backed)
+        const existingQueued = await getQueueItemAsync(String(msg.messageId), workspaceId);
         if (existingQueued && (existingQueued.status === 'QUEUED' || existingQueued.status === 'SENDING' || existingQueued.status === 'SENT')) {
-          const dupResult = enqueueApprovedMessage({
+          const dupResult = await enqueueApprovedMessageDurable({
             messageId: msg.messageId,
             workspaceId,
             channel: msg.channel,
@@ -11015,7 +14845,7 @@ app.post('/api/queue/enqueue', requireAuth, messagingLimiter, async (req, res) =
           return { kind: 'quota_exceeded' as const, error: msgUsage.error };
         }
 
-        const result = enqueueApprovedMessage({
+        const result = await enqueueApprovedMessageDurable({
           messageId: msg.messageId,
           workspaceId,
           channel: msg.channel,
@@ -11070,7 +14900,7 @@ app.post('/api/queue/enqueue', requireAuth, messagingLimiter, async (req, res) =
     // Trigger queue processing in the background immediately
     processOutboundQueue().catch(() => {});
 
-    const queueStats = getOutboundQueueStatus(workspaceId);
+    const queueStats = await getOutboundQueueStatusAsync(workspaceId);
 
     res.json({
       success: true,
@@ -11096,7 +14926,7 @@ app.post('/api/queue/process', requireAuth, async (req, res) => {
   try {
     const workspaceId = (req as any).workspaceId as string;
     const result = await processOutboundQueue();
-    const status = getOutboundQueueStatus(workspaceId);
+    const status = await getOutboundQueueStatusAsync(workspaceId);
     res.json({
       success: true,
       result,
@@ -11111,9 +14941,9 @@ app.post('/api/queue/process', requireAuth, async (req, res) => {
 });
 
 // 19C. Get Queue Status & Duplicate Protection Metrics (Area 2)
-app.get('/api/queue/status', requireAuth, (req, res) => {
+app.get('/api/queue/status', requireAuth, async (req, res) => {
   const workspaceId = (req as any).workspaceId as string;
-  const status = getOutboundQueueStatus(workspaceId);
+  const status = await getOutboundQueueStatusAsync(workspaceId);
   res.json({
     success: true,
     status
@@ -11124,7 +14954,7 @@ app.get('/api/queue/status', requireAuth, (req, res) => {
 app.get('/api/queue/items', requireAuth, async (req, res) => {
   const workspaceId = (req as any).workspaceId as string;
   const fbCtx = getFirebaseCtx(req);
-  let items = listQueueItems(workspaceId);
+  let items = await listQueueItemsAsync(workspaceId);
   if (items.length === 0 && fbCtx) {
     const remoteItems = await firebaseBackend.outboundMessages.list(fbCtx).catch(() => []);
     if (remoteItems.length > 0) {
@@ -11233,47 +15063,61 @@ app.post('/api/cron/daily-scan', cronScanLimiter, async (req, res) => {
       : await resolveAuthorizedWorkspace(req, user!);
     const ownerEmail = user?.email || req.body.ownerEmail;
 
-    // Server-side AI Scan Rate Limit Check (Edition-aware)
+    // Server-side centralized AI Scan Quota Check (enforced across BOTH manual & cron API triggers)
     const tier = getWorkspacePlanTier(workspaceId);
     const edition = getWorkspacePlanEdition(workspaceId);
     const planLimits = getPlanLimits(tier, edition);
     const isCronTrigger = isCronTokenValid;
-    const isManualTrigger = !isCronTrigger;
+    const isAlreadyCompletedCronToday = isCronTrigger && hasCompletedAutomatedDailyScanToday(workspaceId).completed;
 
-    // Enforce daily scan count limit on manual / API calls
-    if (isManualTrigger) {
-      const scanCheck = checkAndRecordScanUsage(workspaceId);
-      if (!scanCheck.allowed) {
-        return res.status(403).json({
-          success: false,
-          error: scanCheck.error,
-          tier,
-          edition,
-          limit: scanCheck.limit,
-          current: scanCheck.current
-        });
-      }
+    const scanCheck = isAlreadyCompletedCronToday ? null : reserveDailyScanSlot(workspaceId);
+    if (scanCheck && !scanCheck.allowed) {
+      return sendScanLimitReachedResponse(res, scanCheck);
     }
 
-    // Strict tenant isolation and customersAnalyzedPerScan limit (sort highest risk & MRR first before slicing)
-    const allWorkspaceCustomers = customersDatabase
-      .filter(c => (c.workspaceId || 'ws-default') === workspaceId)
-      .sort((a, b) => (b.riskScore - a.riskScore) || ((b.mrr || 0) - (a.mrr || 0)));
-    const maxAnalyzed = planLimits.customersAnalyzedPerScan;
-    const customers = maxAnalyzed === Infinity ? allWorkspaceCustomers : allWorkspaceCustomers.slice(0, maxAnalyzed);
+    try {
+      // Strict tenant isolation and customersAnalyzedPerScan limit (sort highest risk & MRR first before slicing)
+      const allWorkspaceCustomers = customersDatabase
+        .filter(c => (c.workspaceId || 'ws-default') === workspaceId)
+        .sort((a, b) => (b.riskScore - a.riskScore) || ((b.mrr || 0) - (a.mrr || 0)));
+      const maxAnalyzed = planLimits.customersAnalyzedPerScan;
+      const customers = maxAnalyzed === Infinity ? allWorkspaceCustomers : allWorkspaceCustomers.slice(0, maxAnalyzed);
 
-    const scanResult = await executeDailyRetentionScan({
-      workspaceId,
-      customers,
-      ownerEmail,
-      triggerType: isCronTrigger ? 'cron_api' : 'manual',
-      topLimit: planLimits.topAtRiskCustomers
-    });
+      const scanResult = await executeDailyRetentionScan({
+        workspaceId,
+        customers,
+        ownerEmail,
+        triggerType: isCronTrigger ? 'cron_api' : 'manual',
+        topLimit: planLimits.topAtRiskCustomers
+      });
+      await computeAndPersistWorkspaceWeeklyBrief(workspaceId, { resetGeneratedAt: true }).catch(() => {});
 
-    res.json({
-      success: true,
-      ...scanResult
-    });
+      if (scanCheck && scanResult?.deduplicated) {
+        releaseDailyScanSlot(workspaceId, scanCheck.date);
+      }
+
+      const effectiveQuota = scanCheck
+        ? {
+            limit: scanCheck.limit,
+            used: scanResult?.deduplicated ? Math.max(0, scanCheck.current - 1) : scanCheck.current,
+            remaining: scanCheck.limit === Infinity
+              ? Infinity
+              : Math.max(0, scanCheck.limit - (scanResult?.deduplicated ? Math.max(0, scanCheck.current - 1) : scanCheck.current)),
+            resetsAt: scanCheck.resetsAt
+          }
+        : undefined;
+
+      res.json({
+        success: true,
+        ...scanResult,
+        ...(effectiveQuota ? { quota: effectiveQuota } : {})
+      });
+    } catch (scanErr: any) {
+      if (scanCheck) {
+        releaseDailyScanSlot(workspaceId, scanCheck.date);
+      }
+      throw scanErr;
+    }
   } catch (err: any) {
     if (err instanceof ForbiddenWorkspaceError || err?.status === 403) {
       return res.status(403).json({
@@ -11676,11 +15520,18 @@ async function startServer() {
 
   // Start background Outbound Queue Runner & Scheduler Runner
   startOutboundQueueRunner();
-  startSchedulerRunner(async (workspaceId) => {
-    return customersDatabase.filter(
-      c => c.workspaceId === workspaceId
-    );
-  });
+  startSchedulerRunner(
+    async (workspaceId) => {
+      return customersDatabase.filter(
+        c => (c.workspaceId || 'ws-default') === workspaceId
+      );
+    },
+    {
+      reserve: (workspaceId) => reserveDailyScanSlot(workspaceId),
+      release: (workspaceId, dateKey) => releaseDailyScanSlot(workspaceId, dateKey),
+      getTopLimit: (workspaceId) => getWorkspacePlanLimits(workspaceId).topAtRiskCustomers
+    }
+  );
 }
 
 startServer().catch((err) => {

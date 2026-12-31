@@ -153,7 +153,8 @@ service cloud.firestore {
           'paymentStatus', 'usageTrendPercentage', 'emailOpenRate',
           'riskScore', 'riskCategory', 'recommendedAction', 'status',
           'savedNotes', 'outcomeStatus', 'churnReason', 'rescuePlaybookUsed',
-          'mrrProtected', 'isDemo', 'createdAt', 'updatedAt'
+          'mrrProtected', 'isDemo', 'renewalDaysLeft', 'renewalDate',
+          'subscriptionStatus', 'isAiAnalyzed', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.id)
         && data.id == customerId
@@ -166,11 +167,11 @@ service cloud.firestore {
         && data.plan is string && data.plan.size() <= 64 && data.plan in ['Starter', 'Growth', 'Enterprise', 'Pro']
         && (data.mrr is int || data.mrr is float) && data.mrr >= 0 && data.mrr <= 10000000
         && (data.ltv is int || data.ltv is float) && data.ltv >= 0 && data.ltv <= 100000000
-        && (data.lastLoginDays is int || data.lastLoginDays is float) && data.lastLoginDays >= 0 && data.lastLoginDays <= 36500
-        && (data.openTicketsCount is int || data.openTicketsCount is float) && data.openTicketsCount >= 0 && data.openTicketsCount <= 10000
+        && (data.lastLoginDays == null || ((data.lastLoginDays is int || data.lastLoginDays is float) && data.lastLoginDays >= 0 && data.lastLoginDays <= 36500))
+        && (data.openTicketsCount == null || ((data.openTicketsCount is int || data.openTicketsCount is float) && data.openTicketsCount >= 0 && data.openTicketsCount <= 10000))
         && data.paymentStatus is string && data.paymentStatus.size() <= 32 && data.paymentStatus in ['Current', 'Retried', 'Failed', 'Disputed']
-        && (data.usageTrendPercentage is int || data.usageTrendPercentage is float) && data.usageTrendPercentage >= -100 && data.usageTrendPercentage <= 10000
-        && (data.emailOpenRate is int || data.emailOpenRate is float) && data.emailOpenRate >= 0 && data.emailOpenRate <= 100
+        && (data.usageTrendPercentage == null || ((data.usageTrendPercentage is int || data.usageTrendPercentage is float) && data.usageTrendPercentage >= -100 && data.usageTrendPercentage <= 10000))
+        && (data.emailOpenRate == null || ((data.emailOpenRate is int || data.emailOpenRate is float) && data.emailOpenRate >= 0 && data.emailOpenRate <= 100))
         && (data.riskScore is int || data.riskScore is float) && data.riskScore >= 0 && data.riskScore <= 100
         && data.riskCategory is string && data.riskCategory.size() >= 1 && data.riskCategory.size() <= 32
         && data.recommendedAction is string && data.recommendedAction.size() <= 1000
@@ -181,6 +182,10 @@ service cloud.firestore {
         && (!data.keys().hasAny(['rescuePlaybookUsed']) || (data.rescuePlaybookUsed is string && data.rescuePlaybookUsed.size() <= 255))
         && (!data.keys().hasAny(['mrrProtected']) || ((data.mrrProtected is int || data.mrrProtected is float) && data.mrrProtected >= 0 && data.mrrProtected <= 10000000))
         && (!data.keys().hasAny(['isDemo']) || data.isDemo is bool)
+        && (!data.keys().hasAny(['renewalDaysLeft']) || data.renewalDaysLeft == null || ((data.renewalDaysLeft is int || data.renewalDaysLeft is float) && data.renewalDaysLeft >= 0 && data.renewalDaysLeft <= 36500))
+        && (!data.keys().hasAny(['renewalDate']) || (data.renewalDate is string && data.renewalDate.size() <= 64))
+        && (!data.keys().hasAny(['subscriptionStatus']) || (data.subscriptionStatus is string && data.subscriptionStatus.size() <= 32))
+        && (!data.keys().hasAny(['isAiAnalyzed']) || data.isAiAnalyzed is bool)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }

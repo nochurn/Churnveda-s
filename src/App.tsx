@@ -5,11 +5,9 @@ import { Navbar } from './components/Navbar';
 import { Sidebar } from './components/Sidebar';
 import { Footer } from './components/Footer';
 import { LandingPageView } from './components/LandingPageView';
-import { ChurnReasonType, Top5CustomerPriority, RetentionMessage } from './types';
+import { ChurnReasonType, Top5CustomerPriority, RetentionMessage, WeeklyAttentionBrief } from './types';
 import { aiEmployeeService } from './services/aiEmployeeService';
-import { identifyTop5Priorities } from './utils/aiEmployeeEngine';
-import { isCriticalRiskScore, isHighRiskScore, isMediumRiskScore, isLowRiskScore } from './config/riskThresholds';
-import { getPlanLimits, normalizePlanTier } from './config/pricing';
+import { isCriticalRiskScore, isHighRiskScore, isMediumRiskScore, isLowRiskScore, isInsufficientDataCustomer } from './config/riskThresholds';
 
 // Lazy-loaded core app views with retry recovery for transient restarts / stale module URLs
 const HomeDashboardView = lazyWithRetry(() => import('./components/HomeDashboardView').then(m => ({ default: m.HomeDashboardView })));
@@ -369,6 +367,9 @@ export default function App() {
 
     if (filters.riskLevel !== 'all') {
       result = result.filter(c => {
+        const insufficient = isInsufficientDataCustomer(c);
+        if (filters.riskLevel === 'insufficient data') return insufficient;
+        if (insufficient) return false;
         const score = c.risk_score ?? c.riskScore ?? 0;
         if (filters.riskLevel === 'critical') return isCriticalRiskScore(score);
         if (filters.riskLevel === 'high') return isHighRiskScore(score);
@@ -470,12 +471,21 @@ export default function App() {
     setTimeout(() => setToastMessage(null), 4000);
   }, []);
 
-  // AI Employee Core Retention State
+  // AI Employee Core Retention State (server-persisted brief is authoritative)
   const [top5Priorities, setTop5Priorities] = useState<Top5CustomerPriority[]>(() => aiEmployeeService.getLatestTop5());
+  const [weeklyBrief, setWeeklyBrief] = useState<WeeklyAttentionBrief | null>(() => aiEmployeeService.getLatestBrief());
+  const [isBriefLoading, setIsBriefLoading] = useState<boolean>(() => aiEmployeeService.isBriefLoading());
+  const [briefError, setBriefError] = useState<string | null>(() => aiEmployeeService.getBriefError());
   const [retentionMessages, setRetentionMessages] = useState<RetentionMessage[]>(() => aiEmployeeService.getMessages());
   const [isScanning, setIsScanning] = useState<boolean>(false);
 
-  // Run AI Employee Morning Scan
+  // Refresh authoritative server-persisted weekly brief (ignores stale responses / wrong workspace)
+  const refreshWeeklyBrief = useCallback(async () => {
+    if (!authService.getCurrentUser()) return;
+    await aiEmployeeService.hydrateWeeklyBriefFromServer();
+  }, []);
+
+  // Run AI Employee Retention Scan & Persist Weekly Top 5 Brief
   const handleRunScan = useCallback(async () => {
     if (allCustomers.length === 0) {
       showToast('Please import customers before running a scan.', 'info');
@@ -485,7 +495,6 @@ export default function App() {
     try {
       const planTier = currentUser?.plan || currentUser?.selectedPlan || 'growth';
       const planEdition = currentUser?.planEdition;
-      const topLimit = getPlanLimits(planTier, planEdition).topAtRiskCustomers;
       const res = await aiEmployeeService.runScan(
         allCustomers,
         currentUser?.email,
@@ -494,10 +503,16 @@ export default function App() {
         currentUser?.name || undefined
       );
       setTop5Priorities(res.top5);
+      setWeeklyBrief(aiEmployeeService.getLatestBrief());
       setRetentionMessages(res.messages);
-      showToast(`Scan complete. Analyzed ${allCustomers.length} customers, prepared today's Top ${topLimit}.`, 'success');
-    } catch (err) {
-      showToast('Your AI Employee could not complete today’s scan. Click to retry.', 'error');
+      showToast(
+        res.top5.length > 0
+          ? `Scan complete. Analyzed ${allCustomers.length} customers; prioritized ${res.top5.length} account${res.top5.length === 1 ? '' : 's'} for your Weekly Brief.`
+          : `Scan complete. Analyzed ${allCustomers.length} customers; no qualifying at-risk accounts flagged.`,
+        'success'
+      );
+    } catch (err: any) {
+      showToast(err?.message || 'Could not complete the retention scan. Click to retry.', 'error');
     } finally {
       setIsScanning(false);
     }
@@ -506,37 +521,34 @@ export default function App() {
   // Message approval action
   const handleApproveMessage = useCallback(async (msgId: string) => {
     try {
-      await aiEmployeeService.approveMessage(msgId);
+      const approved = await aiEmployeeService.approveMessage(msgId);
       setRetentionMessages(aiEmployeeService.getMessages());
-      showToast('Message approved. Ready for delivery via authorized channel.', 'success');
-    } catch (err) {
-      showToast('Failed to approve message', 'error');
+      if (approved.status === 'queued') {
+        showToast('Message approved and queued for delivery.', 'success');
+      } else if (approved.status === 'sent') {
+        showToast('Message approved and sent.', 'success');
+      } else if (approved.failureReason) {
+        showToast(`Message approved, but queue returned: ${approved.failureReason}`, 'error');
+      } else {
+        showToast('Message approved. Ready for delivery via authorized channel.', 'success');
+      }
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to approve message.', 'error');
+      throw err;
     }
   }, [showToast]);
 
-  // Derive initial Top N if not yet calculated
+  // Keep messages and authoritative server weekly brief synced with aiEmployeeService
   useEffect(() => {
-    if (allCustomers.length > 0 && top5Priorities.length === 0) {
-      const settings = aiEmployeeService.getSettings();
-      const planTier = currentUser?.plan || currentUser?.selectedPlan || 'growth';
-      const topLimit = getPlanLimits(planTier, currentUser?.planEdition).topAtRiskCustomers;
-      const priorities = identifyTop5Priorities(
-        allCustomers,
-        settings.messageTone,
-        retentionMessages,
-        topLimit,
-        currentUser?.name || undefined
-      );
-      setTop5Priorities(priorities);
-    }
-  }, [allCustomers, currentUser?.name, currentUser?.plan, currentUser?.planEdition, currentUser?.selectedPlan, retentionMessages, top5Priorities.length]);
-
-  // Keep messages synced with aiEmployeeService
-  useEffect(() => {
-    const unsub = aiEmployeeService.subscribe(() => {
+    const syncFromService = () => {
       setRetentionMessages(aiEmployeeService.getMessages());
       setTop5Priorities(aiEmployeeService.getLatestTop5());
-    });
+      setWeeklyBrief(aiEmployeeService.getLatestBrief());
+      setIsBriefLoading(aiEmployeeService.isBriefLoading());
+      setBriefError(aiEmployeeService.getBriefError());
+    };
+    syncFromService();
+    const unsub = aiEmployeeService.subscribe(syncFromService);
     return unsub;
   }, []);
 
@@ -838,12 +850,13 @@ export default function App() {
     setPage(1);
   };
 
-  // Customer Deletion Handlers (Single Source of Truth + Immediate UI Update)
+  // Customer Deletion Handlers (Single Source of Truth + Immediate UI Update + Brief Refresh)
   const handleDeleteCustomer = async (id: string) => {
     const target = allCustomers.find(c => c.id === id);
     const targetName = target?.company_name || target?.name || 'Customer';
     const success = await customerStore.deleteCustomer(id);
     if (success) {
+      await refreshWeeklyBrief();
       showToast(`Account "${targetName}" deleted. Click Undo in the top banner to restore.`, 'info');
     } else {
       showToast('Failed to delete customer', 'error');
@@ -854,6 +867,7 @@ export default function App() {
     const count = ids.length;
     const success = await customerStore.deleteCustomers(ids);
     if (success) {
+      await refreshWeeklyBrief();
       showToast(`Deleted ${count} customer accounts. Click Undo in the banner to restore.`, 'info');
     } else {
       showToast('Failed to delete accounts', 'error');
@@ -862,12 +876,14 @@ export default function App() {
 
   const handleClearDemoData = async () => {
     const count = await customerStore.clearDemoData();
+    await refreshWeeklyBrief();
     showToast(`Removed ${count} sample demo accounts. Real customer data preserved.`);
   };
 
   const handleUndoDelete = async () => {
     const success = await customerStore.undoLastDelete();
     if (success) {
+      await refreshWeeklyBrief();
       showToast('Restored deleted customer accounts successfully!', 'success');
     } else {
       showToast('Could not restore accounts', 'error');
@@ -879,6 +895,7 @@ export default function App() {
     try {
       setIsAiLoading(true);
       const updatedCust = await customerStore.predictCustomerRisk(customerId);
+      await refreshWeeklyBrief();
       showToast(`AI Recalculated Churn Risk: ${updatedCust.riskScore} (${updatedCust.riskCategory})`);
     } catch (err: any) {
       showToast(err.message || 'AI prediction failed', 'error');
@@ -892,6 +909,7 @@ export default function App() {
     try {
       setIsAiLoading(true);
       const updatedCust = await customerStore.recommendRetention(customerId);
+      await refreshWeeklyBrief();
       showToast(`Generated retention playbook for ${updatedCust.company_name || updatedCust.name}`);
     } catch (err: any) {
       showToast(err.message || 'Failed to generate recommendation', 'error');
@@ -904,10 +922,17 @@ export default function App() {
   const handleMarkSaved = async (customerId: string) => {
     try {
       const updatedCust = await customerStore.markCustomerSaved(customerId);
+      await refreshWeeklyBrief();
       showToast(`Marked ${updatedCust.company_name || updatedCust.name} as Saved! MRR preserved.`);
     } catch (err: any) {
       showToast('Failed to update customer status', 'error');
     }
+  };
+
+  // Flag Action Queue alert as false alert via authorized backend workflow (PATCH /api/customers/:id)
+  const handleMarkFalseAlert = async (customerId: string) => {
+    await customerStore.markCustomerSaved(customerId, 'Flagged as false alert from Action Queue');
+    await refreshWeeklyBrief();
   };
 
   // Record outcome for Closed-Loop Learning
@@ -922,6 +947,7 @@ export default function App() {
   }) => {
     try {
       await customerStore.recordOutcome(data);
+      await refreshWeeklyBrief();
       const targetCust = allCustomers.find((c) => c.id === data.customerId);
       const customerName = targetCust?.company_name || targetCust?.name || 'Customer';
       const mrrValue = data.mrrProtected ?? targetCust?.mrr ?? 0;
@@ -942,6 +968,7 @@ export default function App() {
       setIsBatchAnalyzing(true);
       showToast('Running AI batch churn prediction on all active customers...', 'info');
       const res = await customerStore.batchScoreCustomers();
+      await refreshWeeklyBrief();
       showToast(res.message);
     } catch (err: any) {
       showToast('Batch analysis encountered an issue', 'error');
@@ -958,6 +985,7 @@ export default function App() {
       const res = await apiService.syncAllIntegrations();
       setIntegrations(res.integrations);
       await customerStore.refreshCustomerData();
+      await refreshWeeklyBrief();
       showToast('Connected integrations synced successfully! Models refreshed.');
     } catch (err: any) {
       showToast(err?.message || 'Sync failed', 'error');
@@ -973,6 +1001,7 @@ export default function App() {
       const res = await apiService.syncIntegration(id);
       setIntegrations((prev) => prev.map((item) => (item.id === id ? res.integration : item)));
       await customerStore.refreshCustomerData();
+      await refreshWeeklyBrief();
       showToast(`Synced ${res.integration.name} (${res.integration.syncedRecordsCount} records).`);
     } catch (err: any) {
       showToast(err?.message || 'Sync failed', 'error');
@@ -995,6 +1024,7 @@ export default function App() {
   }) => {
     const res = await customerStore.importCustomers(payload);
     if (!payload.validateOnly) {
+      await refreshWeeklyBrief();
       showToast('Customer dataset successfully refreshed!', 'success');
     }
     return res;
@@ -1399,6 +1429,15 @@ export default function App() {
               <HomeDashboardView
                 customers={allCustomers}
                 top5={top5Priorities}
+                weeklyBrief={
+                  weeklyBrief && (!currentUser?.workspaceId || !weeklyBrief.workspaceId || weeklyBrief.workspaceId === currentUser.workspaceId)
+                    ? weeklyBrief
+                    : null
+                }
+                activeWorkspaceId={currentUser?.workspaceId || null}
+                isBriefLoading={isBriefLoading}
+                briefError={briefError}
+                onRetryBrief={refreshWeeklyBrief}
                 messages={retentionMessages}
                 onNavigate={handleNavigate}
                 onRunScan={handleRunScan}
@@ -1416,6 +1455,7 @@ export default function App() {
               <ActionQueueView
                 customers={allCustomers}
                 onSelectCustomer={(c) => setSelectedCustomerId(c.id)}
+                onMarkFalseAlert={handleMarkFalseAlert}
                 onRecordOutcome={handleRecordOutcome}
                 onShowToast={showToast}
                 onNavigate={handleNavigate}
@@ -1602,7 +1642,10 @@ export default function App() {
                 customers={allCustomers}
                 onNavigate={handleNavigate}
                 onSelectCustomer={(cust) => setSelectedCustomerId(cust.id)}
-                onCustomersUpdated={refreshWorkspaceCustomers}
+                onCustomersUpdated={async () => {
+                  await refreshWorkspaceCustomers();
+                  await refreshWeeklyBrief();
+                }}
                 onShowToast={showToast}
               />
             )}
@@ -1703,6 +1746,7 @@ export default function App() {
         }}
         onLoadDemoData={async () => {
           const count = await customerStore.loadDemoData();
+          await refreshWeeklyBrief();
           showToast(`Loaded ${count} isolated sample sandbox account(s).`, 'success');
           return count;
         }}

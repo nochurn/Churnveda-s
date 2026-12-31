@@ -259,6 +259,28 @@ export function assertStagingRazorpaySafe(env: NodeJS.ProcessEnv = process.env):
   }
 }
 
+export function assertStagingCashfreeSafe(env: NodeJS.ProcessEnv = process.env): void {
+  const appId = (env.CASHFREE_APP_ID || '').trim();
+  const secretKey = (env.CASHFREE_SECRET_KEY || '').trim();
+  if (!appId && !secretKey) return;
+
+  if (/^cfsk_ma_prod_/i.test(secretKey)) {
+    throw new Error(
+      '[Staging Isolation] Live Cashfree secret key (cfsk_ma_prod_*) is forbidden in staging. Use sandbox credentials (TEST* / cfsk_ma_test_*) only.'
+    );
+  }
+  if (secretKey && !/^cfsk_ma_test_/i.test(secretKey)) {
+    throw new Error(
+      '[Staging Isolation] CASHFREE_SECRET_KEY in staging must start with cfsk_ma_test_. Unknown key prefixes fail closed.'
+    );
+  }
+  if (appId && !/^TEST/i.test(appId)) {
+    throw new Error(
+      '[Staging Isolation] CASHFREE_APP_ID in staging must start with TEST. Production or unrecognized app IDs are forbidden.'
+    );
+  }
+}
+
 export function assertStagingFirebaseSafe(env: NodeJS.ProcessEnv = process.env): void {
   const emulatorHost = (env.FIRESTORE_EMULATOR_HOST || '').trim();
   const projectId = (env.FIREBASE_PROJECT_ID || '').trim();
@@ -582,6 +604,7 @@ export function validateStagingIsolationOrThrow(
   const dbUrl = resolveEffectiveDatabaseUrl(env, false);
   const databaseTarget = assertStagingDatabaseSafe(dbUrl, env, options);
   assertStagingRazorpaySafe(env);
+  assertStagingCashfreeSafe(env);
   assertStagingFirebaseSafe(env);
   assertStagingSecretsSafe(env);
   assertStagingMessagingSafe(env);

@@ -144,6 +144,13 @@ function clampNum(raw: unknown, min: number, max: number, fallback = 0): number 
   return Math.min(max, Math.max(min, n));
 }
 
+function clampNumNullable(raw: unknown, min: number, max: number): number | null {
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  return Math.min(max, Math.max(min, n));
+}
+
 function normWorkspacePlan(raw: unknown): 'starter' | 'growth' | 'pro' {
   const lower = String(raw || 'growth').trim().toLowerCase();
   if (lower === 'enterprise') return 'pro';
@@ -741,12 +748,21 @@ export async function ensureFirestoreWorkspace(ctx: FirebaseRequestContext): Pro
 // Domain Payload Converters & Persistence Methods
 // ---------------------------------------------------------------------------
 
-function buildCustomerData(customer: Partial<Customer>, workspaceId: string, ownerId: string) {
+export function buildCustomerData(customer: Partial<Customer>, workspaceId: string, ownerId: string) {
   const id = sanitizeFsId(customer.id || customer.customerId || customer.customer_id, 'cust');
   const email = sanitizeEmail(customer.email, `${id}@customer.churnveda.app`);
   const domainFallback = email.includes('@') ? email.split('@')[1] : 'company.com';
   const companyDomain = sanitizeStr(customer.companyDomain || customer.company_name || domainFallback, 'company.com', 1, 255);
   const name = sanitizeStr(customer.name || customer.company_name, 'Customer Account', 1, 255);
+  const mrr = clampNum(customer.mrr, 0, 10000000, 0);
+  const riskScore = clampNum(customer.riskScore ?? customer.risk_score, 0, 100, 0);
+  const rawCategory = customer.riskCategory || customer.risk_level;
+  const riskCategory = sanitizeStr(
+    rawCategory,
+    riskScore > 0 ? 'Medium' : 'Insufficient Data',
+    1,
+    32
+  );
 
   const data: Record<string, unknown> = {
     id,
@@ -756,19 +772,31 @@ function buildCustomerData(customer: Partial<Customer>, workspaceId: string, own
     email,
     companyDomain,
     plan: normCustomerPlan(customer.plan),
-    mrr: clampNum(customer.mrr, 0, 10000000, 0),
-    ltv: clampNum(customer.ltv, 0, 100000000, clampNum(customer.mrr, 0, 10000000, 0) * 12),
-    lastLoginDays: clampNum(customer.lastLoginDays ?? customer.last_login_days_ago, 0, 36500, 0),
-    openTicketsCount: clampNum(customer.openTicketsCount ?? customer.open_support_tickets, 0, 10000, 0),
+    mrr,
+    ltv: clampNum(customer.ltv, 0, 100000000, mrr * 12),
+    lastLoginDays: clampNumNullable(customer.lastLoginDays ?? customer.last_login_days_ago, 0, 36500),
+    openTicketsCount: clampNumNullable(customer.openTicketsCount ?? customer.open_support_tickets, 0, 10000),
     paymentStatus: normPaymentStatus(customer.paymentStatus || customer.payment_status),
-    usageTrendPercentage: clampNum(customer.usageTrendPercentage, -100, 10000, 0),
-    emailOpenRate: clampNum(customer.emailOpenRate, 0, 100, 0),
-    riskScore: clampNum(customer.riskScore ?? customer.risk_score, 0, 100, 0),
-    riskCategory: sanitizeStr(customer.riskCategory || customer.risk_level, 'Low', 1, 32),
+    usageTrendPercentage: clampNumNullable(customer.usageTrendPercentage, -100, 10000),
+    emailOpenRate: clampNumNullable(customer.emailOpenRate, 0, 100),
+    riskScore,
+    riskCategory,
     recommendedAction: sanitizeStr(customer.recommendedAction || customer.recommended_action, '', 0, 1000),
     status: normCustomerStatus(customer.status)
   };
 
+  if (customer.renewalDaysLeft !== undefined) {
+    data.renewalDaysLeft = clampNumNullable(customer.renewalDaysLeft, 0, 36500);
+  }
+  if (typeof customer.renewal_date === 'string' && customer.renewal_date.trim().length > 0) {
+    data.renewalDate = customer.renewal_date.trim().slice(0, 64);
+  }
+  if (typeof customer.subscriptionStatus === 'string' && customer.subscriptionStatus.trim().length > 0) {
+    data.subscriptionStatus = customer.subscriptionStatus.trim().slice(0, 32);
+  }
+  if (typeof customer.isAiAnalyzed === 'boolean') {
+    data.isAiAnalyzed = customer.isAiAnalyzed;
+  }
   if (typeof customer.savedNotes === 'string' && customer.savedNotes.trim().length > 0) {
     data.savedNotes = customer.savedNotes.trim().slice(0, 1000);
   }
@@ -791,7 +819,7 @@ function buildCustomerData(customer: Partial<Customer>, workspaceId: string, own
   return { id, data };
 }
 
-function mapDocToCustomer(doc: Record<string, any>): Customer {
+export function mapDocToCustomer(doc: Record<string, any>): Customer {
   const id = String(doc.id || '');
   const riskScore = clampNum(doc.riskScore, 0, 100, 0);
   const createdAt = typeof doc.createdAt === 'string' ? doc.createdAt : new Date().toISOString();
@@ -808,22 +836,25 @@ function mapDocToCustomer(doc: Record<string, any>): Customer {
     mrr: clampNum(doc.mrr, 0, 10000000, 0),
     ltv: clampNum(doc.ltv, 0, 100000000, 0),
     customerSince: createdAt.split('T')[0],
-    lastLoginDays: clampNum(doc.lastLoginDays, 0, 36500, 0),
-    openTicketsCount: clampNum(doc.openTicketsCount, 0, 10000, 0),
+    lastLoginDays: clampNumNullable(doc.lastLoginDays ?? doc.last_login_days_ago ?? doc.last_login_days, 0, 36500),
+    openTicketsCount: clampNumNullable(doc.openTicketsCount ?? doc.open_support_tickets ?? doc.open_tickets_count, 0, 10000),
     paymentStatus: normPaymentStatus(doc.paymentStatus),
-    usageTrendPercentage: clampNum(doc.usageTrendPercentage, -100, 10000, 0),
-    emailOpenRate: clampNum(doc.emailOpenRate, 0, 100, 0),
+    usageTrendPercentage: clampNumNullable(doc.usageTrendPercentage ?? doc.usage_drop_percent, -100, 10000),
+    emailOpenRate: clampNumNullable(doc.emailOpenRate, 0, 100),
+    renewalDaysLeft: clampNumNullable(doc.renewalDaysLeft ?? doc.contractRenewalDays ?? doc.contract_renewal_days, 0, 36500),
+    renewal_date: typeof doc.renewalDate === 'string' ? doc.renewalDate : (typeof doc.renewal_date === 'string' ? doc.renewal_date : undefined),
+    subscriptionStatus: typeof doc.subscriptionStatus === 'string' ? doc.subscriptionStatus : undefined,
     riskScore,
-    riskCategory: (doc.riskCategory || 'Low') as Customer['riskCategory'],
+    riskCategory: (doc.riskCategory || (riskScore > 0 ? 'Medium' : 'Insufficient Data')) as Customer['riskCategory'],
     topFactors: [],
     churnProbability: {
-      day30: Math.min(99, Math.round(riskScore * 0.8)),
-      day60: Math.min(99, Math.round(riskScore * 0.9)),
+      day30: riskScore > 0 ? Math.min(99, Math.round(riskScore * 0.8)) : 0,
+      day60: riskScore > 0 ? Math.min(99, Math.round(riskScore * 0.9)) : 0,
       day90: riskScore
     },
     recommendedAction: String(doc.recommendedAction || ''),
     lastAnalyzedAt: updatedAt,
-    isAiAnalyzed: riskScore > 0,
+    isAiAnalyzed: Boolean(doc.isAiAnalyzed),
     supportTickets: [],
     paymentHistory: [],
     loginHistory: [],

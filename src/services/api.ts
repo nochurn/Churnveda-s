@@ -5,7 +5,9 @@ import {
   RetentionRecommendation,
   CustomerUsageIntelligenceResponse,
   PostHogProjectOption,
-  Ga4PropertyOption
+  Ga4PropertyOption,
+  WeeklyAttentionBrief,
+  RetentionMessage
 } from '../types';
 
 const metaEnv = typeof import.meta !== 'undefined' ? (import.meta as any).env : undefined;
@@ -1852,16 +1854,161 @@ export async function approveRetentionMessageOnServer(
   return res.json();
 }
 
+export interface MessageApiResult<T = RetentionMessage> {
+  success: boolean;
+  status?: number;
+  code?: string;
+  error?: string;
+  approvalInvalidated?: boolean;
+  approvalRevoked?: boolean;
+  message?: T;
+}
+
+async function readJsonSafeWithStatus(res: Response): Promise<{ ok: boolean; status: number; data: any }> {
+  try {
+    const text = await res.text();
+    const data = text && text.trim() ? JSON.parse(text) : {};
+    return { ok: res.ok, status: res.status, data };
+  } catch {
+    return { ok: res.ok, status: res.status, data: {} };
+  }
+}
+
+export async function fetchRetentionMessages(): Promise<{
+  success: boolean;
+  status?: number;
+  messages: RetentionMessage[];
+  error?: string;
+}> {
+  const res = await apiFetch('/api/messages', {
+    headers: getAuthHeaders()
+  });
+  const parsed = await readJsonSafeWithStatus(res);
+  if (!parsed.ok || !parsed.data?.success) {
+    return {
+      success: false,
+      status: parsed.status,
+      messages: [],
+      error: parsed.data?.error || `Failed to load messages (HTTP ${parsed.status})`
+    };
+  }
+  return {
+    success: true,
+    status: parsed.status,
+    messages: Array.isArray(parsed.data?.messages) ? parsed.data.messages : []
+  };
+}
+
+export async function editRetentionMessageOnServer(
+  messageId: string,
+  payload: {
+    content: string;
+    subject?: string;
+    channel?: 'whatsapp' | 'email';
+    customerId?: string;
+    customerName?: string;
+    customerEmail?: string;
+    customerPhone?: string;
+    reason?: string;
+    purpose?: string;
+  }
+): Promise<MessageApiResult> {
+  const res = await apiFetch(`/api/messages/${encodeURIComponent(messageId)}/edit`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  const parsed = await readJsonSafeWithStatus(res);
+  return {
+    success: Boolean(parsed.ok && parsed.data?.success),
+    status: parsed.status,
+    code: parsed.data?.code,
+    error: parsed.data?.error || (!parsed.ok ? `Failed to save edit (HTTP ${parsed.status})` : undefined),
+    approvalInvalidated: Boolean(parsed.data?.approvalInvalidated),
+    message: parsed.data?.message
+  };
+}
+
+export async function regenerateRetentionMessageOnServer(
+  messageId: string,
+  options?: { overwriteEdited?: boolean; tone?: 'Empathetic' | 'Professional' | 'Direct' }
+): Promise<MessageApiResult> {
+  const res = await apiFetch(`/api/messages/${encodeURIComponent(messageId)}/regenerate`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(options || {})
+  });
+  const parsed = await readJsonSafeWithStatus(res);
+  return {
+    success: Boolean(parsed.ok && parsed.data?.success),
+    status: parsed.status,
+    code: parsed.data?.code,
+    error: parsed.data?.error || (!parsed.ok ? `Failed to regenerate message (HTTP ${parsed.status})` : undefined),
+    approvalInvalidated: Boolean(parsed.data?.approvalInvalidated),
+    message: parsed.data?.message
+  };
+}
+
+export async function rejectRetentionMessageOnServer(
+  messageId: string,
+  payload?: {
+    channel?: 'whatsapp' | 'email';
+    customerId?: string;
+    customerName?: string;
+    customerEmail?: string;
+    customerPhone?: string;
+    subject?: string;
+    content?: string;
+    reason?: string;
+  }
+): Promise<MessageApiResult> {
+  const res = await apiFetch(`/api/messages/${encodeURIComponent(messageId)}/reject`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload || {})
+  });
+  const parsed = await readJsonSafeWithStatus(res);
+  return {
+    success: Boolean(parsed.ok && parsed.data?.success),
+    status: parsed.status,
+    code: parsed.data?.code,
+    error: parsed.data?.error || (!parsed.ok ? `Failed to reject message (HTTP ${parsed.status})` : undefined),
+    approvalRevoked: Boolean(parsed.data?.approvalRevoked),
+    message: parsed.data?.message
+  };
+}
+
+export async function markRetentionMessageCopiedOnServer(
+  messageId: string
+): Promise<MessageApiResult> {
+  const res = await apiFetch(`/api/messages/${encodeURIComponent(messageId)}/copy`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({})
+  });
+  const parsed = await readJsonSafeWithStatus(res);
+  return {
+    success: Boolean(parsed.ok && parsed.data?.success),
+    status: parsed.status,
+    code: parsed.data?.code,
+    error: parsed.data?.error || (!parsed.ok ? `Failed to record copy status (HTTP ${parsed.status})` : undefined),
+    message: parsed.data?.message
+  };
+}
+
 export async function revokeRetentionMessageApprovalOnServer(
   messageId: string
 ): Promise<{
   success: boolean;
+  status?: number;
   code?: string;
   error?: string;
   approval?: {
     messageId: string;
     workspaceId: string;
     status: string;
+    revokedByEmail?: string | null;
+    revokedAt?: string | null;
   };
 }> {
   const res = await apiFetch(`/api/messages/${encodeURIComponent(messageId)}/revoke-approval`, {
@@ -1869,7 +2016,14 @@ export async function revokeRetentionMessageApprovalOnServer(
     headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({})
   });
-  return res.json();
+  const parsed = await readJsonSafeWithStatus(res);
+  return {
+    success: Boolean(parsed.ok && parsed.data?.success),
+    status: parsed.status,
+    code: parsed.data?.code,
+    error: parsed.data?.error || (!parsed.ok ? `Failed to revoke approval (HTTP ${parsed.status})` : undefined),
+    approval: parsed.data?.approval
+  };
 }
 
 export async function sendRetentionMessage(payload: SendMessagePayload): Promise<SendMessageResponse> {
@@ -1880,6 +2034,107 @@ export async function sendRetentionMessage(payload: SendMessagePayload): Promise
   });
   const data = await res.json();
   return data;
+}
+
+export async function recordGmailSendOnServer(
+  messageId: string,
+  payload: {
+    outcome: 'confirmed' | 'uncertain' | 'failed';
+    gmailMessageId?: string;
+    gmailThreadId?: string;
+    customerId: string;
+    customerName?: string;
+    companyName?: string;
+    customerEmail?: string;
+    subject?: string;
+    content: string;
+    error?: string;
+    purpose?: string;
+    lifecycleKey?: string;
+    reason?: string;
+    mrrProtected?: number;
+  }
+): Promise<{
+  success: boolean;
+  status: number;
+  outcome?: 'confirmed' | 'uncertain' | 'failed';
+  message?: any;
+  providerMessageId?: string;
+  deliveryStatus?: string;
+  code?: string;
+  error?: string;
+}> {
+  const res = await apiFetch(`/api/messages/${encodeURIComponent(messageId)}/record-gmail-sent`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  const parsed = await readJsonSafeWithStatus(res);
+  return {
+    success: Boolean(parsed.ok && parsed.data?.success),
+    status: parsed.status,
+    outcome: parsed.data?.outcome,
+    message: parsed.data?.message,
+    providerMessageId: parsed.data?.providerMessageId,
+    deliveryStatus: parsed.data?.deliveryStatus,
+    code: parsed.data?.code,
+    error: parsed.data?.error || (!parsed.ok ? `Failed to record Gmail send outcome (HTTP ${parsed.status})` : undefined)
+  };
+}
+
+export async function reconcileRetentionMessageOnServer(
+  messageId: string,
+  payload: {
+    decision: 'confirm_sent' | 'confirm_not_sent';
+    providerMessageId?: string;
+    note?: string;
+  }
+): Promise<{
+  success: boolean;
+  status: number;
+  decision?: 'confirm_sent' | 'confirm_not_sent';
+  requiresReapproval?: boolean;
+  message?: any;
+  attempt?: any;
+  attemptCount?: number;
+  code?: string;
+  error?: string;
+}> {
+  const res = await apiFetch(`/api/messages/${encodeURIComponent(messageId)}/reconcile`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  const parsed = await readJsonSafeWithStatus(res);
+  return {
+    success: Boolean(parsed.ok && parsed.data?.success),
+    status: parsed.status,
+    decision: parsed.data?.decision,
+    requiresReapproval: parsed.data?.requiresReapproval,
+    message: parsed.data?.message,
+    attempt: parsed.data?.attempt,
+    attemptCount: parsed.data?.attemptCount,
+    code: parsed.data?.code,
+    error: parsed.data?.error || (!parsed.ok ? `Failed to reconcile delivery status (HTTP ${parsed.status})` : undefined)
+  };
+}
+
+export async function fetchMessageAttempts(messageId: string): Promise<{
+  success: boolean;
+  status: number;
+  attempts: any[];
+  error?: string;
+}> {
+  const res = await apiFetch(`/api/messages/${encodeURIComponent(messageId)}/attempts`, {
+    headers: getAuthHeaders()
+  });
+  const parsed = await readJsonSafeWithStatus(res);
+  return {
+    success: Boolean(parsed.ok && parsed.data?.success),
+    status: parsed.status,
+    attempts: Array.isArray(parsed.data?.attempts) ? parsed.data.attempts : [],
+    error: parsed.data?.error || (!parsed.ok ? `Failed to load attempt history (HTTP ${parsed.status})` : undefined)
+  };
 }
 
 // Outbound Sending Queue
@@ -1954,6 +2209,27 @@ export async function fetchRetentionBriefs(): Promise<any> {
     headers: getAuthHeaders()
   });
   return res.json();
+}
+
+export async function fetchWeeklyBrief(
+  tone: 'Empathetic' | 'Professional' | 'Direct' = 'Empathetic'
+): Promise<{ success: boolean; brief: WeeklyAttentionBrief; source?: 'persisted' | 'refreshed' | 'generated'; error?: string }> {
+  const res = await apiFetch(`/api/briefs/weekly?tone=${encodeURIComponent(tone)}`, {
+    headers: getAuthHeaders()
+  });
+  return parseJsonResponse(res, 'Failed to load weekly attention brief');
+}
+
+export async function generateWeeklyBrief(payload?: {
+  tone?: 'Empathetic' | 'Professional' | 'Direct';
+  senderName?: string;
+}): Promise<{ success: boolean; brief: WeeklyAttentionBrief; error?: string }> {
+  const res = await apiFetch('/api/briefs/weekly/generate', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload || {})
+  });
+  return parseJsonResponse(res, 'Failed to generate weekly attention brief');
 }
 
 // Administrative & Security Audit Logging (Area 5, 7)
@@ -2447,6 +2723,11 @@ export const apiService = {
   resolvePostLoginRedirect,
   fetchOutboundStatus,
   testOutboundConfig,
+  fetchRetentionMessages,
+  editRetentionMessageOnServer,
+  regenerateRetentionMessageOnServer,
+  rejectRetentionMessageOnServer,
+  markRetentionMessageCopiedOnServer,
   approveRetentionMessageOnServer,
   revokeRetentionMessageApprovalOnServer,
   sendRetentionMessage,
@@ -2458,6 +2739,8 @@ export const apiService = {
   updateSchedulerSettings,
   triggerDailyCronScan,
   fetchRetentionBriefs,
+  fetchWeeklyBrief,
+  generateWeeklyBrief,
   fetchAdminAuditLogs,
   fetchAdminOverview,
   addAdminWorkspaceMember,

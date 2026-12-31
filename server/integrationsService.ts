@@ -1,7 +1,9 @@
 import { db, DbWorkspaceIntegrationConnection } from './db.ts';
 import { decryptIntegrationCredentials, encryptIntegrationCredentials, maskCredentialHint } from './integrationCrypto.ts';
 import { Customer, IntegrationCategoryKey, IntegrationConnectionState, IntegrationStatus } from '../src/types.ts';
-import { getCategory } from '../src/data/sampleCustomers.ts';
+import { computeAnalyticsAwareRiskScore } from './analyticsScoring.ts';
+import { buildEvidenceSummary, selectSpecificNextAction, assessUrgency } from '../src/utils/weeklyAttentionEngine.ts';
+import type { TelemetryProvenanceMap } from '../src/utils/telemetryProvenance.ts';
 
 export interface IntegrationCatalogEntry {
   id: string;
@@ -189,107 +191,212 @@ export const INTEGRATION_CATALOG: IntegrationCatalogEntry[] = [
   }
 ];
 
-function computeCustomerRiskFromTelemetry(input: {
-  mrr: number;
-  lastLoginDays: number;
-  openTicketsCount: number;
-  paymentStatus: 'Current' | 'Retried' | 'Failed' | 'Disputed';
-  usageTrendPercentage: number;
-}): { riskScore: number; riskCategory: Customer['riskCategory']; topFactors: Customer['topFactors']; recommendedAction: string } {
-  let score = 15;
-  const factors: Customer['topFactors'] = [];
-
-  if (input.paymentStatus === 'Failed' || input.paymentStatus === 'Disputed') {
-    score += 40;
-    factors.push({
-      factor: 'Payment failure detected',
-      points: 40,
-      description: `Billing status is ${input.paymentStatus.toLowerCase()} requiring immediate payment recovery.`,
-      category: 'payment'
-    });
-  } else if (input.paymentStatus === 'Retried') {
-    score += 22;
-    factors.push({
-      factor: 'Payment retry in progress',
-      points: 22,
-      description: 'Recent charge retried after initial payment issue.',
-      category: 'payment'
-    });
-  }
-
-  if (input.lastLoginDays >= 21) {
-    score += 28;
-    factors.push({
-      factor: 'Extended inactivity',
-      points: 28,
-      description: `No recorded product activity in ${input.lastLoginDays} days.`,
-      category: 'usage'
-    });
-  } else if (input.lastLoginDays >= 10) {
-    score += 15;
-    factors.push({
-      factor: 'Declining login cadence',
-      points: 15,
-      description: `Last active ${input.lastLoginDays} days ago.`,
-      category: 'usage'
-    });
-  }
-
-  if (input.openTicketsCount >= 3) {
-    score += 20;
-    factors.push({
-      factor: 'Multiple unresolved support tickets',
-      points: 20,
-      description: `${input.openTicketsCount} open support conversations need resolution.`,
-      category: 'support'
-    });
-  } else if (input.openTicketsCount > 0) {
-    score += 8;
-    factors.push({
-      factor: 'Open support conversation',
-      points: 8,
-      description: `${input.openTicketsCount} active support thread(s).`,
-      category: 'support'
-    });
-  }
-
-  if (input.usageTrendPercentage <= -25) {
-    score += 18;
-    factors.push({
-      factor: 'Sharp usage contraction',
-      points: 18,
-      description: `Product usage dropped ${Math.abs(input.usageTrendPercentage)}% recently.`,
-      category: 'usage'
-    });
-  }
-
-  const finalScore = Math.min(98, Math.max(8, Math.round(score)));
-  const riskCategory = getCategory(finalScore);
-  const recommendedAction =
-    input.paymentStatus === 'Failed'
-      ? 'Send payment update link & schedule founder check-in'
-      : input.openTicketsCount >= 3
-      ? 'Escalate open support tickets & follow up via email'
-      : finalScore >= 61
-      ? 'Reach out with personalized onboarding & value review'
-      : 'Monitor health signals and maintain proactive touchpoint';
-
-  return {
-    riskScore: finalScore,
-    riskCategory,
-    topFactors:
-      factors.length > 0
-        ? factors
-        : [
-            {
-              factor: 'Billing connected (product usage & support not synced yet)',
-              points: 0,
-              description: 'Billing records synced. Connect Mixpanel or Intercom to include login cadence and support friction.',
-              category: 'usage'
-            }
-          ],
-    recommendedAction
+function applySharedAttentionScoring(customer: Customer): Customer {
+  const scored = computeAnalyticsAwareRiskScore(customer, null);
+  const enriched: Customer = {
+    ...customer,
+    riskScore: scored.riskScore,
+    riskCategory: scored.riskCategory,
+    riskConfidence: scored.riskConfidence,
+    riskDataSource: scored.riskDataSource,
+    scoringSource: scored.scoringSource,
+    analysisOrigin: scored.analysisOrigin,
+    urgencyLevel: scored.urgencyLevel,
+    urgencyLabel: scored.urgencyLabel,
+    actionWindow: scored.actionWindow,
+    urgencyReason: scored.urgencyReason,
+    topFactors: scored.topFactors,
+    churnProbability: scored.churnProbability,
+    recommendedAction: scored.recommendedAction,
+    isAiAnalyzed: false,
+    lastAnalyzedAt: new Date().toISOString()
   };
+  const urgency = assessUrgency(enriched);
+  const evidence = buildEvidenceSummary(enriched, urgency);
+  const nextAct = selectSpecificNextAction(enriched, urgency);
+  return {
+    ...enriched,
+    evidencePoints: evidence.evidencePoints,
+    missingSignals: evidence.missingSignals,
+    behavioralBaselineContext: evidence.behavioralBaselineContext,
+    recommendedAction: scored.riskCategory === 'Insufficient Data' ? scored.recommendedAction : nextAct.concreteNextAction,
+    riskTrend: scored.riskCategory === 'Insufficient Data' ? [] : [{ month: 'Current', score: scored.riskScore }]
+  };
+}
+
+/**
+ * Pure, testable mapper converting a single Stripe customer + subscriptions + invoices
+ * into a Churnveda Customer record without fabricating login, usage, support, email,
+ * or renewal telemetry.
+ */
+export function mapStripeCustomerToChurnveda(params: {
+  workspaceId: string;
+  stripeCustomer: any;
+  subscriptions: any[];
+  invoices: any[];
+  nowMs?: number;
+}): Customer | null {
+  const { workspaceId, stripeCustomer: sc, subscriptions: custSubs, invoices: custInvs } = params;
+  const nowMs = params.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  if (!sc?.id || sc.deleted) return null;
+
+  let mrrUsd = 0;
+  let hasMrrFromSub = false;
+  let planName: Customer['plan'] = 'Unassigned';
+  let subStatusRaw: string | undefined = undefined;
+  let renewalDays: number | null = null;
+  let renewalDateIso: string | undefined = undefined;
+
+  const matchExplicitPlan = (label?: unknown): Customer['plan'] | null => {
+    const s = String(label || '').trim().toLowerCase();
+    if (!s) return null;
+    if (/\b(starter|basic|tier\s*1)\b/.test(s)) return 'Starter';
+    if (/\benterprise\b/.test(s)) return 'Enterprise';
+    if (/\b(pro|professional|premium|tier\s*3)\b/.test(s)) return 'Pro';
+    if (/\b(growth|standard|tier\s*2)\b/.test(s)) return 'Growth';
+    return null;
+  };
+
+  // Prefer active/trialing/past_due/unpaid subscriptions over historical canceled ones
+  const activeOrPendingSub = custSubs.find((s) =>
+    ['active', 'trialing', 'past_due', 'unpaid'].includes(String(s?.status || ''))
+  );
+  const primarySub = activeOrPendingSub || custSubs[0];
+
+  if (primarySub) {
+    subStatusRaw = primarySub.status ? String(primarySub.status) : undefined;
+    const periodEndSec = Number(primarySub.current_period_end);
+    if (Number.isFinite(periodEndSec) && periodEndSec > 0) {
+      const periodEndMs = periodEndSec * 1000;
+      renewalDateIso = new Date(periodEndMs).toISOString().split('T')[0];
+      // Preserve genuine 0-day renewal; never invent 30 when missing
+      renewalDays = Math.max(0, Math.round((periodEndMs - nowMs) / 86400000));
+    }
+
+    const items = Array.isArray(primarySub.items?.data) ? primarySub.items.data : [];
+    for (const item of items) {
+      const price = item?.price || item?.plan;
+      if (!price) continue;
+      if (planName === 'Unassigned') {
+        const explicitPlan =
+          matchExplicitPlan(price.nickname) ||
+          matchExplicitPlan(price.metadata?.plan) ||
+          matchExplicitPlan(typeof price.product === 'object' ? price.product?.name : undefined) ||
+          matchExplicitPlan(item.plan?.nickname);
+        if (explicitPlan) planName = explicitPlan;
+      }
+      const rawUnit = price.unit_amount ?? price.amount;
+      if (rawUnit === undefined || rawUnit === null) continue;
+      const unitAmount = Number(rawUnit) / 100;
+      if (!Number.isFinite(unitAmount)) continue;
+      hasMrrFromSub = true;
+      const qty = Number(item.quantity ?? 1);
+      const interval = price.recurring?.interval || price.interval || 'month';
+      const intervalCount = Math.max(1, Number(price.recurring?.interval_count || price.interval_count || 1));
+      if (interval === 'year') {
+        mrrUsd += (unitAmount * qty) / (12 * intervalCount);
+      } else if (interval === 'week') {
+        mrrUsd += (unitAmount * qty * 4.33) / intervalCount;
+      } else if (interval === 'day') {
+        mrrUsd += (unitAmount * qty * 30) / intervalCount;
+      } else {
+        mrrUsd += (unitAmount * qty) / intervalCount;
+      }
+    }
+  }
+
+  const failedInv =
+    custInvs.find((i) => i?.status === 'open' && Number(i?.attempt_count || 0) > 0) ||
+    custInvs.find((i) => i?.status === 'uncollectible');
+  const retriedInv = custInvs.some((i) => Number(i?.attempt_count || 0) > 1 && i?.paid);
+  const paymentStatus: Customer['paymentStatus'] =
+    subStatusRaw === 'past_due' || subStatusRaw === 'unpaid' || Boolean(failedInv)
+      ? 'Failed'
+      : retriedInv
+      ? 'Retried'
+      : 'Current';
+
+  // Distinguish payment failure / past_due / cancel_at_period_end from actual churn:
+  // Only classify as churned when no active/trialing/past_due/unpaid sub exists AND the subscription status is 'canceled'.
+  const hasLiveOrPastDueSub = Boolean(activeOrPendingSub);
+  const isActuallyCanceled =
+    !hasLiveOrPastDueSub &&
+    subStatusRaw === 'canceled' &&
+    !primarySub?.cancel_at_period_end;
+  const mappedStatus: Customer['status'] = isActuallyCanceled ? 'churned' : 'active';
+
+  const email = String(sc.email || `stripe_${sc.id}@customer.local`).trim().toLowerCase();
+  const name = String(sc.name || sc.description || email.split('@')[0] || sc.id).trim();
+  const domain = email.includes('@') ? email.split('@')[1] : 'stripe-customer.local';
+  const createdSec = Number(sc.created);
+  const createdDate =
+    Number.isFinite(createdSec) && createdSec > 0
+      ? new Date(createdSec * 1000).toISOString().split('T')[0]
+      : nowIso.split('T')[0];
+
+  const roundedMrr = hasMrrFromSub ? Math.round(mrrUsd * 100) / 100 : 0;
+
+  // Record provenance ONLY for fields Stripe actually supplies.
+  const provenance: TelemetryProvenanceMap = {
+    paymentStatus: { source: 'stripe', basis: 'measured', updatedAt: nowIso, provider: 'stripe' }
+  };
+  if (hasMrrFromSub) {
+    provenance.mrr = { source: 'stripe', basis: 'calculated', updatedAt: nowIso, provider: 'stripe' };
+  }
+  if (renewalDays !== null) {
+    provenance.renewalDaysLeft = { source: 'stripe', basis: 'calculated', updatedAt: nowIso, provider: 'stripe' };
+  }
+
+  const baseCustomer: Customer = {
+    id: `stripe_${sc.id}`,
+    customerId: `stripe_${sc.id}`,
+    workspaceId,
+    name,
+    email,
+    companyDomain: domain,
+    plan: planName,
+    mrr: roundedMrr,
+    ltv: hasMrrFromSub ? Math.round(roundedMrr * 12 * 100) / 100 : 0,
+    customerSince: createdDate,
+    // Stripe does NOT provide product login, usage trend, support tickets, or email engagement.
+    lastLoginDays: null,
+    openTicketsCount: null,
+    paymentStatus,
+    usageTrendPercentage: null,
+    emailOpenRate: null,
+    subscriptionStatus: subStatusRaw,
+    riskScore: 0,
+    riskCategory: 'Insufficient Data',
+    topFactors: [],
+    churnProbability: { day30: 0, day60: 0, day90: 0 },
+    recommendedAction: '',
+    renewalDaysLeft: renewalDays,
+    renewal_date: renewalDateIso,
+    lastAnalyzedAt: nowIso,
+    lastSyncedAt: nowIso,
+    isAiAnalyzed: false,
+    scoringSource: 'insufficient-data',
+    supportTickets: [],
+    paymentHistory: custInvs.slice(0, 6).map((inv) => ({
+      id: String(inv.id),
+      date:
+        Number.isFinite(Number(inv.created)) && Number(inv.created) > 0
+          ? new Date(Number(inv.created) * 1000).toISOString().split('T')[0]
+          : createdDate,
+      amount: Math.round((Number(inv.amount_due || inv.amount_paid || 0) / 100) * 100) / 100,
+      status: inv.paid ? 'Succeeded' : inv.status === 'open' ? 'Retried' : 'Failed',
+      invoiceId: String(inv.number || inv.id)
+    })),
+    loginHistory: [],
+    riskTrend: [],
+    status: mappedStatus,
+    isDemo: false,
+    telemetryProvenance: provenance
+  };
+
+  return applySharedAttentionScoring(baseCustomer);
 }
 
 export async function buildWorkspaceIntegrationsList(workspaceId: string): Promise<IntegrationStatus[]> {
@@ -573,127 +680,13 @@ export async function syncStripeWorkspaceCustomers(
   const mappedCustomers: Customer[] = [];
 
   for (const sc of stripeCustomers) {
-    if (!sc?.id || sc.deleted) continue;
-    const custSubs = subsByCustomer.get(sc.id) || [];
-    const custInvs = invoicesByCustomer.get(sc.id) || [];
-
-    // Compute monthly MRR from active/trialing/past_due subscriptions
-    let mrrUsd = 0;
-    let planName: Customer['plan'] = 'Unassigned';
-    let subStatusRaw = 'active';
-    let renewalDays = 30;
-
-    const matchExplicitPlan = (label?: unknown): Customer['plan'] | null => {
-      const s = String(label || '').trim().toLowerCase();
-      if (!s) return null;
-      if (/\b(starter|basic|tier\s*1)\b/.test(s)) return 'Starter';
-      if (/\benterprise\b/.test(s)) return 'Enterprise';
-      if (/\b(pro|professional|premium|tier\s*3)\b/.test(s)) return 'Pro';
-      if (/\b(growth|standard|tier\s*2)\b/.test(s)) return 'Growth';
-      return null;
-    };
-
-    const primarySub = custSubs.find((s) => ['active', 'trialing', 'past_due', 'unpaid'].includes(s.status)) || custSubs[0];
-    if (primarySub) {
-      subStatusRaw = primarySub.status || 'active';
-      if (primarySub.current_period_end) {
-        renewalDays = Math.max(0, Math.round((primarySub.current_period_end * 1000 - Date.now()) / 86400000));
-      }
-      const items = primarySub.items?.data || [];
-      for (const item of items) {
-        const price = item.price || item.plan;
-        if (!price) continue;
-        if (planName === 'Unassigned') {
-          const explicitPlan =
-            matchExplicitPlan(price.nickname) ||
-            matchExplicitPlan(price.metadata?.plan) ||
-            matchExplicitPlan(typeof price.product === 'object' ? price.product?.name : undefined) ||
-            matchExplicitPlan(item.plan?.nickname);
-          if (explicitPlan) planName = explicitPlan;
-        }
-        const unitAmount = Number(price.unit_amount ?? price.amount ?? 0) / 100;
-        const qty = Number(item.quantity || 1);
-        const interval = price.recurring?.interval || price.interval || 'month';
-        const intervalCount = Number(price.recurring?.interval_count || price.interval_count || 1);
-        if (interval === 'year') {
-          mrrUsd += (unitAmount * qty) / (12 * intervalCount);
-        } else if (interval === 'week') {
-          mrrUsd += (unitAmount * qty * 4.33) / intervalCount;
-        } else if (interval === 'day') {
-          mrrUsd += (unitAmount * qty * 30) / intervalCount;
-        } else {
-          mrrUsd += (unitAmount * qty) / intervalCount;
-        }
-      }
-    }
-
-    const failedInv = custInvs.find((i) => i.status === 'open' && (i.attempt_count || 0) > 0) ||
-      custInvs.find((i) => i.status === 'uncollectible');
-    const paymentStatus: Customer['paymentStatus'] =
-      subStatusRaw === 'past_due' || subStatusRaw === 'unpaid' || failedInv
-        ? 'Failed'
-        : custInvs.some((i) => (i.attempt_count || 0) > 1 && i.paid)
-        ? 'Retried'
-        : 'Current';
-
-    const email = String(sc.email || `stripe_${sc.id}@customer.local`).trim().toLowerCase();
-    const name = String(sc.name || sc.description || email.split('@')[0] || sc.id).trim();
-    const domain = email.includes('@') ? email.split('@')[1] : 'stripe-customer.local';
-    const createdDate = sc.created ? new Date(sc.created * 1000).toISOString().split('T')[0] : new Date().toISOString().split('T')[0];
-
-    const risk = computeCustomerRiskFromTelemetry({
-      mrr: Math.round(mrrUsd * 100) / 100,
-      lastLoginDays: 3,
-      openTicketsCount: 0,
-      paymentStatus,
-      usageTrendPercentage: subStatusRaw === 'canceled' ? -60 : 0
-    });
-
-    const mappedStatus: Customer['status'] = subStatusRaw === 'canceled' ? 'churned' : 'active';
-
-    const customer: Customer = {
-      id: `stripe_${sc.id}`,
-      customerId: `stripe_${sc.id}`,
+    const mapped = mapStripeCustomerToChurnveda({
       workspaceId,
-      name,
-      email,
-      companyDomain: domain,
-      plan: planName,
-      mrr: Math.round(mrrUsd * 100) / 100,
-      ltv: Math.round(mrrUsd * 12 * 100) / 100,
-      customerSince: createdDate,
-      lastLoginDays: 3,
-      openTicketsCount: 0,
-      paymentStatus,
-      usageTrendPercentage: subStatusRaw === 'canceled' ? -60 : 0,
-      emailOpenRate: 40,
-      riskScore: risk.riskScore,
-      riskCategory: risk.riskCategory,
-      topFactors: risk.topFactors,
-      churnProbability: {
-        day30: Math.round(risk.riskScore * 0.72),
-        day60: Math.round(risk.riskScore * 0.86),
-        day90: risk.riskScore
-      },
-      recommendedAction: risk.recommendedAction,
-      renewalDaysLeft: renewalDays,
-      lastAnalyzedAt: new Date().toISOString(),
-      isAiAnalyzed: false,
-      scoringSource: 'rule-based-fallback',
-      supportTickets: [],
-      paymentHistory: custInvs.slice(0, 6).map((inv) => ({
-        id: String(inv.id),
-        date: inv.created ? new Date(inv.created * 1000).toISOString().split('T')[0] : createdDate,
-        amount: Math.round((Number(inv.amount_due || inv.amount_paid || 0) / 100) * 100) / 100,
-        status: inv.paid ? 'Succeeded' : inv.status === 'open' ? 'Retried' : 'Failed',
-        invoiceId: String(inv.number || inv.id)
-      })),
-      loginHistory: [],
-      riskTrend: [{ month: 'Current', score: risk.riskScore }],
-      status: mappedStatus,
-      isDemo: false
-    };
-    mappedCustomers.push(customer);
+      stripeCustomer: sc,
+      subscriptions: subsByCustomer.get(sc?.id) || [],
+      invoices: invoicesByCustomer.get(sc?.id) || []
+    });
+    if (mapped) mappedCustomers.push(mapped);
   }
 
   return { syncedCount: mappedCustomers.length, customers: mappedCustomers };
@@ -757,19 +750,18 @@ export async function syncIntercomWorkspaceSignals(
     const email = (c.email || '').trim().toLowerCase();
     if (email && openCountByEmail.has(email)) {
       const openTickets = openCountByEmail.get(email)!;
-      c.openTicketsCount = openTickets;
-      const risk = computeCustomerRiskFromTelemetry({
-        mrr: c.mrr,
-        lastLoginDays: c.lastLoginDays,
+      const nowIso = new Date().toISOString();
+      const updated = applySharedAttentionScoring({
+        ...c,
         openTicketsCount: openTickets,
-        paymentStatus: c.paymentStatus,
-        usageTrendPercentage: c.usageTrendPercentage
+        open_support_tickets: openTickets,
+        lastSyncedAt: nowIso,
+        telemetryProvenance: {
+          ...(c.telemetryProvenance || {}),
+          openTicketsCount: { source: 'support_integration', basis: 'measured', updatedAt: nowIso, provider: 'intercom' }
+        }
       });
-      c.riskScore = risk.riskScore;
-      c.riskCategory = risk.riskCategory;
-      c.topFactors = risk.topFactors;
-      c.lastAnalyzedAt = new Date().toISOString();
-      updatedCustomers.push(c);
+      updatedCustomers.push(updated);
     }
   }
 
@@ -848,19 +840,19 @@ export async function syncMixpanelWorkspaceSignals(
     if ((c.workspaceId || 'ws-default') !== workspaceId) continue;
     const email = (c.email || '').trim().toLowerCase();
     if (email && lastSeenByEmail.has(email)) {
-      c.lastLoginDays = lastSeenByEmail.get(email)!;
-      const risk = computeCustomerRiskFromTelemetry({
-        mrr: c.mrr,
-        lastLoginDays: c.lastLoginDays,
-        openTicketsCount: c.openTicketsCount,
-        paymentStatus: c.paymentStatus,
-        usageTrendPercentage: c.usageTrendPercentage
+      const daysAgo = lastSeenByEmail.get(email)!;
+      const nowIso = new Date().toISOString();
+      const updated = applySharedAttentionScoring({
+        ...c,
+        lastLoginDays: daysAgo,
+        last_login_days_ago: daysAgo,
+        lastSyncedAt: nowIso,
+        telemetryProvenance: {
+          ...(c.telemetryProvenance || {}),
+          lastLoginDays: { source: 'product_analytics', basis: 'measured', updatedAt: nowIso, provider: 'mixpanel' }
+        }
       });
-      c.riskScore = risk.riskScore;
-      c.riskCategory = risk.riskCategory;
-      c.topFactors = risk.topFactors;
-      c.lastAnalyzedAt = new Date().toISOString();
-      updatedCustomers.push(c);
+      updatedCustomers.push(updated);
     }
   }
 

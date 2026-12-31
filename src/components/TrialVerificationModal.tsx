@@ -291,7 +291,7 @@ export const TrialVerificationModal: React.FC<TrialVerificationModalProps> = ({
           <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-white/15 text-blue-100 mb-2">
             <Sparkles className="w-3.5 h-3.5 text-amber-300" />
             <span>
-              Cashfree Checkout · {isCashfreeReady ? `${cashfreeModeLabel} Mode` : 'Checking Availability'}
+              Cashfree Checkout · {isCheckingStatus ? 'Checking Availability' : isCashfreeReady ? `${cashfreeModeLabel} Mode` : 'Temporarily Unavailable'}
             </span>
           </div>
 
@@ -335,9 +335,11 @@ export const TrialVerificationModal: React.FC<TrialVerificationModalProps> = ({
                   {isCashfreeReady ? authoritativePrice : 'Unavailable'}
                 </strong>
                 <span className="block text-[10px] text-gray-500">
-                  {isCashfreeReady
-                    ? `Charged via Cashfree (${cashfreeModeLabel})`
-                    : 'Cashfree gateway not configured'}
+                  {isCheckingStatus
+                    ? 'Checking checkout availability...'
+                    : isCashfreeReady
+                      ? `Charged via Cashfree (${cashfreeModeLabel})`
+                      : 'Online checkout temporarily unavailable'}
                 </span>
               </div>
             </div>
@@ -527,14 +529,17 @@ export const TrialVerificationModal: React.FC<TrialVerificationModalProps> = ({
                 type="checkbox"
                 id="autopay-consent-checkbox"
                 name="autopayConsent"
-                checked={consentAccepted}
+                disabled={!isCashfreeReady}
+                checked={isCashfreeReady && consentAccepted}
                 onChange={(e) => setConsentAccepted(e.target.checked)}
-                className="mt-0.5 rounded border-gray-300 text-[#1E3A8A] focus:ring-[#1E3A8A]/30 cursor-pointer"
+                className="mt-0.5 rounded border-gray-300 text-[#1E3A8A] focus:ring-[#1E3A8A]/30 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
               />
               <span className="leading-relaxed">
-                {cashfreeStatus?.mode === 'production'
-                  ? `I authorize a live Cashfree payment of ${authoritativePrice} for the ${authoritativePlan.name} (${billingPeriodLabel}) plan and understand I can cancel anytime in Billing Settings.`
-                  : `I confirm launching Cashfree ${cashfreeModeLabel} checkout for ${authoritativePrice} (${authoritativePlan.name} · ${billingPeriodLabel}).`}
+                {!isCashfreeReady
+                  ? 'Online checkout is temporarily unavailable. No payment will be charged today.'
+                  : cashfreeStatus?.mode === 'production'
+                    ? `I authorize a live Cashfree payment of ${authoritativePrice} for the ${authoritativePlan.name} (${billingPeriodLabel}) plan and understand I can cancel anytime in Billing Settings.`
+                    : `I confirm launching Cashfree ${cashfreeModeLabel} checkout for ${authoritativePrice} (${authoritativePlan.name} · ${billingPeriodLabel}).`}
               </span>
             </label>
           </div>

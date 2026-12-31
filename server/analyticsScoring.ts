@@ -1,6 +1,8 @@
-import type { Customer, RiskCategory, RiskFactor } from '../src/types.ts';
+import type { AnalysisOrigin, Customer, RiskCategory, RiskFactor, UrgencyAssessment, UrgencyLevel } from '../src/types.ts';
 import { getCanonicalRiskCategory } from '../src/config/riskThresholds.ts';
+import { assessUrgency, resolveAnalysisOrigin } from '../src/utils/weeklyAttentionEngine.ts';
 import type { DbAnalyticsCustomerMetric } from './db.ts';
+import { isUsableTelemetryNumber, toNullableFiniteNumber } from '../src/utils/telemetryProvenance.ts';
 
 export type RiskConfidenceLevel = 'High' | 'Medium' | 'Low' | 'Insufficient Data';
 
@@ -16,7 +18,12 @@ export interface AnalyticsEnhancedRiskResult {
   usageBaselineNote: string;
   probabilityBasis: 'heuristic_rule_based_not_calibrated';
   scoringSource: Customer['scoringSource'];
+  analysisOrigin: AnalysisOrigin;
   riskDataSource: string;
+  urgencyLevel: UrgencyLevel;
+  urgencyLabel: UrgencyAssessment['label'];
+  actionWindow: UrgencyAssessment['actionWindow'];
+  urgencyReason: string;
   topFactors: RiskFactor[];
   churnProbability: {
     day30: number;
@@ -83,27 +90,45 @@ export function evaluateCustomerSignalCoverage(
     sources.push(formatProviderLabel(prov));
   }
 
+  const loginProv = customer.telemetryProvenance?.lastLoginDays;
+  const hasMeasuredLoginProv = Boolean(
+    loginProv && loginProv.basis !== 'unavailable' && loginProv.source !== 'stripe' && isUsableTelemetryNumber(customer, 'lastLoginDays', customer.lastLoginDays)
+  );
   const hasLoginSignal =
     Boolean(customer.last_login_date || customer.lastLoginDate || customer.last_activity_date) ||
-    typeof customer.last_login_days_ago === 'number' ||
+    (toNullableFiniteNumber(customer.last_login_days_ago) !== null && isUsableTelemetryNumber(customer, 'lastLoginDays', customer.last_login_days_ago)) ||
+    toNullableFiniteNumber(customer.usage_score_percent) !== null ||
     (Array.isArray(customer.loginHistory) && customer.loginHistory.length > 0) ||
     Boolean(customer.isDemo || customer.is_demo_data) ||
-    (typeof customer.lastLoginDays === 'number' && customer.lastLoginDays >= 0 && customer.usageTrendPercentage !== undefined);
+    hasMeasuredLoginProv ||
+    (isUsableTelemetryNumber(customer, 'lastLoginDays', customer.lastLoginDays) &&
+      customer.lastLoginDays > 0 &&
+      isUsableTelemetryNumber(customer, 'usageTrendPercentage', customer.usageTrendPercentage)) ||
+    (isUsableTelemetryNumber(customer, 'usageTrendPercentage', customer.usageTrendPercentage) &&
+      customer.usageTrendPercentage !== 0);
   if (hasLoginSignal && !hasAnalyticsSignal) sources.push('Product Login');
 
+  const supportProv = customer.telemetryProvenance?.openTicketsCount;
+  const hasMeasuredSupportProv = Boolean(
+    supportProv && supportProv.basis !== 'unavailable' && supportProv.source !== 'stripe' && isUsableTelemetryNumber(customer, 'openTicketsCount', customer.openTicketsCount)
+  );
   const hasSupportSignal =
     (Array.isArray(customer.supportTickets) && customer.supportTickets.length > 0) ||
-    typeof customer.open_support_tickets === 'number' ||
-    typeof customer.tickets30Days === 'number' ||
-    typeof customer.support_tickets === 'number' ||
+    (toNullableFiniteNumber(customer.open_support_tickets) !== null && isUsableTelemetryNumber(customer, 'openTicketsCount', customer.open_support_tickets)) ||
+    toNullableFiniteNumber(customer.tickets30Days) !== null ||
+    toNullableFiniteNumber(customer.support_tickets) !== null ||
     Boolean(customer.isDemo || customer.is_demo_data) ||
-    (typeof customer.openTicketsCount === 'number' && customer.openTicketsCount > 0);
+    hasMeasuredSupportProv ||
+    (isUsableTelemetryNumber(customer, 'openTicketsCount', customer.openTicketsCount) && customer.openTicketsCount > 0);
   if (hasSupportSignal) sources.push('Support');
 
+  const emailProv = customer.telemetryProvenance?.emailOpenRate;
   const hasRelationshipSignal =
-    typeof customer.npsScore === 'number' ||
-    (typeof customer.emailOpenRate === 'number' &&
-      (Boolean(customer.isDemo || customer.is_demo_data) || customer.emailOpenRate !== 40));
+    isUsableTelemetryNumber(customer, 'npsScore', customer.npsScore) ||
+    (isUsableTelemetryNumber(customer, 'emailOpenRate', customer.emailOpenRate) &&
+      (Boolean(customer.isDemo || customer.is_demo_data) ||
+        Boolean(emailProv && emailProv.source !== 'stripe' && emailProv.basis !== 'unavailable') ||
+        customer.emailOpenRate !== 40));
   if (hasRelationshipSignal) sources.push('Engagement');
 
   const usageOrAnalyticsCount = hasAnalyticsSignal || hasLoginSignal ? 1 : 0;
@@ -119,8 +144,6 @@ export function evaluateCustomerSignalCoverage(
   } else if (categoriesCount === 2 || (hasAnalyticsSignal && analyticsEventsTotal >= 5)) {
     confidence = 'Medium';
   } else if (categoriesCount === 1 && (hasPaymentTrouble || hasSupportSignal || hasAnalyticsSignal)) {
-    confidence = 'Low';
-  } else if (hasBillingSignal && typeof customer.renewalDaysLeft === 'number') {
     confidence = 'Low';
   }
 
@@ -172,6 +195,13 @@ export function computeAnalyticsAwareRiskScore(
   // If neither billing trouble, support tickets, login history, nor real analytics exist:
   // Never carry over a stale numeric score as if it were evidence-backed.
   if (coverage.confidence === 'Insufficient Data') {
+    const insufficientUrgency = assessUrgency({
+      ...customer,
+      riskScore: 0,
+      riskCategory: 'Insufficient Data',
+      riskConfidence: 'Insufficient Data',
+      scoringSource: 'insufficient-data'
+    });
     return {
       riskScore: 0,
       previousRiskScore,
@@ -182,7 +212,12 @@ export function computeAnalyticsAwareRiskScore(
       usageBaselineNote: 'No customer usage baseline established yet; connect billing, product analytics, or login telemetry.',
       probabilityBasis: 'heuristic_rule_based_not_calibrated',
       scoringSource: 'insufficient-data',
+      analysisOrigin: 'insufficient_data',
       riskDataSource: coverage.sources.join(' + ') || 'Profile Only (Insufficient Telemetry)',
+      urgencyLevel: insufficientUrgency.level,
+      urgencyLabel: insufficientUrgency.label,
+      actionWindow: insufficientUrgency.actionWindow,
+      urgencyReason: insufficientUrgency.primaryReason,
       topFactors: [
         {
           factor: 'Insufficient telemetry data',
@@ -247,7 +282,9 @@ export function computeAnalyticsAwareRiskScore(
   const missedWorkflows =
     analyticsMetric?.missed_workflows_json ?? customer.analyticsSummary?.missedWorkflows ?? [];
 
-  let lastActiveDays = customer.lastLoginDays;
+  let lastActiveDays: number | null = isUsableTelemetryNumber(customer, 'lastLoginDays', customer.lastLoginDays)
+    ? customer.lastLoginDays
+    : null;
   const lastActiveAt = analyticsMetric?.last_active_at ?? customer.analyticsSummary?.lastActiveAt ?? null;
   if (lastActiveAt) {
     const ms = new Date(lastActiveAt).getTime();
@@ -284,7 +321,7 @@ export function computeAnalyticsAwareRiskScore(
     }
   } else if (
     !coverage.hasAnalyticsSignal &&
-    typeof customer.usageTrendPercentage === 'number' &&
+    isUsableTelemetryNumber(customer, 'usageTrendPercentage', customer.usageTrendPercentage) &&
     customer.usageTrendPercentage !== 0
   ) {
     const clampedTrend = Math.max(-100, customer.usageTrendPercentage);
@@ -397,18 +434,22 @@ export function computeAnalyticsAwareRiskScore(
   // ---------------------------------------------------------------------------
   // 3. Support Friction Pillar (max 22 pts)
   // ---------------------------------------------------------------------------
-  if ((customer.openTicketsCount || 0) >= 3) {
+  const safeOpenTickets =
+    coverage.hasSupportSignal && isUsableTelemetryNumber(customer, 'openTicketsCount', customer.openTicketsCount)
+      ? customer.openTicketsCount
+      : null;
+  if (safeOpenTickets !== null && safeOpenTickets >= 3) {
     score += 20;
     factors.push({
-      factor: `${customer.openTicketsCount} unresolved support tickets`,
+      factor: `${safeOpenTickets} unresolved support tickets`,
       points: 20,
       description: 'Multiple open support conversations indicate unresolved product friction.',
       category: 'support'
     });
-  } else if ((customer.openTicketsCount || 0) > 0) {
+  } else if (safeOpenTickets !== null && safeOpenTickets > 0) {
     score += 10;
     factors.push({
-      factor: `${customer.openTicketsCount} open support ticket${customer.openTicketsCount > 1 ? 's' : ''}`,
+      factor: `${safeOpenTickets} open support ticket${safeOpenTickets > 1 ? 's' : ''}`,
       points: 10,
       description: 'Active support inquiry requires timely follow-up.',
       category: 'support'
@@ -416,20 +457,8 @@ export function computeAnalyticsAwareRiskScore(
   }
 
   // ---------------------------------------------------------------------------
-  // 4. Renewal Proximity & Relationship Signals
+  // 4. Relationship Signals (Renewal proximity drives Urgency ONLY, never churn risk probability)
   // ---------------------------------------------------------------------------
-  if (typeof customer.renewalDaysLeft === 'number' && customer.renewalDaysLeft >= 0 && customer.renewalDaysLeft <= 30) {
-    const hasRisk = usagePillarPoints > 10 || (customer.openTicketsCount || 0) > 0 || customer.paymentStatus !== 'Current';
-    const renewalPts = hasRisk ? 10 : 4;
-    score += renewalPts;
-    factors.push({
-      factor: `Renewal due in ${customer.renewalDaysLeft} day${customer.renewalDaysLeft === 1 ? '' : 's'}`,
-      points: renewalPts,
-      description: 'Upcoming contract renewal window increases urgency of retention outreach.',
-      category: 'engagement'
-    });
-  }
-
   if (typeof customer.npsScore === 'number' && customer.npsScore <= 6) {
     score += 12;
     factors.push({
@@ -463,6 +492,21 @@ export function computeAnalyticsAwareRiskScore(
       ? `Evaluated against this customer's prior period baseline (${eventsPrev} → ${eventsCurr ?? 0} events).`
       : 'Partial baseline available; connect product analytics for customer-specific cadence comparisons.';
 
+  const urgency = assessUrgency({
+    ...customer,
+    riskScore: finalScore,
+    riskCategory,
+    riskConfidence: coverage.confidence,
+    scoringSource: coverage.hasAnalyticsSignal ? 'analytics-enhanced' : 'rule-based-fallback'
+  });
+
+  const scoringSource: Customer['scoringSource'] = coverage.hasAnalyticsSignal ? 'analytics-enhanced' : 'rule-based-fallback';
+  const origin = resolveAnalysisOrigin({
+    ...customer,
+    isAiAnalyzed: false,
+    scoringSource
+  }).origin;
+
   const recommendedAction =
     customer.paymentStatus === 'Failed' || customer.paymentStatus === 'Disputed'
       ? 'Send payment update link & schedule immediate billing check-in'
@@ -487,8 +531,13 @@ export function computeAnalyticsAwareRiskScore(
     lifecycleStage,
     usageBaselineNote,
     probabilityBasis: 'heuristic_rule_based_not_calibrated',
-    scoringSource: coverage.hasAnalyticsSignal ? 'analytics-enhanced' : 'rule-based-fallback',
+    scoringSource,
+    analysisOrigin: origin,
     riskDataSource: coverage.sources.join(' + '),
+    urgencyLevel: urgency.level,
+    urgencyLabel: urgency.label,
+    actionWindow: urgency.actionWindow,
+    urgencyReason: urgency.primaryReason,
     topFactors,
     churnProbability: {
       day30: Math.min(95, Math.round(finalScore * 0.72)),

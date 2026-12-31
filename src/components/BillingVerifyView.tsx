@@ -327,14 +327,17 @@ export const BillingVerifyView: React.FC<BillingVerifyViewProps> = ({
                 id="billing-verify-consent"
                 name="billingVerifyConsent"
                 type="checkbox"
-                checked={consentAccepted}
+                disabled={!isCashfreeReady}
+                checked={isCashfreeReady && consentAccepted}
                 onChange={(e) => setConsentAccepted(e.target.checked)}
-                className="mt-0.5 rounded border-gray-300 text-blue-900 focus:ring-blue-900/20 cursor-pointer"
+                className="mt-0.5 rounded border-gray-300 text-blue-900 focus:ring-blue-900/20 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
               />
               <span className="leading-relaxed">
-                {cashfreeStatus?.mode === 'production'
-                  ? `I authorize a live Cashfree payment of ${authoritativePrice} for ${authoritativePlan.name} (${billingPeriodLabel}) and understand I can cancel anytime in Billing Settings.`
-                  : `I confirm launching Cashfree ${modeLabel} checkout for ${authoritativePrice} (${authoritativePlan.name} · ${billingPeriodLabel}).`}
+                {!isCashfreeReady
+                  ? 'Online checkout is temporarily unavailable. No payment will be charged today.'
+                  : cashfreeStatus?.mode === 'production'
+                    ? `I authorize a live Cashfree payment of ${authoritativePrice} for ${authoritativePlan.name} (${billingPeriodLabel}) and understand I can cancel anytime in Billing Settings.`
+                    : `I confirm launching Cashfree ${modeLabel} checkout for ${authoritativePrice} (${authoritativePlan.name} · ${billingPeriodLabel}).`}
               </span>
             </label>
           </div>

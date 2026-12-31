@@ -1927,7 +1927,12 @@ export function applyAnalyticsMetricsToCustomers(
     c.riskCategory = rescored.riskCategory;
     c.riskConfidence = rescored.riskConfidence;
     c.scoringSource = rescored.scoringSource;
+    c.analysisOrigin = rescored.analysisOrigin;
     c.riskDataSource = rescored.riskDataSource;
+    c.urgencyLevel = rescored.urgencyLevel;
+    c.urgencyLabel = rescored.urgencyLabel;
+    c.actionWindow = rescored.actionWindow;
+    c.urgencyReason = rescored.urgencyReason;
     c.topFactors = rescored.topFactors;
     c.churnProbability = rescored.churnProbability;
     c.recommendedAction = rescored.recommendedAction;

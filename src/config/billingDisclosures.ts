@@ -16,7 +16,7 @@ export const INR_MONTHLY_PAYMENT_DISCLOSURE =
   'Fixed monthly INR pricing processed securely via Cashfree Payment Gateway (UPI, Cards, Netbanking, and Wallets).';
 
 export const PAYMENT_UNAVAILABLE_MESSAGE =
-  'Cashfree checkout is currently unavailable. Please verify your Cashfree API credentials or try again shortly.';
+  'Online checkout is temporarily unavailable. Please try again shortly.';
 
 export function getAuthoritativePlan(tier: string, edition?: PlanEdition | string) {
   const normalizedTier = normalizePlanTier(tier);

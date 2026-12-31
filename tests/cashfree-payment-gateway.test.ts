@@ -102,8 +102,23 @@ describe('Cashfree Payment Gateway — Readiness, HMAC Webhook Security & Fail-C
       verifyCashfreeWebhookSignature({ rawBody, timestamp: validTs, signature: validSig, secret: 'wrong', nowMs }).valid,
       false
     );
+    const retry10mTs = String(nowMs - 10 * 60 * 1000);
     assert.equal(
-      verifyCashfreeWebhookSignature({ rawBody, timestamp: String(nowMs - 10 * 60 * 1000), signature: validSig, secret, nowMs }).reason,
+      verifyCashfreeWebhookSignature({
+        rawBody,
+        timestamp: retry10mTs,
+        signature: signCashfreeWebhook(rawBody, retry10mTs, secret),
+        secret,
+        nowMs
+      }).valid,
+      true
+    );
+    assert.equal(
+      verifyCashfreeWebhookSignature({ rawBody, timestamp: String(nowMs - 25 * 60 * 60 * 1000), signature: validSig, secret, nowMs }).reason,
+      'timestamp_out_of_tolerance'
+    );
+    assert.equal(
+      verifyCashfreeWebhookSignature({ rawBody, timestamp: String(nowMs + 10 * 60 * 1000), signature: validSig, secret, nowMs }).reason,
       'timestamp_out_of_tolerance'
     );
     assert.equal(

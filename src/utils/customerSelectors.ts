@@ -4,7 +4,8 @@ import {
   isAtRiskScore,
   isCriticalRiskScore,
   isMediumRiskScore,
-  isLowRiskScore
+  isLowRiskScore,
+  isInsufficientDataCustomer
 } from '../config/riskThresholds';
 import { CENTRAL_PRICING } from '../config/pricing';
 
@@ -12,6 +13,7 @@ export interface RiskDistribution {
   high: { count: number; percent: number; mrr: number };
   medium: { count: number; percent: number; mrr: number };
   low: { count: number; percent: number; mrr: number };
+  insufficientData: { count: number; percent: number; mrr: number };
   total: number;
   totalMrr: number;
 }
@@ -54,6 +56,7 @@ export function getSafeMrr(customer: Partial<Customer>): number {
  */
 export function getSafeRiskScore(customer: Partial<Customer>): number | null {
   if (!customer) return null;
+  if (isInsufficientDataCustomer(customer)) return null;
   const raw: any = customer.risk_score !== undefined ? customer.risk_score : customer.riskScore;
   if (raw !== undefined && raw !== null && raw !== '') {
     const num = Number(raw);
@@ -155,14 +158,23 @@ export function getMediumRiskCustomers(customers: Customer[]): Customer[] {
 }
 
 /**
- * Low-risk customer cohort (risk_score 0–30 or unscored).
+ * Low-risk customer cohort (scored 0–30, strictly excluding Insufficient Data accounts).
  */
 export function getLowRiskCustomers(customers: Customer[]): Customer[] {
   if (!Array.isArray(customers)) return [];
   return deduplicateCustomers(customers).filter(c => {
+    if (isInsufficientDataCustomer(c)) return false;
     const score = getSafeRiskScore(c);
-    return score === null || isLowRiskScore(score);
+    return score !== null && isLowRiskScore(score);
   });
+}
+
+/**
+ * Insufficient Data customer cohort (missing activity/telemetry; never classified as healthy).
+ */
+export function getInsufficientDataCustomers(customers: Customer[]): Customer[] {
+  if (!Array.isArray(customers)) return [];
+  return deduplicateCustomers(customers).filter(c => isInsufficientDataCustomer(c) || getSafeRiskScore(c) === null);
 }
 
 /**
@@ -203,6 +215,7 @@ export function getRiskDistribution(customers: Customer[]): RiskDistribution {
       high: { count: 0, percent: 0, mrr: 0 },
       medium: { count: 0, percent: 0, mrr: 0 },
       low: { count: 0, percent: 0, mrr: 0 },
+      insufficientData: { count: 0, percent: 0, mrr: 0 },
       total: 0,
       totalMrr: 0
     };
@@ -211,14 +224,17 @@ export function getRiskDistribution(customers: Customer[]): RiskDistribution {
   const high = getHighRiskCustomers(customers);
   const medium = getMediumRiskCustomers(customers);
   const low = getLowRiskCustomers(customers);
+  const insufficient = getInsufficientDataCustomers(customers);
 
   const highCount = high.length;
   const medCount = medium.length;
   const lowCount = low.length;
+  const insufficientCount = insufficient.length;
 
   const highMrr = Math.round(high.reduce((sum, c) => sum + getSafeMrr(c), 0));
   const medMrr = Math.round(medium.reduce((sum, c) => sum + getSafeMrr(c), 0));
   const lowMrr = Math.round(low.reduce((sum, c) => sum + getSafeMrr(c), 0));
+  const insufficientMrr = Math.round(insufficient.reduce((sum, c) => sum + getSafeMrr(c), 0));
 
   return {
     high: {
@@ -235,6 +251,11 @@ export function getRiskDistribution(customers: Customer[]): RiskDistribution {
       count: lowCount,
       percent: Math.round((lowCount / total) * 100),
       mrr: lowMrr
+    },
+    insufficientData: {
+      count: insufficientCount,
+      percent: Math.round((insufficientCount / total) * 100),
+      mrr: insufficientMrr
     },
     total,
     totalMrr
@@ -269,7 +290,7 @@ export function getCustomersNeedingAction(customers: Customer[]): Customer[] {
     // Medium risk with upcoming renewal
     if (score !== null && isMediumRiskScore(score)) {
       const renewalDays = c.renewalDaysLeft ?? (c as any).contractRenewalDays;
-      if (renewalDays !== undefined && renewalDays <= 30) return true;
+      if (typeof renewalDays === 'number' && Number.isFinite(renewalDays) && renewalDays >= 0 && renewalDays <= 30) return true;
       if (c.renewal_date) {
         const diffDays = Math.ceil((new Date(c.renewal_date).getTime() - Date.now()) / 86400000);
         if (diffDays >= 0 && diffDays <= 30) return true;
@@ -349,7 +370,7 @@ export function getUpcomingRenewals(customers: Customer[], days: number = 30): C
   if (!Array.isArray(customers)) return [];
   return customers.filter(c => {
     const renewalDays = c.renewalDaysLeft ?? (c as any).contractRenewalDays;
-    if (renewalDays !== undefined && renewalDays >= 0 && renewalDays <= days) return true;
+    if (typeof renewalDays === 'number' && Number.isFinite(renewalDays) && renewalDays >= 0 && renewalDays <= days) return true;
     if (c.renewal_date) {
       const diff = Math.ceil((new Date(c.renewal_date).getTime() - Date.now()) / 86400000);
       return diff >= 0 && diff <= days;

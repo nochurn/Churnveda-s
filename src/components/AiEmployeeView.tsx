@@ -218,9 +218,9 @@ export const AiEmployeeView: React.FC<AiEmployeeViewProps> = ({
       <div className="space-y-4">
         <div className="flex items-center justify-between">
           <div>
-            <h2 className="text-lg font-bold text-gray-900">Today's Priority Interventions</h2>
+            <h2 className="text-lg font-bold text-gray-900">Weekly Top 5 Attention Priorities</h2>
             <p className="text-xs text-gray-600">
-              Evaluated using priority formula (Risk 50% + Revenue 25% + Engagement 15% + Support 10%).
+              Prioritized by evidence-based churn risk + intervention urgency (with bounded MRR context; excludes Insufficient Data, saved, and healthy accounts).
             </p>
           </div>
 
@@ -253,29 +253,45 @@ export const AiEmployeeView: React.FC<AiEmployeeViewProps> = ({
                   className="bg-white rounded-2xl border border-gray-200 p-5 shadow-xs flex flex-col justify-between space-y-3"
                 >
                   <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <span className="w-5 h-5 rounded-md bg-blue-100 text-blue-900 font-bold text-[11px] flex items-center justify-center font-mono">
-                          #{idx + 1}
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="w-5 h-5 rounded-md bg-blue-100 text-blue-900 font-bold text-[11px] flex items-center justify-center font-mono shrink-0">
+                          #{item.rank || idx + 1}
                         </span>
-                        <h4 className="font-bold text-sm text-gray-900">{name}</h4>
+                        <h4 className="font-bold text-sm text-gray-900 truncate">{name}</h4>
                       </div>
 
-                      <span className="text-xs font-mono font-bold text-gray-900 bg-gray-50 px-2 py-0.5 rounded border border-gray-200">
-                        {assessCustomerTelemetry(cust).hasBillingData || item.revenueAtRisk > 0
-                          ? `${formatCurrency(item.revenueAtRisk)} MRR`
-                          : 'MRR not connected'}
-                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {item.urgencyLabel && (
+                          <span className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                            item.urgencyLevel === 'immediate'
+                              ? 'bg-red-100 text-red-800 border-red-200'
+                              : item.urgencyLevel === 'this_week'
+                              ? 'bg-orange-100 text-orange-800 border-orange-200'
+                              : 'bg-amber-100 text-amber-800 border-amber-200'
+                          }`}>
+                            {item.urgencyLabel} · {item.actionWindow}
+                          </span>
+                        )}
+                        <span className="text-xs font-mono font-bold text-gray-900 bg-gray-50 px-2 py-0.5 rounded border border-gray-200">
+                          {assessCustomerTelemetry(cust).hasBillingData || item.revenueAtRisk > 0
+                            ? `${formatCurrency(item.revenueAtRisk)} MRR`
+                            : 'MRR not connected'}
+                        </span>
+                      </div>
                     </div>
 
                     <p className="text-xs text-gray-600 leading-relaxed">
                       {item.whyAtRisk}
                     </p>
 
-                    <div className="flex items-center gap-2 text-xs">
-                      <span className="font-semibold text-gray-500">Action:</span>
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-semibold text-gray-500">Next Action:</span>
                       <span className="font-bold text-blue-900 bg-blue-50 px-2 py-0.5 rounded border border-blue-200 text-[11px]">
-                        {item.recommendedAction}
+                        {item.recommendedNextAction || item.recommendedAction}
+                      </span>
+                      <span className="text-[10px] text-gray-500 ml-auto">
+                        Risk {item.riskScore}/100 ({item.riskCategory || 'At Risk'})
                       </span>
                     </div>
                   </div>
@@ -286,9 +302,11 @@ export const AiEmployeeView: React.FC<AiEmployeeViewProps> = ({
                       <div className="flex items-center justify-between text-[11px] text-gray-500">
                         <span className="font-bold text-emerald-800 flex items-center gap-1">
                           <MessageSquare className="w-3 h-3 text-emerald-600" />
-                          WhatsApp Draft:
+                          WhatsApp Draft ({item.analysisOrigin === 'gemini_ai' ? 'Gemini AI' : 'Template'}):
                         </span>
-                        <span className="font-medium text-emerald-700">Ready</span>
+                        <span className="font-medium text-emerald-700 capitalize">
+                          {item.whatsappDraftStatus || item.messageStatus || 'ready'}
+                        </span>
                       </div>
                       <p className="text-gray-800 text-[11px] italic line-clamp-2">
                         "{item.whatsappDraft}"
@@ -300,7 +318,7 @@ export const AiEmployeeView: React.FC<AiEmployeeViewProps> = ({
                         onClick={() => onNavigate('messages')}
                         className="px-3 py-1.5 bg-blue-900 hover:bg-blue-800 text-white rounded-lg text-xs font-bold transition-colors flex items-center gap-1 shadow-2xs cursor-pointer"
                       >
-                        <span>Review & Approve</span>
+                        <span>Review &amp; Approve</span>
                         <ArrowRight className="w-3 h-3" />
                       </button>
                     </div>

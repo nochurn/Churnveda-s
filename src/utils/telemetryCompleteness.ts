@@ -1,4 +1,5 @@
 import { Customer } from '../types';
+import { isUsableTelemetryNumber, toNullableFiniteNumber } from './telemetryProvenance';
 
 export interface CustomerTelemetryCompleteness {
   completenessPercent: number;
@@ -22,22 +23,24 @@ export interface PortfolioTelemetrySummary {
 }
 
 /**
- * Evaluates which real telemetry signals exist for a customer without
- * confusing missing telemetry with low churn risk.
+ * Evaluates which real, current telemetry signals exist for a customer without
+ * confusing missing, unavailable, or stale telemetry with low churn risk.
  */
 export function assessCustomerTelemetry(customer: Partial<Customer>): CustomerTelemetryCompleteness {
   const missing: string[] = [];
   const available: string[] = [];
 
-  const hasMrr = typeof customer.mrr === 'number' && Number.isFinite(customer.mrr) && customer.mrr > 0;
+  const mrrNum = toNullableFiniteNumber(customer.mrr);
+  const hasMrr = mrrNum !== null && mrrNum > 0;
   const hasPaymentHist = Array.isArray(customer.paymentHistory) && customer.paymentHistory.length > 0;
+  const paymentRaw = String(customer.payment_status || customer.paymentStatus || '').trim();
   const hasExplicitBilling =
     hasMrr ||
     hasPaymentHist ||
-    Boolean(customer.payment_status) ||
-    customer.paymentStatus === 'Failed' ||
-    customer.paymentStatus === 'Retried' ||
-    customer.paymentStatus === 'Disputed';
+    (customer.payment_status !== undefined && paymentRaw.length > 0) ||
+    paymentRaw === 'Failed' ||
+    paymentRaw === 'Retried' ||
+    paymentRaw === 'Disputed';
 
   if (hasExplicitBilling) {
     available.push('Billing & MRR');
@@ -45,18 +48,26 @@ export function assessCustomerTelemetry(customer: Partial<Customer>): CustomerTe
     missing.push('Billing / MRR');
   }
 
+  const loginProv = customer.telemetryProvenance?.lastLoginDays;
+  const hasMeasuredLoginProv = Boolean(
+    loginProv && loginProv.basis !== 'unavailable' && loginProv.source !== 'stripe' && isUsableTelemetryNumber(customer, 'lastLoginDays', customer.lastLoginDays)
+  );
   const hasLoginSignal =
     Boolean(customer.last_login_date || customer.lastLoginDate || customer.last_activity_date) ||
-    typeof customer.last_login_days_ago === 'number' ||
+    (toNullableFiniteNumber(customer.last_login_days_ago) !== null && isUsableTelemetryNumber(customer, 'lastLoginDays', customer.last_login_days_ago)) ||
     (Array.isArray(customer.loginHistory) && customer.loginHistory.length > 0) ||
     Boolean(customer.isDemo || customer.is_demo_data) ||
     Boolean(customer.analyticsSummary) ||
-    (typeof customer.lastLoginDays === 'number' && customer.lastLoginDays > 0 && customer.usageTrendPercentage !== undefined);
+    hasMeasuredLoginProv ||
+    (isUsableTelemetryNumber(customer, 'lastLoginDays', customer.lastLoginDays) &&
+      customer.lastLoginDays > 0 &&
+      isUsableTelemetryNumber(customer, 'usageTrendPercentage', customer.usageTrendPercentage));
 
   const hasUsageTrend =
-    (typeof customer.usageTrendPercentage === 'number' &&
-      Number.isFinite(customer.usageTrendPercentage) &&
-      (customer.usageTrendPercentage !== 0 || typeof customer.usage_score_percent === 'number')) ||
+    (isUsableTelemetryNumber(customer, 'usageTrendPercentage', customer.usageTrendPercentage) &&
+      (customer.usageTrendPercentage !== 0 ||
+        toNullableFiniteNumber(customer.usage_score_percent) !== null ||
+        Boolean(customer.telemetryProvenance?.usageTrendPercentage && customer.telemetryProvenance.usageTrendPercentage.source !== 'stripe'))) ||
     Boolean(customer.analyticsSummary);
 
   const hasUsageTelemetry = hasLoginSignal || hasUsageTrend;
@@ -66,13 +77,18 @@ export function assessCustomerTelemetry(customer: Partial<Customer>): CustomerTe
     missing.push('Product Login / Usage Activity');
   }
 
+  const supportProv = customer.telemetryProvenance?.openTicketsCount;
+  const hasMeasuredSupportProv = Boolean(
+    supportProv && supportProv.basis !== 'unavailable' && supportProv.source !== 'stripe' && isUsableTelemetryNumber(customer, 'openTicketsCount', customer.openTicketsCount)
+  );
   const hasSupportTelemetry =
     (Array.isArray(customer.supportTickets) && customer.supportTickets.length > 0) ||
-    typeof customer.open_support_tickets === 'number' ||
-    typeof customer.tickets30Days === 'number' ||
-    typeof customer.support_tickets === 'number' ||
+    (toNullableFiniteNumber(customer.open_support_tickets) !== null && isUsableTelemetryNumber(customer, 'openTicketsCount', customer.open_support_tickets)) ||
+    toNullableFiniteNumber(customer.tickets30Days) !== null ||
+    toNullableFiniteNumber(customer.support_tickets) !== null ||
     Boolean(customer.isDemo || customer.is_demo_data) ||
-    (typeof customer.openTicketsCount === 'number' && customer.openTicketsCount > 0);
+    hasMeasuredSupportProv ||
+    (isUsableTelemetryNumber(customer, 'openTicketsCount', customer.openTicketsCount) && customer.openTicketsCount > 0);
 
   if (hasSupportTelemetry) {
     available.push('Support Tickets');
@@ -80,9 +96,15 @@ export function assessCustomerTelemetry(customer: Partial<Customer>): CustomerTe
     missing.push('Support / Ticket History');
   }
 
+  const emailProv = customer.telemetryProvenance?.emailOpenRate;
+  const hasEmailRateSignal =
+    isUsableTelemetryNumber(customer, 'emailOpenRate', customer.emailOpenRate) &&
+    (Boolean(customer.isDemo || customer.is_demo_data) ||
+      Boolean(emailProv && emailProv.source !== 'stripe' && emailProv.basis !== 'unavailable') ||
+      customer.emailOpenRate !== 40);
+
   const hasEngagementTelemetry =
-    typeof customer.npsScore === 'number' ||
-    typeof customer.emailOpenRate === 'number' && (Boolean(customer.isDemo || customer.is_demo_data) || customer.emailOpenRate !== 40);
+    isUsableTelemetryNumber(customer, 'npsScore', customer.npsScore) || hasEmailRateSignal;
 
   if (hasEngagementTelemetry) {
     available.push('Email / NPS Engagement');

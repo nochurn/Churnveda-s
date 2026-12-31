@@ -12,7 +12,7 @@ import {
   DollarSign,
   CreditCard
 } from 'lucide-react';
-import { Customer, UserProfile } from '../types';
+import { Customer, UserProfile, WeeklyAttentionBrief } from '../types';
 import { formatCurrency, formatNumber } from '../utils/formatters';
 import { CustomerTableView } from './CustomerTableView';
 import { TrialVerificationModal } from './TrialVerificationModal';
@@ -24,8 +24,10 @@ import {
   getROIInsights,
   getRiskDistribution
 } from '../utils/customerSelectors';
-import { CHURN_RISK_THRESHOLDS, isAtRiskScore, isCriticalRiskScore } from '../config/riskThresholds';
+import { CHURN_RISK_THRESHOLDS, isAtRiskScore, isCriticalRiskScore, isInsufficientDataCustomer } from '../config/riskThresholds';
 import { getPlanPricing } from '../config/pricing';
+import { assessUrgency } from '../utils/weeklyAttentionEngine';
+import { selectDashboardUrgentAccount } from '../utils/weeklyBriefViewHelpers';
 
 interface DashboardViewProps {
   customers: Customer[];
@@ -59,6 +61,7 @@ interface DashboardViewProps {
   onClearDemoData?: () => Promise<number> | void;
   onUndoDelete?: () => Promise<boolean> | void;
   lastDeletedBatch?: { id: string; customers: Customer[]; timestamp: string } | null;
+  weeklyBrief?: WeeklyAttentionBrief | null;
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
@@ -87,7 +90,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onDeleteCustomers,
   onClearDemoData,
   onUndoDelete,
-  lastDeletedBatch
+  lastDeletedBatch,
+  weeklyBrief
 }) => {
   const currentTier = (currentUser?.plan?.toLowerCase() || currentUser?.selectedPlan || 'growth') as 'starter' | 'growth' | 'pro';
   const currentCycle = (currentUser?.billingCycle || 'monthly') as 'monthly' | 'annual';
@@ -119,8 +123,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   // ROI projection from live model
   const projectedRoi = getROIInsights(allCustomers, { monthlyCost: subscriptionCost });
 
-  // Urgent top customer
-  const topCritical = criticalCustomers[0] || allCustomers[0];
+  const scoredCustomers = allCustomers.filter((c) => !isInsufficientDataCustomer(c));
+  const insufficientDataCustomers = allCustomers.filter((c) => isInsufficientDataCustomer(c));
+
+  // Urgent top customer strictly from authoritative Weekly Attention Engine ranking (hidden when 0 qualify)
+  const topCritical = selectDashboardUrgentAccount(allCustomers, weeklyBrief, currentUser?.workspaceId || null);
 
   const [verificationModalOpen, setVerificationModalOpen] = useState(false);
 
@@ -325,11 +332,33 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               Average Churn Score
             </span>
             <div className="text-2xl font-extrabold text-blue-900 mt-1 flex items-baseline gap-1.5">
-              <span>{avgChurnScore}</span>
-              <span className="text-xs font-semibold text-gray-700">/ 100</span>
+              {scoredCustomers.length === 0 && insufficientDataCustomers.length > 0 ? (
+                <span className="text-base text-slate-600 font-bold">Insufficient Data</span>
+              ) : (
+                <>
+                  <span>{avgChurnScore}</span>
+                  <span className="text-xs font-semibold text-gray-700">/ 100</span>
+                </>
+              )}
             </div>
             <div className="text-xs text-blue-800 mt-1 font-medium">
-              Portfolio Health: <strong>{avgChurnScore < CHURN_RISK_THRESHOLDS.MEDIUM_MIN ? 'Healthy' : avgChurnScore < CHURN_RISK_THRESHOLDS.AT_RISK_MIN ? 'Moderate' : 'High Alert'}</strong>
+              {scoredCustomers.length === 0 && insufficientDataCustomers.length > 0 ? (
+                <span className="text-slate-600">{insufficientDataCustomers.length} awaiting telemetry</span>
+              ) : (
+                <>
+                  Portfolio Health:{' '}
+                  <strong>
+                    {avgChurnScore < CHURN_RISK_THRESHOLDS.MEDIUM_MIN
+                      ? 'Healthy'
+                      : avgChurnScore < CHURN_RISK_THRESHOLDS.AT_RISK_MIN
+                      ? 'Moderate'
+                      : 'High Alert'}
+                  </strong>
+                  {insufficientDataCustomers.length > 0 && (
+                    <span className="text-slate-500"> · {insufficientDataCustomers.length} insufficient data</span>
+                  )}
+                </>
+              )}
             </div>
           </div>
           <div className="w-10 h-10 rounded-lg bg-blue-50 text-blue-900 flex items-center justify-center">
@@ -414,23 +443,27 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       </div>
 
-      {/* Critical Highlight Banner (e.g. top critical customer) */}
-      {topCritical && (
+      {/* Critical / High-Risk Highlight Banner */}
+      {topCritical && (() => {
+        const urgentInfo = assessUrgency(topCritical);
+        return (
         <div className="bg-red-50/90 border border-red-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
           <div className="flex items-start gap-3">
             <div className="w-9 h-9 rounded-lg bg-red-600 text-white flex items-center justify-center shrink-0 mt-0.5 font-bold text-xs">
               <ShieldAlert className="w-5 h-5" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <span className="font-bold text-sm text-red-950">Urgent Intervention Required: {topCritical.company_name || topCritical.name}</span>
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-bold text-sm text-red-950">
+                  {urgentInfo.label} ({urgentInfo.actionWindow}): {topCritical.company_name || topCritical.name}
+                </span>
                 <span className="text-[11px] font-bold bg-red-600 text-white px-2 py-0.2 rounded-full font-mono tabular-nums">
-                  Score {topCritical.risk_score ?? topCritical.riskScore}
+                  Risk {topCritical.risk_score ?? topCritical.riskScore}
                 </span>
                 <span className="text-xs font-semibold text-red-900 font-mono tabular-nums">{formatCurrency(topCritical.mrr)} MRR</span>
               </div>
               <p className="text-xs text-red-800 mt-0.5">
-                {topCritical.topFactors?.[0]?.factor || topCritical.risk_reason || 'Inactivity or risk indicators flagged.'} Heuristic risk index: <strong>{topCritical.risk_score ?? topCritical.riskScore}/100</strong>{topCritical.riskConfidence ? ` (${topCritical.riskConfidence} confidence)` : ''}.
+                {topCritical.topFactors?.[0]?.factor || topCritical.risk_reason || urgentInfo.primaryReason}. Risk index: <strong>{topCritical.risk_score ?? topCritical.riskScore}/100</strong>{topCritical.riskConfidence ? ` (${topCritical.riskConfidence} confidence)` : ''}.
               </p>
             </div>
           </div>
@@ -439,10 +472,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             onClick={() => onSelectCustomer(topCritical)}
             className="px-3.5 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-xs font-bold shrink-0 transition-colors shadow-xs cursor-pointer"
           >
-            Review Playbook & Send Script →
+            Review Playbook &amp; Send Script →
           </button>
         </div>
-      )}
+        );
+      })()}
 
       {/* Full Customer Retention Pipeline Table */}
       <CustomerTableView

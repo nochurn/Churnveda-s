@@ -26,7 +26,8 @@ import {
   isCriticalRiskScore,
   isHighRiskScore,
   isMediumRiskScore,
-  isLowRiskScore
+  isLowRiskScore,
+  isInsufficientDataCustomer
 } from '../config/riskThresholds';
 import { summarizePortfolioTelemetry } from '../utils/telemetryCompleteness';
 
@@ -43,21 +44,25 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ customers, onNavig
   const paymentDist = getPaymentStatusDistribution(customers);
   const telemetrySummary = summarizePortfolioTelemetry(customers);
 
-  // Exact 4 canonical cohorts from live customer dataset
-  const critical = customers.filter(c => isCriticalRiskScore(c.risk_score ?? c.riskScore));
-  const high = customers.filter(c => isHighRiskScore(c.risk_score ?? c.riskScore));
-  const medium = customers.filter(c => isMediumRiskScore(c.risk_score ?? c.riskScore));
-  const low = customers.filter(c => isLowRiskScore(c.risk_score ?? c.riskScore));
+  // Exact canonical cohorts from live customer dataset (Insufficient Data strictly separated from Low Risk)
+  const insufficient = customers.filter(c => isInsufficientDataCustomer(c));
+  const scored = customers.filter(c => !isInsufficientDataCustomer(c));
+  const critical = scored.filter(c => isCriticalRiskScore(c.risk_score ?? c.riskScore));
+  const high = scored.filter(c => isHighRiskScore(c.risk_score ?? c.riskScore));
+  const medium = scored.filter(c => isMediumRiskScore(c.risk_score ?? c.riskScore));
+  const low = scored.filter(c => isLowRiskScore(c.risk_score ?? c.riskScore));
 
   const criticalMrr = Math.round(critical.reduce((sum, c) => sum + (c.mrr || 0), 0));
   const highMrr = Math.round(high.reduce((sum, c) => sum + (c.mrr || 0), 0));
   const mediumMrr = Math.round(medium.reduce((sum, c) => sum + (c.mrr || 0), 0));
   const lowMrr = Math.round(low.reduce((sum, c) => sum + (c.mrr || 0), 0));
+  const insufficientMrr = Math.round(insufficient.reduce((sum, c) => sum + (c.mrr || 0), 0));
 
   const criticalPct = totalMrr > 0 ? Math.round((criticalMrr / totalMrr) * 100) : 0;
   const highPct = totalMrr > 0 ? Math.round((highMrr / totalMrr) * 100) : 0;
   const mediumPct = totalMrr > 0 ? Math.round((mediumMrr / totalMrr) * 100) : 0;
-  const lowPct = totalMrr > 0 ? Math.max(0, 100 - (criticalPct + highPct + mediumPct)) : 0;
+  const insufficientPct = totalMrr > 0 ? Math.round((insufficientMrr / totalMrr) * 100) : 0;
+  const lowPct = totalMrr > 0 ? Math.max(0, 100 - (criticalPct + highPct + mediumPct + insufficientPct)) : 0;
 
   // Top churn factors calculation across all live accounts
   const factorMap: Record<string, { count: number; points: number }> = {};
@@ -264,6 +269,15 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ customers, onNavig
               {lowPct}%
             </div>
           )}
+          {insufficientPct > 0 && (
+            <div
+              style={{ width: `${insufficientPct}%` }}
+              className="bg-slate-300 hover:opacity-90 transition-opacity flex items-center justify-center text-[10px] font-bold text-slate-800 font-mono tabular-nums"
+              title={`Insufficient Data: ${formatCurrency(insufficientMrr)} (${insufficientPct}%)`}
+            >
+              {insufficientPct}%
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-4 text-xs pt-1">
@@ -282,6 +296,12 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ customers, onNavig
           <div className="flex items-center gap-1.5">
             <span className="w-3 h-3 rounded-full bg-emerald-500 shrink-0"></span>
             <span className="text-gray-700">Low ({formatCurrency(lowMrr)})</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <span className="w-3 h-3 rounded-full bg-slate-300 shrink-0"></span>
+            <span className="text-gray-700">
+              Insufficient Data ({insufficient.length} · {formatCurrency(insufficientMrr)})
+            </span>
           </div>
         </div>
       </div>

@@ -2,6 +2,20 @@ import { CENTRAL_PRICING } from './config/pricing';
 
 export type RiskCategory = 'Low' | 'Medium' | 'High' | 'Critical' | 'Healthy' | 'Watch' | 'High Risk' | 'Insufficient Data';
 
+export type UrgencyLevel = 'immediate' | 'this_week' | 'soon' | 'watch';
+
+export type AnalysisOrigin = 'gemini_ai' | 'deterministic_rules' | 'insufficient_data';
+
+export interface UrgencyAssessment {
+  level: UrgencyLevel;
+  label: 'Immediate' | 'This Week' | 'Soon' | 'Watch';
+  actionWindow: 'Act today' | 'Within 7 days' | 'Within 14 days' | 'Monitor';
+  rank: number; // 4 = Immediate, 3 = This Week, 2 = Soon, 1 = Watch
+  primaryReason: string;
+  reasons: string[];
+  acuteTriggers: string[];
+}
+
 export interface RiskFactor {
   factor: string;
   points: number;
@@ -64,11 +78,11 @@ export interface Customer {
   mrr: number;
   ltv: number;
   customerSince: string;
-  lastLoginDays: number;
-  openTicketsCount: number;
+  lastLoginDays: number | null;
+  openTicketsCount: number | null;
   paymentStatus: 'Current' | 'Retried' | 'Failed' | 'Disputed';
-  usageTrendPercentage: number; // e.g. -65 means down 65%, +20 means up 20%
-  emailOpenRate: number; // e.g. 12%
+  usageTrendPercentage: number | null; // e.g. -65 means down 65%, +20 means up 20%, null if unavailable
+  emailOpenRate: number | null; // e.g. 12%, null if unavailable
   
   // Gemini AI Analysis
   riskScore: number; // 0-100
@@ -111,10 +125,19 @@ export interface Customer {
   clickRate30Days?: number;
   npsScore?: number;
   scoringSource?: 'gemini-3.1-flash-lite' | 'gemini-3.8-flash' | 'rule-based-fallback' | 'analytics-enhanced' | 'insufficient-data';
+  analysisOrigin?: AnalysisOrigin;
   previousRiskScore?: number;
   riskScoreDelta?: number;
   riskConfidence?: 'High' | 'Medium' | 'Low' | 'Insufficient Data';
   riskDataSource?: string;
+  urgencyLevel?: UrgencyLevel;
+  urgencyLabel?: UrgencyAssessment['label'];
+  actionWindow?: UrgencyAssessment['actionWindow'];
+  urgencyReason?: string;
+  evidencePoints?: string[];
+  missingSignals?: string[];
+  behavioralBaselineContext?: string;
+  telemetryCompletenessPercent?: number;
   analyticsSummary?: {
     providerId: string;
     totalEventsCurrent: number;
@@ -164,25 +187,36 @@ export interface Customer {
   owner?: string;
   adminName?: string;
   companyCity?: string;
-  renewalDaysLeft?: number;
+  renewalDaysLeft?: number | null;
   activeSeats?: number;
   totalSeats?: number;
   isDemo?: boolean;
+  subscriptionStatus?: 'active' | 'trialing' | 'past_due' | 'unpaid' | 'canceled' | 'incomplete' | 'incomplete_expired' | 'paused' | string;
+  lastSyncedAt?: string;
+  telemetryProvenance?: Partial<Record<
+    'mrr' | 'paymentStatus' | 'renewalDaysLeft' | 'lastLoginDays' | 'usageTrendPercentage' | 'openTicketsCount' | 'emailOpenRate' | 'npsScore',
+    {
+      source: 'stripe' | 'firestore' | 'product_analytics' | 'support_integration' | 'manual' | 'csv' | 'unknown';
+      basis: 'measured' | 'calculated' | 'manual' | 'unavailable';
+      updatedAt: string | null;
+      provider?: string;
+    }
+  >>;
 }
 
 export interface HealthPillars {
-  productScore: number;      // 0-100 (35% weight)
-  billingScore: number;      // 0-100 (25% weight)
-  supportScore: number;      // 0-100 (15% weight)
-  relationshipScore: number; // 0-100 (15% weight)
-  engagementScore: number;   // 0-100 (10% weight)
+  productScore: number | null;      // 0-100 (35% weight) or null if telemetry missing
+  billingScore: number | null;      // 0-100 (25% weight) or null if telemetry missing
+  supportScore: number | null;      // 0-100 (15% weight) or null if telemetry missing
+  relationshipScore: number | null; // 0-100 (15% weight) or null if telemetry missing
+  engagementScore: number | null;   // 0-100 (10% weight) or null if telemetry missing
   rootCauseDiagnosis: string;
-  seatUtilizationRate?: number;
-  activeSeats?: number;
-  totalSeats?: number;
-  renewalDaysLeft?: number;
+  seatUtilizationRate?: number | null;
+  activeSeats?: number | null;
+  totalSeats?: number | null;
+  renewalDaysLeft?: number | null;
   unresolvedBugDays?: number;
-  championLastActiveDays?: number;
+  championLastActiveDays?: number | null;
 }
 
 export type ActionStatus = 'pending' | 'contacted' | 'followed_up' | 'recovered' | 'churned' | 'false_alert';
@@ -572,10 +606,52 @@ export interface AiEmployeeSettings {
   ownerNotificationEmail?: string;
 }
 
-export type MessageStatus = 'ready' | 'approved' | 'queued' | 'sending' | 'copied' | 'sent' | 'failed' | 'rejected';
+export type MessageStatus =
+  | 'ready'
+  | 'approved'
+  | 'queued'
+  | 'sending'
+  | 'delivery_unknown'
+  | 'copied'
+  | 'sent'
+  | 'failed'
+  | 'rejected';
+
+export type OutboundAttemptOutcome =
+  | 'sent'
+  | 'failed'
+  | 'requeued'
+  | 'interrupted_unknown'
+  | 'ambiguous_unknown'
+  | 'gmail_confirmed'
+  | 'gmail_uncertain'
+  | 'gmail_failed'
+  | 'reconciled_sent'
+  | 'reconciled_not_sent'
+  | 'webhook_status';
+
+export interface OutboundSendAttempt {
+  id: string;
+  workspaceId: string;
+  messageId: string;
+  attemptNumber: number;
+  workerId?: string;
+  channel: 'whatsapp' | 'email';
+  provider: string;
+  outcome: OutboundAttemptOutcome;
+  providerMessageId?: string;
+  error?: string;
+  startedAt: string;
+  completedAt?: string;
+  reconciledByUserId?: string;
+  reconciledByEmail?: string;
+  reconciledAt?: string;
+  reconciliationNote?: string;
+}
 
 export interface RetentionMessage {
   id: string;
+  workspaceId?: string;
   customerId: string;
   customerName: string;
   companyName?: string;
@@ -584,39 +660,98 @@ export interface RetentionMessage {
   channel: 'whatsapp' | 'email';
   subject?: string; // For Email
   content: string;
+  generatedSubject?: string;
+  generatedContent?: string;
+  contentSource?: 'generated' | 'user_edited';
+  isUserEdited?: boolean;
+  editedAt?: string;
+  editedBy?: string;
+  purpose?: string;
+  lifecycleKey?: string;
   reason: string;
   status: MessageStatus;
   createdAt: string;
+  updatedAt?: string;
   approvedAt?: string;
   approvedBy?: string; // Logs authorized approver (Requirement 17)
+  revokedAt?: string;
+  revokedBy?: string;
+  rejectedAt?: string;
+  rejectedBy?: string;
   recipientConsentVerified?: boolean; // Verifies opt-in before send
   queuedAt?: string;
   copiedAt?: string;
   sentAt?: string;
   failedAt?: string;
+  lastAttemptAt?: string;
+  reconciledAt?: string;
+  reconciledBy?: string;
+  reconciliationNote?: string;
   providerMessageId?: string;
   sentVia?: 'resend' | 'whatsapp' | 'gmail';
-  deliveryStatus?: 'queued' | 'delivered' | 'read' | 'failed' | 'not_connected';
+  deliveryStatus?: 'queued' | 'accepted' | 'delivered' | 'read' | 'failed' | 'unknown' | 'not_connected';
   failureReason?: string;
   mrrProtected?: number;
   attempts?: number;
+  attemptHistory?: OutboundSendAttempt[];
   idempotencyKey?: string;
 }
 
 export interface Top5CustomerPriority {
   customer: Customer;
+  rank?: number;
   priorityScore: number; // 0-100
   riskScore: number;
   riskLevel?: string;
+  riskCategory?: RiskCategory;
+  urgencyLevel?: UrgencyLevel;
+  urgencyLabel?: UrgencyAssessment['label'];
+  actionWindow?: UrgencyAssessment['actionWindow'];
+  urgencyReason?: string;
   revenueAtRisk: number;
+  supportingMrrLabel?: string;
   whyAtRisk: string;
+  evidencePoints?: string[];
+  missingSignals?: string[];
+  behavioralBaselineContext?: string;
   recommendedAction: AiRetentionActionType;
+  recommendedNextAction?: string;
+  confidence?: 'High' | 'Medium' | 'Low' | 'Insufficient Data';
+  completenessPercent?: number;
+  analysisOrigin?: AnalysisOrigin;
+  analysisOriginLabel?: string;
+  acuteOverride?: boolean;
+  whatsappMessageId?: string;
   whatsappDraft: string;
-  whatsappDraftStatus?: 'ready' | 'approved' | 'queued' | 'sending' | 'copied' | 'sent' | 'failed';
+  whatsappDraftStatus?: MessageStatus;
+  whatsappContentSource?: 'generated' | 'user_edited';
+  emailMessageId?: string;
   emailSubject: string;
   emailDraft: string;
-  emailDraftStatus?: 'ready' | 'approved' | 'queued' | 'sending' | 'copied' | 'sent' | 'failed';
-  messageStatus: 'ready' | 'approved' | 'queued' | 'sending' | 'copied' | 'sent' | 'failed';
+  emailDraftStatus?: MessageStatus;
+  emailContentSource?: 'generated' | 'user_edited';
+  messageStatus: MessageStatus;
+}
+
+export interface WeeklyAttentionBrief {
+  id: string;
+  workspaceId: string;
+  periodType: 'weekly';
+  title: string;
+  subtitle: string;
+  generatedAt: string;
+  updatedAt: string;
+  evaluatedCount: number;
+  qualifyingCount: number;
+  excludedCounts: {
+    saved: number;
+    churned: number;
+    insufficientData: number;
+    healthyLowRisk: number;
+  };
+  revenueAtRiskTotal: number;
+  insufficientDataNotice?: string;
+  top5: Top5CustomerPriority[];
 }
 
 export interface OutboundChannelStatus {

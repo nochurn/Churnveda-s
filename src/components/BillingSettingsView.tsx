@@ -411,7 +411,7 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
   const openCashfreeDialog = (targetPlan: string = normTier, targetBillingCycle: 'monthly' | 'annual' = billingCycle) => {
     if (!cashfreeStatus?.configured) {
       onShowToast(
-        'Cashfree checkout is ready. Add CASHFREE_APP_ID and CASHFREE_SECRET_KEY in Secrets to enable live payments.',
+        'Online checkout is temporarily unavailable. Please try again shortly.',
         'info'
       );
       return;
@@ -738,7 +738,7 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
                 ? `Token: ${subscriptionDetails?.autopay?.tokenId || subscriptionDetails?.autopay?.mandateId || 'Verified'}`
                 : cashfreeStatus?.configured
                 ? `Cashfree ${cashfreeStatus.mode === 'production' ? 'Live' : 'Sandbox'} ready for checkout`
-                : 'Awaiting Cashfree credentials'}
+                : 'Online checkout temporarily unavailable'}
             </p>
           </div>
         </div>
@@ -818,14 +818,14 @@ export const BillingSettingsView: React.FC<BillingSettingsViewProps> = ({
               type="button"
               id="billing-cashfree-btn"
               onClick={() => openCashfreeDialog(normTier, billingCycle)}
-              disabled={isProcessing}
-              className="px-4 py-2.5 bg-gradient-to-r from-blue-700 to-indigo-800 hover:from-blue-800 hover:to-indigo-900 disabled:opacity-60 text-white rounded-xl text-xs font-bold shadow-xs transition-all cursor-pointer flex items-center gap-2 border border-blue-900"
+              disabled={isProcessing || !cashfreeStatus?.configured}
+              className="px-4 py-2.5 bg-gradient-to-r from-blue-700 to-indigo-800 hover:from-blue-800 hover:to-indigo-900 disabled:opacity-60 disabled:cursor-not-allowed text-white rounded-xl text-xs font-bold shadow-xs transition-all cursor-pointer flex items-center gap-2 border border-blue-900"
             >
               <CreditCard className="w-4 h-4 text-cyan-300" />
               <span>
                 {cashfreeStatus?.configured
                   ? `Pay with Cashfree (${cashfreeStatus.mode === 'production' ? 'Live' : 'Sandbox'})`
-                  : 'Pay with Cashfree (Awaiting Keys)'}
+                  : 'Checkout Temporarily Unavailable'}
               </span>
             </button>
           </div>

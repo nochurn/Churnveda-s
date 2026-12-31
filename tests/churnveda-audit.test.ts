@@ -863,9 +863,9 @@ describe('Churnveda End-to-End QA, Security, Billing & Feature Audit Suite', () 
 
     const sample = [
       { id: 'c1', name: 'C1', email: 'c1@test.io', mrr: 100, riskScore: 30, risk_score: 30, riskCategory: 'Low', status: 'active' },
-      { id: 'c2', name: 'C2', email: 'c2@test.io', mrr: 200, riskScore: 60, risk_score: 60, riskCategory: 'Medium', status: 'active' },
-      { id: 'c3', name: 'C3', email: 'c3@test.io', mrr: 300, riskScore: 61, risk_score: 61, riskCategory: 'High', status: 'active' },
-      { id: 'c4', name: 'C4', email: 'c4@test.io', mrr: 400, riskScore: 86, risk_score: 86, riskCategory: 'Critical', status: 'active' }
+      { id: 'c2', name: 'C2', email: 'c2@test.io', mrr: 200, riskScore: 60, risk_score: 60, riskCategory: 'Medium', lastLoginDays: 12, openTicketsCount: 1, paymentStatus: 'Current', status: 'active' },
+      { id: 'c3', name: 'C3', email: 'c3@test.io', mrr: 300, riskScore: 61, risk_score: 61, riskCategory: 'High', lastLoginDays: 15, openTicketsCount: 2, paymentStatus: 'Current', status: 'active' },
+      { id: 'c4', name: 'C4', email: 'c4@test.io', mrr: 400, riskScore: 86, risk_score: 86, riskCategory: 'Critical', lastLoginDays: 25, openTicketsCount: 3, paymentStatus: 'Failed', status: 'active' }
     ] as any[];
 
     assert.equal(getLowRiskCustomers(sample).length, 1);

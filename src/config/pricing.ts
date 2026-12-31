@@ -269,8 +269,8 @@ export const EDITION_PLAN_LIMITS: Record<PlanEdition, Record<'starter' | 'growth
       teamMembers: 5,
       workspaces: 3,
       customIntegrations: 2,
-      apiAccess: true,
-      webhooks: true,
+      apiAccess: false,
+      webhooks: false,
       advancedAutomation: true,
       customRiskRules: 'limited',
       prioritySupport: true,
@@ -291,8 +291,8 @@ export const EDITION_PLAN_LIMITS: Record<PlanEdition, Record<'starter' | 'growth
       teamMembers: 20,
       workspaces: 10,
       customIntegrations: 10,
-      apiAccess: true,
-      webhooks: true,
+      apiAccess: false,
+      webhooks: false,
       advancedAutomation: true,
       customRiskRules: 'full',
       prioritySupport: true,
@@ -315,8 +315,8 @@ export const EDITION_PLAN_LIMITS: Record<PlanEdition, Record<'starter' | 'growth
       teamMembers: 2,
       workspaces: 1,
       customIntegrations: 1,
-      apiAccess: true,
-      webhooks: true,
+      apiAccess: false,
+      webhooks: false,
       advancedAutomation: true,
       customRiskRules: 'limited',
       prioritySupport: true,
@@ -337,8 +337,8 @@ export const EDITION_PLAN_LIMITS: Record<PlanEdition, Record<'starter' | 'growth
       teamMembers: 10,
       workspaces: 5,
       customIntegrations: 5,
-      apiAccess: true,
-      webhooks: true,
+      apiAccess: false,
+      webhooks: false,
       advancedAutomation: true,
       customRiskRules: 'full',
       prioritySupport: true,
@@ -359,8 +359,8 @@ export const EDITION_PLAN_LIMITS: Record<PlanEdition, Record<'starter' | 'growth
       teamMembers: 50,
       workspaces: 25,
       customIntegrations: 25,
-      apiAccess: true,
-      webhooks: true,
+      apiAccess: false,
+      webhooks: false,
       advancedAutomation: true,
       customRiskRules: 'full',
       prioritySupport: true,
@@ -420,7 +420,8 @@ export function getEditionPlanFeatures(
   const features = [custStr, scanStr, topStr, msgStr, impStr, histStr, teamStr, intStr];
   if (l.advancedAutomation) features.push('Scheduled Daily Retention Briefs');
   else features.push('Manual AI Retention Briefs');
-  if (l.apiAccess && l.webhooks) features.push('API access & Razorpay webhooks');
+  features.push('CSV/PDF import & data export');
+  if (l.apiAccess && l.webhooks) features.push('Inbound API & webhook ingestion');
   if (l.customRiskRules === 'full') features.push('Full custom churn risk scoring rules');
   else if (l.customRiskRules === 'limited') features.push('Standard churn risk scoring rules');
   if (l.prioritySupport) features.push('Priority support');
@@ -484,9 +485,9 @@ export function getFoundationVsStandardComparison(tier: 'starter' | 'growth' | '
       standard: s.advancedAutomation ? 'Automated daily schedule' : 'Manual scan only'
     },
     {
-      label: 'Webhook & API Access',
-      foundation: f.apiAccess ? 'Included' : 'Not included',
-      standard: s.apiAccess ? 'Included' : 'Not included'
+      label: 'Inbound API & Webhook Ingestion',
+      foundation: f.apiAccess ? 'Included' : 'Not yet available (CSV/PDF & connectors)',
+      standard: s.apiAccess ? 'Included' : 'Not yet available (CSV/PDF & connectors)'
     },
     {
       label: 'Custom Risk Scoring Rules',
@@ -544,7 +545,7 @@ export const EDITION_PRICING: Record<PlanEdition, Record<'starter' | 'growth' | 
       id: 'growth',
       displayName: 'Growth',
       customersIncluded: '1,000 customers',
-      description: 'Founding Member AI Retention Employee with core automations & API.',
+      description: 'Founding Member AI Retention Employee with core automations.',
       isPopular: true,
       features: getEditionPlanFeatures('growth', 'founding'),
       monthly: {

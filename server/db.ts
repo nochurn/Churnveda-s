@@ -54,6 +54,15 @@ export interface DbUser {
   razorpay_plan_id?: string;
   billing_plan_id?: string;
   trial_ends_at?: string;
+  payment_status?: string;
+  autopay_status?: string;
+  subscription_start_date?: string;
+  current_period_end?: string;
+  payment_provider?: string;
+  provider_subscription_id?: string;
+  provider_plan_id?: string;
+  cashfree_subscription_id?: string;
+  cashfree_plan_id?: string;
   created_at: string;
   updated_at: string;
 }
@@ -135,6 +144,24 @@ export interface DbSubscription {
   payment_verification_status: 'pending' | 'verified' | 'failed';
   razorpay_verification_order_id?: string;
   razorpay_verification_payment_id?: string;
+  currency?: string;
+  amount?: number;
+  amount_usd?: number;
+  amount_inr?: number;
+  payment_provider?: string;
+  provider_subscription_id?: string;
+  provider_plan_id?: string;
+  provider_order_id?: string;
+  provider_payment_id?: string;
+  cashfree_subscription_id?: string;
+  cf_subscription_id?: string;
+  cashfree_plan_id?: string;
+  cashfree_order_id?: string;
+  cashfree_payment_id?: string;
+  current_period_end?: string;
+  payment_id?: string;
+  refunded_amount?: number;
+  last_webhook_event_at?: string;
   created_at: string;
   updated_at: string;
 }
@@ -145,13 +172,22 @@ export interface DbSubscriptionPayment {
   user_id?: string;
   subscription_id: string;
   razorpay_payment_id: string;
+  payment_provider?: string;
+  provider_payment_id?: string;
+  provider_order_id?: string;
+  provider_subscription_id?: string;
+  cashfree_payment_id?: string;
+  cashfree_order_id?: string;
+  cashfree_subscription_id?: string;
   currency: string;
   amount_usd: number;
   amount_cents: number;
   converted_inr_amount?: number;
   fee?: number;
   tax?: number;
-  settlement_status: 'pending' | 'settled' | 'failed';
+  settlement_status: 'pending' | 'settled' | 'failed' | 'partially_refunded' | 'refunded';
+  refunded_amount?: number;
+  last_refund_id?: string;
   raw_event?: any;
   created_at: string;
   updated_at: string;
@@ -268,6 +304,118 @@ export interface DbMessageApproval {
   revoked_at?: string | null;
   sent_at?: string | null;
   provider_message_id?: string | null;
+  reconciled_by_user_id?: string | null;
+  reconciled_by_email?: string | null;
+  reconciled_at?: string | null;
+  reconciliation_note?: string | null;
+}
+
+export interface DbRetentionMessage {
+  id: string;
+  workspace_id: string;
+  customer_id: string;
+  customer_name: string;
+  company_name?: string | null;
+  customer_email: string;
+  customer_phone?: string | null;
+  channel: 'whatsapp' | 'email';
+  subject?: string | null;
+  content: string;
+  generated_subject?: string | null;
+  generated_content?: string | null;
+  content_source: 'generated' | 'user_edited';
+  is_user_edited: boolean;
+  edited_by_user_id?: string | null;
+  edited_by_email?: string | null;
+  edited_at?: string | null;
+  purpose?: string | null;
+  lifecycle_key?: string | null;
+  reason: string;
+  status: 'ready' | 'approved' | 'queued' | 'sending' | 'delivery_unknown' | 'copied' | 'sent' | 'failed' | 'rejected';
+  mrr_protected?: number | null;
+  approved_by_user_id?: string | null;
+  approved_by_email?: string | null;
+  approved_at?: string | null;
+  revoked_by_user_id?: string | null;
+  revoked_by_email?: string | null;
+  revoked_at?: string | null;
+  rejected_by_user_id?: string | null;
+  rejected_by_email?: string | null;
+  rejected_at?: string | null;
+  copied_at?: string | null;
+  queued_at?: string | null;
+  sent_at?: string | null;
+  sent_via?: string | null;
+  provider_message_id?: string | null;
+  delivery_status?: string | null;
+  failed_at?: string | null;
+  failure_reason?: string | null;
+  last_attempt_at?: string | null;
+  reconciled_by_user_id?: string | null;
+  reconciled_by_email?: string | null;
+  reconciled_at?: string | null;
+  reconciliation_note?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DbOutboundQueueItem {
+  id: string;
+  workspace_id: string;
+  message_id: string;
+  channel: 'whatsapp' | 'email';
+  customer_id: string;
+  customer_name: string;
+  recipient_phone?: string | null;
+  recipient_email?: string | null;
+  subject?: string | null;
+  content: string;
+  status: 'QUEUED' | 'SENDING' | 'DELIVERY_UNKNOWN' | 'SENT' | 'FAILED';
+  attempts: number;
+  max_attempts: number;
+  idempotency_key: string;
+  claim_token?: string | null;
+  worker_id?: string | null;
+  locked_at?: number | null;
+  lease_expires_at?: number | null;
+  next_attempt_at?: number | null;
+  provider_message_id?: string | null;
+  error?: string | null;
+  queued_at?: string | null;
+  sent_at?: string | null;
+  failed_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DbOutboundSendAttempt {
+  id: string;
+  workspace_id: string;
+  message_id: string;
+  attempt_number: number;
+  worker_id?: string | null;
+  channel: 'whatsapp' | 'email';
+  provider: string;
+  outcome:
+    | 'sent'
+    | 'failed'
+    | 'requeued'
+    | 'interrupted_unknown'
+    | 'ambiguous_unknown'
+    | 'gmail_confirmed'
+    | 'gmail_uncertain'
+    | 'gmail_failed'
+    | 'reconciled_sent'
+    | 'reconciled_not_sent'
+    | 'webhook_status';
+  provider_message_id?: string | null;
+  error?: string | null;
+  started_at: string;
+  completed_at?: string | null;
+  reconciled_by_user_id?: string | null;
+  reconciled_by_email?: string | null;
+  reconciled_at?: string | null;
+  reconciliation_note?: string | null;
 }
 
 export interface DbWorkspaceIntegrationConnection {
@@ -443,7 +591,112 @@ let activeSchemaVersion: string | null = null;
 let lastDatabaseError: string | null = null;
 let initDatabasePromise: Promise<{ isPostgres: boolean; target: string }> | null = null;
 
-export const CURRENT_SCHEMA_VERSION = '2026_12_24_v1_core_and_feedback';
+export const CURRENT_SCHEMA_VERSION = '2026_12_30_v5_telemetry_integrity';
+
+function toNullableInt(val: unknown): number | null {
+  if (val === null || val === undefined || val === '') return null;
+  if (typeof val === 'boolean') return null;
+  const n = typeof val === 'number' ? val : Number(val);
+  return Number.isFinite(n) ? Math.round(n) : null;
+}
+
+/**
+ * Extracts relational telemetry columns for both PostgreSQL and SQLite WITHOUT
+ * converting missing/null/undefined telemetry into 0 or 90, while preserving genuine 0 values.
+ */
+export function extractCustomerTelemetryColumns(customer: Customer): {
+  last_login_days: number | null;
+  usage_drop_percent: number | null;
+  open_tickets_count: number | null;
+  payment_status: string | null;
+  contract_renewal_days: number | null;
+} {
+  const anyCust = customer as any;
+  const lastLoginDays = toNullableInt(
+    customer.lastLoginDays ?? customer.last_login_days_ago ?? anyCust.last_login_days
+  );
+  const usageDropPercent = toNullableInt(
+    customer.usageTrendPercentage ?? anyCust.usageDropPercent ?? anyCust.usage_drop_percent
+  );
+  const openTicketsCount = toNullableInt(
+    customer.openTicketsCount ??
+      customer.open_support_tickets ??
+      anyCust.open_tickets_count ??
+      customer.tickets30Days ??
+      customer.support_tickets
+  );
+  // IMPORTANT: Check renewalDaysLeft first and use nullish coalescing so genuine 0 stays 0 (never 0 || 90).
+  const contractRenewalDays = toNullableInt(
+    customer.renewalDaysLeft ?? anyCust.contractRenewalDays ?? anyCust.contract_renewal_days
+  );
+  const rawPaymentStatus = customer.paymentStatus ?? customer.payment_status ?? null;
+  const paymentStatus =
+    typeof rawPaymentStatus === 'string' && rawPaymentStatus.trim().length > 0
+      ? rawPaymentStatus.trim()
+      : null;
+
+  return {
+    last_login_days: lastLoginDays !== null ? Math.max(0, lastLoginDays) : null,
+    usage_drop_percent: usageDropPercent,
+    open_tickets_count: openTicketsCount !== null ? Math.max(0, openTicketsCount) : null,
+    payment_status: paymentStatus,
+    contract_renewal_days: contractRenewalDays !== null ? Math.max(0, contractRenewalDays) : null
+  };
+}
+
+/**
+ * Normalizes a persisted customer JSON payload alongside optional relational columns,
+ * preserving 0 vs null vs undefined consistently across SQLite and PostgreSQL.
+ */
+export function normalizeCustomerFromDb(
+  rawDataJson: unknown,
+  row?: Record<string, any> | null
+): Customer {
+  const parsed: Record<string, any> =
+    typeof rawDataJson === 'string'
+      ? JSON.parse(rawDataJson)
+      : (rawDataJson && typeof rawDataJson === 'object' ? { ...(rawDataJson as Record<string, any>) } : {});
+
+  const resolveNullable = (...candidates: unknown[]): number | null => {
+    for (const c of candidates) {
+      const n = toNullableInt(c);
+      if (n !== null) return n;
+    }
+    return null;
+  };
+
+  // Preserve explicit null inside data_json; only fall back to relational column if data_json omitted the key entirely.
+  const hasKey = (k: string) => Object.prototype.hasOwnProperty.call(parsed, k);
+
+  const lastLoginDays = hasKey('lastLoginDays')
+    ? toNullableInt(parsed.lastLoginDays)
+    : resolveNullable(parsed.last_login_days_ago, parsed.last_login_days, row?.last_login_days);
+
+  const openTicketsCount = hasKey('openTicketsCount')
+    ? toNullableInt(parsed.openTicketsCount)
+    : resolveNullable(parsed.open_support_tickets, parsed.open_tickets_count, parsed.tickets30Days, parsed.support_tickets, row?.open_tickets_count);
+
+  const usageTrendPercentage = hasKey('usageTrendPercentage')
+    ? toNullableInt(parsed.usageTrendPercentage)
+    : resolveNullable(parsed.usageDropPercent, parsed.usage_drop_percent, row?.usage_drop_percent);
+
+  const emailOpenRate = hasKey('emailOpenRate')
+    ? toNullableInt(parsed.emailOpenRate)
+    : null;
+
+  const renewalDaysLeft = hasKey('renewalDaysLeft')
+    ? toNullableInt(parsed.renewalDaysLeft)
+    : resolveNullable(parsed.contractRenewalDays, parsed.contract_renewal_days, row?.contract_renewal_days);
+
+  return {
+    ...(parsed as Customer),
+    lastLoginDays: lastLoginDays !== null ? Math.max(0, lastLoginDays) : null,
+    openTicketsCount: openTicketsCount !== null ? Math.max(0, openTicketsCount) : null,
+    usageTrendPercentage,
+    emailOpenRate,
+    renewalDaysLeft: renewalDaysLeft !== null ? Math.max(0, renewalDaysLeft) : null
+  };
+}
 const MIGRATION_ADVISORY_LOCK_KEY = 742819305;
 
 export function isDatabaseReady(): boolean {
@@ -823,9 +1076,13 @@ export async function migrateSqliteFileToPostgres(pool: Pool): Promise<{
           ON CONFLICT DO NOTHING`,
           [
             c.id, c.workspace_id, c.customer_id, c.name, c.domain || null, c.plan,
-            Number(c.mrr), c.status, Number(c.risk_score), c.risk_category, Number(c.last_login_days),
-            Number(c.usage_drop_percent), Number(c.open_tickets_count), c.payment_status,
-            Number(c.contract_renewal_days), c.primary_contact_name || null,
+            Number(c.mrr), c.status, Number(c.risk_score), c.risk_category,
+            toNullableInt(c.last_login_days),
+            toNullableInt(c.usage_drop_percent),
+            toNullableInt(c.open_tickets_count),
+            c.payment_status || null,
+            toNullableInt(c.contract_renewal_days),
+            c.primary_contact_name || null,
             c.primary_contact_role || null, c.primary_contact_email || null,
             JSON.stringify(parsedData), c.created_at, c.updated_at
           ]
@@ -1211,11 +1468,11 @@ export async function runPostgresMigrations(
         status TEXT NOT NULL DEFAULT 'active',
         risk_score INTEGER NOT NULL,
         risk_category TEXT NOT NULL,
-        last_login_days INTEGER NOT NULL DEFAULT 0,
-        usage_drop_percent INTEGER NOT NULL DEFAULT 0,
-        open_tickets_count INTEGER NOT NULL DEFAULT 0,
-        payment_status TEXT NOT NULL DEFAULT 'paid',
-        contract_renewal_days INTEGER NOT NULL DEFAULT 90,
+        last_login_days INTEGER,
+        usage_drop_percent INTEGER,
+        open_tickets_count INTEGER,
+        payment_status TEXT,
+        contract_renewal_days INTEGER,
         primary_contact_name TEXT,
         primary_contact_role TEXT,
         primary_contact_email TEXT,
@@ -1409,6 +1666,123 @@ export async function runPostgresMigrations(
       );
       CREATE INDEX IF NOT EXISTS idx_outbound_log_ws_cust ON outbound_messages_log(workspace_id, customer_id, channel, sent_at);
 
+      -- v3: Canonical durable retention messages & durable outbound sending queue (additive)
+      CREATE TABLE IF NOT EXISTS retention_messages (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        customer_id TEXT NOT NULL,
+        customer_name TEXT NOT NULL DEFAULT '',
+        company_name TEXT,
+        customer_email TEXT NOT NULL DEFAULT '',
+        customer_phone TEXT,
+        channel TEXT NOT NULL,
+        subject TEXT,
+        content TEXT NOT NULL DEFAULT '',
+        generated_subject TEXT,
+        generated_content TEXT,
+        content_source TEXT NOT NULL DEFAULT 'generated',
+        is_user_edited BOOLEAN NOT NULL DEFAULT FALSE,
+        edited_by_user_id TEXT,
+        edited_by_email TEXT,
+        edited_at TEXT,
+        purpose TEXT,
+        reason TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'ready',
+        mrr_protected NUMERIC(12, 2),
+        approved_by_user_id TEXT,
+        approved_by_email TEXT,
+        approved_at TEXT,
+        revoked_by_user_id TEXT,
+        revoked_by_email TEXT,
+        revoked_at TEXT,
+        rejected_by_user_id TEXT,
+        rejected_by_email TEXT,
+        rejected_at TEXT,
+        copied_at TEXT,
+        queued_at TEXT,
+        sent_at TEXT,
+        sent_via TEXT,
+        provider_message_id TEXT,
+        delivery_status TEXT,
+        failed_at TEXT,
+        failure_reason TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_retention_messages_ws_cust ON retention_messages(workspace_id, customer_id, channel);
+
+      CREATE TABLE IF NOT EXISTS outbound_queue_items (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        message_id TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        customer_id TEXT NOT NULL,
+        customer_name TEXT NOT NULL DEFAULT '',
+        recipient_phone TEXT,
+        recipient_email TEXT,
+        subject TEXT,
+        content TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'QUEUED',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 3,
+        idempotency_key TEXT NOT NULL,
+        claim_token TEXT,
+        worker_id TEXT,
+        locked_at BIGINT,
+        lease_expires_at BIGINT,
+        next_attempt_at BIGINT,
+        provider_message_id TEXT,
+        error TEXT,
+        queued_at TEXT,
+        sent_at TEXT,
+        failed_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        CONSTRAINT unique_pg_outbound_queue_ws_msg UNIQUE (workspace_id, message_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_outbound_queue_status_next ON outbound_queue_items(status, next_attempt_at);
+      CREATE INDEX IF NOT EXISTS idx_outbound_queue_ws ON outbound_queue_items(workspace_id, status);
+
+      -- v4: Outbound reconciliation metadata & durable send attempt history (additive)
+      ALTER TABLE retention_messages ADD COLUMN IF NOT EXISTS lifecycle_key TEXT;
+      ALTER TABLE retention_messages ADD COLUMN IF NOT EXISTS last_attempt_at TEXT;
+      ALTER TABLE retention_messages ADD COLUMN IF NOT EXISTS reconciled_by_user_id TEXT;
+      ALTER TABLE retention_messages ADD COLUMN IF NOT EXISTS reconciled_by_email TEXT;
+      ALTER TABLE retention_messages ADD COLUMN IF NOT EXISTS reconciled_at TEXT;
+      ALTER TABLE retention_messages ADD COLUMN IF NOT EXISTS reconciliation_note TEXT;
+
+      CREATE TABLE IF NOT EXISTS outbound_send_attempts (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        message_id TEXT NOT NULL,
+        attempt_number INTEGER NOT NULL DEFAULT 1,
+        worker_id TEXT,
+        channel TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        provider_message_id TEXT,
+        error TEXT,
+        started_at TEXT NOT NULL,
+        completed_at TEXT,
+        reconciled_by_user_id TEXT,
+        reconciled_by_email TEXT,
+        reconciled_at TEXT,
+        reconciliation_note TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_outbound_attempts_ws_msg ON outbound_send_attempts(workspace_id, message_id, started_at);
+
+      -- v5 telemetry integrity: allow NULL for unknown customer signals (never coerce missing telemetry to 0 or 90)
+      ALTER TABLE customers ALTER COLUMN last_login_days DROP NOT NULL;
+      ALTER TABLE customers ALTER COLUMN last_login_days DROP DEFAULT;
+      ALTER TABLE customers ALTER COLUMN usage_drop_percent DROP NOT NULL;
+      ALTER TABLE customers ALTER COLUMN usage_drop_percent DROP DEFAULT;
+      ALTER TABLE customers ALTER COLUMN open_tickets_count DROP NOT NULL;
+      ALTER TABLE customers ALTER COLUMN open_tickets_count DROP DEFAULT;
+      ALTER TABLE customers ALTER COLUMN payment_status DROP NOT NULL;
+      ALTER TABLE customers ALTER COLUMN payment_status DROP DEFAULT;
+      ALTER TABLE customers ALTER COLUMN contract_renewal_days DROP NOT NULL;
+      ALTER TABLE customers ALTER COLUMN contract_renewal_days DROP DEFAULT;
+
       CREATE TABLE IF NOT EXISTS workspace_integration_connections (
         id TEXT PRIMARY KEY,
         workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -1552,6 +1926,63 @@ export async function runPostgresMigrations(
       ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS verification_currency TEXT;
       ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS consent_accepted_at TIMESTAMPTZ;
 
+      -- v2: Provider-neutral & Cashfree billing persistence (additive, preserves all legacy razorpay_* columns)
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS payment_status TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS autopay_status TEXT DEFAULT 'not_established';
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS subscription_start_date TIMESTAMPTZ;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS current_period_end TIMESTAMPTZ;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS payment_provider TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS provider_subscription_id TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS provider_plan_id TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS cashfree_subscription_id TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS cashfree_plan_id TEXT;
+
+      ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS currency TEXT DEFAULT 'USD';
+      ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS amount NUMERIC(12, 2);
+      ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS amount_usd NUMERIC(12, 2);
+      ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS amount_inr NUMERIC(12, 2);
+      ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS payment_provider TEXT;
+      ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS provider_subscription_id TEXT;
+      ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS provider_plan_id TEXT;
+      ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS provider_order_id TEXT;
+      ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS provider_payment_id TEXT;
+      ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS cashfree_subscription_id TEXT;
+      ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS cf_subscription_id TEXT;
+      ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS cashfree_plan_id TEXT;
+      ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS cashfree_order_id TEXT;
+      ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS cashfree_payment_id TEXT;
+      ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS current_period_end TIMESTAMPTZ;
+      ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS payment_id TEXT;
+      ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS refunded_amount NUMERIC(12, 2) DEFAULT 0;
+      ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS last_webhook_event_at TIMESTAMPTZ;
+
+      ALTER TABLE subscription_payments ADD COLUMN IF NOT EXISTS payment_provider TEXT;
+      ALTER TABLE subscription_payments ADD COLUMN IF NOT EXISTS provider_payment_id TEXT;
+      ALTER TABLE subscription_payments ADD COLUMN IF NOT EXISTS provider_order_id TEXT;
+      ALTER TABLE subscription_payments ADD COLUMN IF NOT EXISTS provider_subscription_id TEXT;
+      ALTER TABLE subscription_payments ADD COLUMN IF NOT EXISTS cashfree_payment_id TEXT;
+      ALTER TABLE subscription_payments ADD COLUMN IF NOT EXISTS cashfree_order_id TEXT;
+      ALTER TABLE subscription_payments ADD COLUMN IF NOT EXISTS cashfree_subscription_id TEXT;
+      ALTER TABLE subscription_payments ADD COLUMN IF NOT EXISTS refunded_amount NUMERIC(12, 2) DEFAULT 0;
+      ALTER TABLE subscription_payments ADD COLUMN IF NOT EXISTS last_refund_id TEXT;
+
+      CREATE INDEX IF NOT EXISTS idx_subscriptions_cf_sub ON subscriptions(cashfree_subscription_id);
+      CREATE INDEX IF NOT EXISTS idx_subscriptions_provider_sub ON subscriptions(provider_subscription_id);
+      CREATE INDEX IF NOT EXISTS idx_subscriptions_cf_order ON subscriptions(cashfree_order_id);
+      CREATE INDEX IF NOT EXISTS idx_sub_payments_cf_order ON subscription_payments(cashfree_order_id);
+      CREATE INDEX IF NOT EXISTS idx_sub_payments_cf_sub ON subscription_payments(cashfree_subscription_id);
+      CREATE INDEX IF NOT EXISTS idx_sub_payments_provider_pay ON subscription_payments(provider_payment_id);
+
+      -- Safe non-destructive backfill into provider-neutral columns (only when NULL)
+      UPDATE users SET provider_subscription_id = razorpay_subscription_id WHERE provider_subscription_id IS NULL AND razorpay_subscription_id IS NOT NULL AND razorpay_subscription_id != '';
+      UPDATE users SET provider_plan_id = razorpay_plan_id WHERE provider_plan_id IS NULL AND razorpay_plan_id IS NOT NULL AND razorpay_plan_id != '';
+      UPDATE subscriptions SET provider_subscription_id = razorpay_subscription_id WHERE provider_subscription_id IS NULL AND razorpay_subscription_id IS NOT NULL AND razorpay_subscription_id != '';
+      UPDATE subscriptions SET provider_plan_id = razorpay_plan_id WHERE provider_plan_id IS NULL AND razorpay_plan_id IS NOT NULL AND razorpay_plan_id != '';
+      UPDATE subscriptions SET provider_order_id = razorpay_verification_order_id WHERE provider_order_id IS NULL AND razorpay_verification_order_id IS NOT NULL AND razorpay_verification_order_id != '';
+      UPDATE subscriptions SET provider_payment_id = razorpay_verification_payment_id WHERE provider_payment_id IS NULL AND razorpay_verification_payment_id IS NOT NULL AND razorpay_verification_payment_id != '';
+      UPDATE subscription_payments SET provider_payment_id = razorpay_payment_id WHERE provider_payment_id IS NULL AND razorpay_payment_id IS NOT NULL AND razorpay_payment_id != '';
+      UPDATE subscription_payments SET cashfree_payment_id = razorpay_payment_id, payment_provider = COALESCE(payment_provider, 'cashfree') WHERE cashfree_payment_id IS NULL AND razorpay_payment_id LIKE 'cf_%';
+
       -- Enable Row-Level Security (RLS) across all private tables if not already enabled
       DO $$
       DECLARE tbl text;
@@ -1569,6 +2000,7 @@ export async function runPostgresMigrations(
               'csv_imports', 'retention_actions', 'trial_verifications', 'subscriptions',
               'razorpay_orders', 'webhook_events', 'subscription_payments', 'audit_logs',
               'unsubscribed_contacts', 'scheduler_settings', 'owner_briefs', 'outbound_messages_log',
+              'retention_messages', 'outbound_queue_items', 'outbound_send_attempts',
               'workspace_integration_connections', 'analytics_customer_metrics',
               'analytics_feature_usage', 'analytics_site_insights'
             ])
@@ -1684,11 +2116,11 @@ function runSqliteMigrations(db: DatabaseSync) {
       status TEXT DEFAULT 'active' NOT NULL,
       risk_score INTEGER NOT NULL,
       risk_category TEXT NOT NULL,
-      last_login_days INTEGER DEFAULT 0 NOT NULL,
-      usage_drop_percent INTEGER DEFAULT 0 NOT NULL,
-      open_tickets_count INTEGER DEFAULT 0 NOT NULL,
-      payment_status TEXT DEFAULT 'paid' NOT NULL,
-      contract_renewal_days INTEGER DEFAULT 90 NOT NULL,
+      last_login_days INTEGER,
+      usage_drop_percent INTEGER,
+      open_tickets_count INTEGER,
+      payment_status TEXT,
+      contract_renewal_days INTEGER,
       primary_contact_name TEXT,
       primary_contact_role TEXT,
       primary_contact_email TEXT,
@@ -2018,6 +2450,227 @@ function runSqliteMigrations(db: DatabaseSync) {
   ensureSqliteCol('subscriptions', 'verification_amount_cents', 'INTEGER');
   ensureSqliteCol('subscriptions', 'verification_currency', 'TEXT');
   ensureSqliteCol('subscriptions', 'consent_accepted_at', 'TEXT');
+
+  // v2: Provider-neutral & Cashfree billing persistence (additive, preserves all legacy razorpay_* columns)
+  ensureSqliteCol('users', 'payment_status', 'TEXT');
+  ensureSqliteCol('users', 'autopay_status', "TEXT DEFAULT 'not_established'");
+  ensureSqliteCol('users', 'subscription_start_date', 'TEXT');
+  ensureSqliteCol('users', 'current_period_end', 'TEXT');
+  ensureSqliteCol('users', 'payment_provider', 'TEXT');
+  ensureSqliteCol('users', 'provider_subscription_id', 'TEXT');
+  ensureSqliteCol('users', 'provider_plan_id', 'TEXT');
+  ensureSqliteCol('users', 'cashfree_subscription_id', 'TEXT');
+  ensureSqliteCol('users', 'cashfree_plan_id', 'TEXT');
+
+  ensureSqliteCol('subscriptions', 'currency', "TEXT DEFAULT 'USD'");
+  ensureSqliteCol('subscriptions', 'amount', 'REAL');
+  ensureSqliteCol('subscriptions', 'amount_usd', 'REAL');
+  ensureSqliteCol('subscriptions', 'amount_inr', 'REAL');
+  ensureSqliteCol('subscriptions', 'payment_provider', 'TEXT');
+  ensureSqliteCol('subscriptions', 'provider_subscription_id', 'TEXT');
+  ensureSqliteCol('subscriptions', 'provider_plan_id', 'TEXT');
+  ensureSqliteCol('subscriptions', 'provider_order_id', 'TEXT');
+  ensureSqliteCol('subscriptions', 'provider_payment_id', 'TEXT');
+  ensureSqliteCol('subscriptions', 'cashfree_subscription_id', 'TEXT');
+  ensureSqliteCol('subscriptions', 'cf_subscription_id', 'TEXT');
+  ensureSqliteCol('subscriptions', 'cashfree_plan_id', 'TEXT');
+  ensureSqliteCol('subscriptions', 'cashfree_order_id', 'TEXT');
+  ensureSqliteCol('subscriptions', 'cashfree_payment_id', 'TEXT');
+  ensureSqliteCol('subscriptions', 'current_period_end', 'TEXT');
+  ensureSqliteCol('subscriptions', 'payment_id', 'TEXT');
+  ensureSqliteCol('subscriptions', 'refunded_amount', 'REAL DEFAULT 0');
+  ensureSqliteCol('subscriptions', 'last_webhook_event_at', 'TEXT');
+
+  ensureSqliteCol('subscription_payments', 'payment_provider', 'TEXT');
+  ensureSqliteCol('subscription_payments', 'provider_payment_id', 'TEXT');
+  ensureSqliteCol('subscription_payments', 'provider_order_id', 'TEXT');
+  ensureSqliteCol('subscription_payments', 'provider_subscription_id', 'TEXT');
+  ensureSqliteCol('subscription_payments', 'cashfree_payment_id', 'TEXT');
+  ensureSqliteCol('subscription_payments', 'cashfree_order_id', 'TEXT');
+  ensureSqliteCol('subscription_payments', 'cashfree_subscription_id', 'TEXT');
+  ensureSqliteCol('subscription_payments', 'refunded_amount', 'REAL DEFAULT 0');
+  ensureSqliteCol('subscription_payments', 'last_refund_id', 'TEXT');
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_subscriptions_cf_sub ON subscriptions(cashfree_subscription_id);
+    CREATE INDEX IF NOT EXISTS idx_subscriptions_provider_sub ON subscriptions(provider_subscription_id);
+    CREATE INDEX IF NOT EXISTS idx_subscriptions_cf_order ON subscriptions(cashfree_order_id);
+    CREATE INDEX IF NOT EXISTS idx_sub_payments_cf_order ON subscription_payments(cashfree_order_id);
+    CREATE INDEX IF NOT EXISTS idx_sub_payments_cf_sub ON subscription_payments(cashfree_subscription_id);
+    CREATE INDEX IF NOT EXISTS idx_sub_payments_provider_pay ON subscription_payments(provider_payment_id);
+
+    UPDATE users SET provider_subscription_id = razorpay_subscription_id WHERE provider_subscription_id IS NULL AND razorpay_subscription_id IS NOT NULL AND razorpay_subscription_id != '';
+    UPDATE users SET provider_plan_id = razorpay_plan_id WHERE provider_plan_id IS NULL AND razorpay_plan_id IS NOT NULL AND razorpay_plan_id != '';
+    UPDATE subscriptions SET provider_subscription_id = razorpay_subscription_id WHERE provider_subscription_id IS NULL AND razorpay_subscription_id IS NOT NULL AND razorpay_subscription_id != '';
+    UPDATE subscriptions SET provider_plan_id = razorpay_plan_id WHERE provider_plan_id IS NULL AND razorpay_plan_id IS NOT NULL AND razorpay_plan_id != '';
+    UPDATE subscriptions SET provider_order_id = razorpay_verification_order_id WHERE provider_order_id IS NULL AND razorpay_verification_order_id IS NOT NULL AND razorpay_verification_order_id != '';
+    UPDATE subscriptions SET provider_payment_id = razorpay_verification_payment_id WHERE provider_payment_id IS NULL AND razorpay_verification_payment_id IS NOT NULL AND razorpay_verification_payment_id != '';
+    UPDATE subscription_payments SET provider_payment_id = razorpay_payment_id WHERE provider_payment_id IS NULL AND razorpay_payment_id IS NOT NULL AND razorpay_payment_id != '';
+    UPDATE subscription_payments SET cashfree_payment_id = razorpay_payment_id, payment_provider = COALESCE(payment_provider, 'cashfree') WHERE cashfree_payment_id IS NULL AND razorpay_payment_id LIKE 'cf_%';
+    CREATE TABLE IF NOT EXISTS retention_messages (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      customer_id TEXT NOT NULL,
+      customer_name TEXT NOT NULL DEFAULT '',
+      company_name TEXT,
+      customer_email TEXT NOT NULL DEFAULT '',
+      customer_phone TEXT,
+      channel TEXT NOT NULL,
+      subject TEXT,
+      content TEXT NOT NULL DEFAULT '',
+      generated_subject TEXT,
+      generated_content TEXT,
+      content_source TEXT NOT NULL DEFAULT 'generated',
+      is_user_edited INTEGER NOT NULL DEFAULT 0,
+      edited_by_user_id TEXT,
+      edited_by_email TEXT,
+      edited_at TEXT,
+      purpose TEXT,
+      reason TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'ready',
+      mrr_protected REAL,
+      approved_by_user_id TEXT,
+      approved_by_email TEXT,
+      approved_at TEXT,
+      revoked_by_user_id TEXT,
+      revoked_by_email TEXT,
+      revoked_at TEXT,
+      rejected_by_user_id TEXT,
+      rejected_by_email TEXT,
+      rejected_at TEXT,
+      copied_at TEXT,
+      queued_at TEXT,
+      sent_at TEXT,
+      sent_via TEXT,
+      provider_message_id TEXT,
+      delivery_status TEXT,
+      failed_at TEXT,
+      failure_reason TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_retention_messages_ws_cust ON retention_messages(workspace_id, customer_id, channel);
+
+    CREATE TABLE IF NOT EXISTS outbound_queue_items (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      channel TEXT NOT NULL,
+      customer_id TEXT NOT NULL,
+      customer_name TEXT NOT NULL DEFAULT '',
+      recipient_phone TEXT,
+      recipient_email TEXT,
+      subject TEXT,
+      content TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'QUEUED',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL DEFAULT 3,
+      idempotency_key TEXT NOT NULL,
+      claim_token TEXT,
+      worker_id TEXT,
+      locked_at INTEGER,
+      lease_expires_at INTEGER,
+      next_attempt_at INTEGER,
+      provider_message_id TEXT,
+      error TEXT,
+      queued_at TEXT,
+      sent_at TEXT,
+      failed_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(workspace_id, message_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_outbound_queue_status_next ON outbound_queue_items(status, next_attempt_at);
+    CREATE INDEX IF NOT EXISTS idx_outbound_queue_ws ON outbound_queue_items(workspace_id, status);
+
+    CREATE TABLE IF NOT EXISTS outbound_send_attempts (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      attempt_number INTEGER NOT NULL DEFAULT 1,
+      worker_id TEXT,
+      channel TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      outcome TEXT NOT NULL,
+      provider_message_id TEXT,
+      error TEXT,
+      started_at TEXT NOT NULL,
+      completed_at TEXT,
+      reconciled_by_user_id TEXT,
+      reconciled_by_email TEXT,
+      reconciled_at TEXT,
+      reconciliation_note TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_outbound_attempts_ws_msg ON outbound_send_attempts(workspace_id, message_id, started_at);
+  `);
+
+  // v4 additive columns for retention_messages (safe for existing SQLite databases)
+  ensureSqliteCol('retention_messages', 'lifecycle_key', 'TEXT');
+  ensureSqliteCol('retention_messages', 'last_attempt_at', 'TEXT');
+  ensureSqliteCol('retention_messages', 'reconciled_by_user_id', 'TEXT');
+  ensureSqliteCol('retention_messages', 'reconciled_by_email', 'TEXT');
+  ensureSqliteCol('retention_messages', 'reconciled_at', 'TEXT');
+  ensureSqliteCol('retention_messages', 'reconciliation_note', 'TEXT');
+
+  // v5 telemetry integrity: rebuild SQLite customers table ONLY if legacy NOT NULL constraints exist on telemetry columns
+  try {
+    const custCols = sqliteDb.prepare('PRAGMA table_info(customers)').all() as Array<{ name: string; notnull: number }>;
+    const legacyNotNullCols = new Set(['last_login_days', 'usage_drop_percent', 'open_tickets_count', 'payment_status', 'contract_renewal_days']);
+    const needsRebuild = custCols.some((c) => legacyNotNullCols.has(c.name) && c.notnull === 1);
+    if (needsRebuild) {
+      sqliteDb.exec('BEGIN IMMEDIATE');
+      try {
+        sqliteDb.exec(`
+          CREATE TABLE customers_v5_new (
+            id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            customer_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            domain TEXT,
+            plan TEXT NOT NULL,
+            mrr REAL NOT NULL,
+            status TEXT DEFAULT 'active' NOT NULL,
+            risk_score INTEGER NOT NULL,
+            risk_category TEXT NOT NULL,
+            last_login_days INTEGER,
+            usage_drop_percent INTEGER,
+            open_tickets_count INTEGER,
+            payment_status TEXT,
+            contract_renewal_days INTEGER,
+            primary_contact_name TEXT,
+            primary_contact_role TEXT,
+            primary_contact_email TEXT,
+            data_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(workspace_id, customer_id)
+          );
+          INSERT INTO customers_v5_new (
+            id, workspace_id, customer_id, name, domain, plan, mrr, status,
+            risk_score, risk_category, last_login_days, usage_drop_percent,
+            open_tickets_count, payment_status, contract_renewal_days,
+            primary_contact_name, primary_contact_role, primary_contact_email,
+            data_json, created_at, updated_at
+          )
+          SELECT
+            id, workspace_id, customer_id, name, domain, plan, mrr, status,
+            risk_score, risk_category, last_login_days, usage_drop_percent,
+            open_tickets_count, payment_status, contract_renewal_days,
+            primary_contact_name, primary_contact_role, primary_contact_email,
+            data_json, created_at, updated_at
+          FROM customers;
+          DROP TABLE customers;
+          ALTER TABLE customers_v5_new RENAME TO customers;
+        `);
+        sqliteDb.exec('COMMIT');
+      } catch (rebuildErr) {
+        sqliteDb.exec('ROLLBACK');
+        throw rebuildErr;
+      }
+    }
+  } catch (err) {
+    console.warn('[Churnveda DB] customers v5 nullable telemetry check skipped:', (err as Error)?.message || err);
+  }
 }
 
 // ----------------------------------------------------------------------------
@@ -2158,8 +2811,20 @@ export const db = {
           INSERT INTO users (
             id, full_name, company_name, email, password_hash, phone, email_verified,
             selected_plan, plan_edition, billing_status, workspace_id, role, razorpay_subscription_id,
-            razorpay_plan_id, billing_plan_id, trial_ends_at, created_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+            razorpay_plan_id, billing_plan_id, trial_ends_at,
+            payment_status, autopay_status, subscription_start_date, current_period_end,
+            payment_provider, provider_subscription_id, provider_plan_id,
+            cashfree_subscription_id, cashfree_plan_id,
+            created_at, updated_at
+          ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7,
+            $8, $9, $10, $11, $12, $13,
+            $14, $15, $16,
+            $17, $18, $19, $20,
+            $21, $22, $23,
+            $24, $25,
+            $26, $27
+          )
           ON CONFLICT (id) DO UPDATE SET
             full_name = EXCLUDED.full_name,
             company_name = EXCLUDED.company_name,
@@ -2176,6 +2841,15 @@ export const db = {
             razorpay_plan_id = COALESCE(EXCLUDED.razorpay_plan_id, users.razorpay_plan_id),
             billing_plan_id = COALESCE(EXCLUDED.billing_plan_id, users.billing_plan_id),
             trial_ends_at = COALESCE(EXCLUDED.trial_ends_at, users.trial_ends_at),
+            payment_status = COALESCE(EXCLUDED.payment_status, users.payment_status),
+            autopay_status = COALESCE(EXCLUDED.autopay_status, users.autopay_status),
+            subscription_start_date = COALESCE(EXCLUDED.subscription_start_date, users.subscription_start_date),
+            current_period_end = COALESCE(EXCLUDED.current_period_end, users.current_period_end),
+            payment_provider = COALESCE(EXCLUDED.payment_provider, users.payment_provider),
+            provider_subscription_id = COALESCE(EXCLUDED.provider_subscription_id, users.provider_subscription_id),
+            provider_plan_id = COALESCE(EXCLUDED.provider_plan_id, users.provider_plan_id),
+            cashfree_subscription_id = COALESCE(EXCLUDED.cashfree_subscription_id, users.cashfree_subscription_id),
+            cashfree_plan_id = COALESCE(EXCLUDED.cashfree_plan_id, users.cashfree_plan_id),
             updated_at = EXCLUDED.updated_at
           RETURNING *;
         `;
@@ -2185,7 +2859,13 @@ export const db = {
           user.plan_edition || existingByEmail?.plan_edition || 'standard',
           user.billing_status, targetWorkspaceId, user.role || 'Admin',
           user.razorpay_subscription_id || null, user.razorpay_plan_id || null,
-          user.billing_plan_id || null, user.trial_ends_at || null, user.created_at, user.updated_at
+          user.billing_plan_id || null, user.trial_ends_at || null,
+          user.payment_status || null, user.autopay_status || null,
+          user.subscription_start_date || null, user.current_period_end || null,
+          user.payment_provider || null, user.provider_subscription_id || user.cashfree_subscription_id || user.razorpay_subscription_id || null,
+          user.provider_plan_id || user.cashfree_plan_id || user.razorpay_plan_id || null,
+          user.cashfree_subscription_id || null, user.cashfree_plan_id || null,
+          user.created_at, user.updated_at
         ]);
         return res.rows[0];
       }
@@ -2194,8 +2874,12 @@ export const db = {
         INSERT INTO users (
           id, full_name, company_name, email, password_hash, phone, email_verified,
           selected_plan, plan_edition, billing_status, workspace_id, role, razorpay_subscription_id,
-          razorpay_plan_id, billing_plan_id, trial_ends_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          razorpay_plan_id, billing_plan_id, trial_ends_at,
+          payment_status, autopay_status, subscription_start_date, current_period_end,
+          payment_provider, provider_subscription_id, provider_plan_id,
+          cashfree_subscription_id, cashfree_plan_id,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (id) DO UPDATE SET
           full_name = excluded.full_name,
           company_name = excluded.company_name,
@@ -2212,6 +2896,15 @@ export const db = {
           razorpay_plan_id = COALESCE(excluded.razorpay_plan_id, users.razorpay_plan_id),
           billing_plan_id = COALESCE(excluded.billing_plan_id, users.billing_plan_id),
           trial_ends_at = COALESCE(excluded.trial_ends_at, users.trial_ends_at),
+          payment_status = COALESCE(excluded.payment_status, users.payment_status),
+          autopay_status = COALESCE(excluded.autopay_status, users.autopay_status),
+          subscription_start_date = COALESCE(excluded.subscription_start_date, users.subscription_start_date),
+          current_period_end = COALESCE(excluded.current_period_end, users.current_period_end),
+          payment_provider = COALESCE(excluded.payment_provider, users.payment_provider),
+          provider_subscription_id = COALESCE(excluded.provider_subscription_id, users.provider_subscription_id),
+          provider_plan_id = COALESCE(excluded.provider_plan_id, users.provider_plan_id),
+          cashfree_subscription_id = COALESCE(excluded.cashfree_subscription_id, users.cashfree_subscription_id),
+          cashfree_plan_id = COALESCE(excluded.cashfree_plan_id, users.cashfree_plan_id),
           updated_at = excluded.updated_at
       `);
       stmt.run(
@@ -2220,7 +2913,13 @@ export const db = {
         user.plan_edition || existingByEmail?.plan_edition || 'standard',
         user.billing_status, targetWorkspaceId, user.role || 'Admin',
         user.razorpay_subscription_id || null, user.razorpay_plan_id || null,
-        user.billing_plan_id || null, user.trial_ends_at || null, user.created_at, user.updated_at
+        user.billing_plan_id || null, user.trial_ends_at || null,
+        user.payment_status || null, user.autopay_status || null,
+        user.subscription_start_date || null, user.current_period_end || null,
+        user.payment_provider || null, user.provider_subscription_id || user.cashfree_subscription_id || user.razorpay_subscription_id || null,
+        user.provider_plan_id || user.cashfree_plan_id || user.razorpay_plan_id || null,
+        user.cashfree_subscription_id || null, user.cashfree_plan_id || null,
+        user.created_at, user.updated_at
       );
       return {
         ...user,
@@ -2446,39 +3145,46 @@ export const db = {
       if (!databaseInitialized) await initDatabase();
       if (isPostgresActive && pgPool) {
         const res = await pgPool.query(
-          'SELECT data_json FROM customers WHERE workspace_id = $1 ORDER BY created_at ASC',
+          'SELECT data_json, last_login_days, usage_drop_percent, open_tickets_count, payment_status, contract_renewal_days FROM customers WHERE workspace_id = $1 ORDER BY created_at ASC',
           [workspaceId]
         );
-        return res.rows.map(r => r.data_json);
+        return res.rows.map((r: any) => normalizeCustomerFromDb(r.data_json, r));
       }
       const rows = sqliteDb!.prepare(
-        'SELECT data_json FROM customers WHERE workspace_id = ? ORDER BY created_at ASC'
-      ).all(workspaceId) as { data_json: string }[];
-      return rows.map(r => typeof r.data_json === 'string' ? JSON.parse(r.data_json) : r.data_json);
+        'SELECT data_json, last_login_days, usage_drop_percent, open_tickets_count, payment_status, contract_renewal_days FROM customers WHERE workspace_id = ? ORDER BY created_at ASC'
+      ).all(workspaceId) as Array<Record<string, any>>;
+      return rows.map((r) => normalizeCustomerFromDb(r.data_json, r));
     },
 
     async getById(workspaceId: string, idOrCustomerId: string): Promise<Customer | null> {
       if (!databaseInitialized) await initDatabase();
       if (isPostgresActive && pgPool) {
         const res = await pgPool.query(
-          'SELECT data_json FROM customers WHERE workspace_id = $1 AND (id = $2 OR customer_id = $2)',
+          'SELECT data_json, last_login_days, usage_drop_percent, open_tickets_count, payment_status, contract_renewal_days FROM customers WHERE workspace_id = $1 AND (id = $2 OR customer_id = $2)',
           [workspaceId, idOrCustomerId]
         );
-        return res.rows[0]?.data_json || null;
+        if (!res.rows[0]) return null;
+        return normalizeCustomerFromDb(res.rows[0].data_json, res.rows[0]);
       }
       const row = sqliteDb!.prepare(
-        'SELECT data_json FROM customers WHERE workspace_id = ? AND (id = ? OR customer_id = ?)'
-      ).get(workspaceId, idOrCustomerId, idOrCustomerId) as { data_json: string } | undefined;
+        'SELECT data_json, last_login_days, usage_drop_percent, open_tickets_count, payment_status, contract_renewal_days FROM customers WHERE workspace_id = ? AND (id = ? OR customer_id = ?)'
+      ).get(workspaceId, idOrCustomerId, idOrCustomerId) as Record<string, any> | undefined;
       if (!row) return null;
-      return typeof row.data_json === 'string' ? JSON.parse(row.data_json) : row.data_json;
+      return normalizeCustomerFromDb(row.data_json, row);
     },
 
     async upsert(workspaceId: string, customer: Customer): Promise<Customer> {
       if (!databaseInitialized) await initDatabase();
+      const cols = extractCustomerTelemetryColumns(customer);
       const normCustomer: Customer = {
         ...customer,
         workspaceId,
-        customerId: customer.customerId || customer.id
+        customerId: customer.customerId || customer.id,
+        lastLoginDays: cols.last_login_days,
+        openTicketsCount: cols.open_tickets_count,
+        usageTrendPercentage: cols.usage_drop_percent,
+        emailOpenRate: toNullableInt(customer.emailOpenRate),
+        renewalDaysLeft: cols.contract_renewal_days
       };
 
       const now = new Date().toISOString();
@@ -2513,18 +3219,18 @@ export const db = {
             primary_contact_email = EXCLUDED.primary_contact_email,
             data_json = EXCLUDED.data_json,
             updated_at = EXCLUDED.updated_at
-          RETURNING data_json;
+          RETURNING data_json, last_login_days, usage_drop_percent, open_tickets_count, payment_status, contract_renewal_days;
         `;
         const res = await pgPool.query(query, [
-          id, workspaceId, customerId, normCustomer.name, anyCust.domain || null,
+          id, workspaceId, customerId, normCustomer.name, anyCust.domain || normCustomer.companyDomain || null,
           normCustomer.plan, normCustomer.mrr, normCustomer.status, normCustomer.riskScore,
-          normCustomer.riskCategory, normCustomer.lastLoginDays || 0, anyCust.usageDropPercent || 0,
-          normCustomer.openTicketsCount || 0, normCustomer.paymentStatus || 'paid',
-          anyCust.contractRenewalDays || 90, anyCust.primaryContact?.name || null,
+          normCustomer.riskCategory, cols.last_login_days, cols.usage_drop_percent,
+          cols.open_tickets_count, cols.payment_status,
+          cols.contract_renewal_days, anyCust.primaryContact?.name || null,
           anyCust.primaryContact?.role || null, anyCust.primaryContact?.email || null,
           JSON.stringify(normCustomer), now, now
         ]);
-        return res.rows[0].data_json;
+        return normalizeCustomerFromDb(res.rows[0].data_json, res.rows[0]);
       }
 
       const stmt = sqliteDb!.prepare(`
@@ -2555,11 +3261,11 @@ export const db = {
           updated_at = excluded.updated_at
       `);
       stmt.run(
-        id, workspaceId, customerId, normCustomer.name, anyCust.domain || null,
+        id, workspaceId, customerId, normCustomer.name, anyCust.domain || normCustomer.companyDomain || null,
         normCustomer.plan, normCustomer.mrr, normCustomer.status, normCustomer.riskScore,
-        normCustomer.riskCategory, normCustomer.lastLoginDays || 0, anyCust.usageDropPercent || 0,
-        normCustomer.openTicketsCount || 0, normCustomer.paymentStatus || 'paid',
-        anyCust.contractRenewalDays || 90, anyCust.primaryContact?.name || null,
+        normCustomer.riskCategory, cols.last_login_days, cols.usage_drop_percent,
+        cols.open_tickets_count, cols.payment_status,
+        cols.contract_renewal_days, anyCust.primaryContact?.name || null,
         anyCust.primaryContact?.role || null, anyCust.primaryContact?.email || null,
         JSON.stringify(normCustomer), now, now
       );
@@ -2971,14 +3677,38 @@ export const db = {
     async getBySubscriptionId(subId: string): Promise<DbSubscription | null> {
       if (!databaseInitialized) await initDatabase();
       if (isPostgresActive && pgPool) {
-        const res = await pgPool.query('SELECT * FROM subscriptions WHERE razorpay_subscription_id = $1', [subId]);
+        const res = await pgPool.query(
+          'SELECT * FROM subscriptions WHERE razorpay_subscription_id = $1 OR cashfree_subscription_id = $1 OR provider_subscription_id = $1 LIMIT 1',
+          [subId]
+        );
         return res.rows[0] || null;
       }
-      return (sqliteDb!.prepare('SELECT * FROM subscriptions WHERE razorpay_subscription_id = ?').get(subId) as unknown as DbSubscription) || null;
+      return (sqliteDb!.prepare(
+        'SELECT * FROM subscriptions WHERE razorpay_subscription_id = ? OR cashfree_subscription_id = ? OR provider_subscription_id = ? LIMIT 1'
+      ).get(subId, subId, subId) as unknown as DbSubscription) || null;
+    },
+
+    async getByOrderId(orderId: string): Promise<DbSubscription | null> {
+      if (!databaseInitialized) await initDatabase();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          'SELECT * FROM subscriptions WHERE cashfree_order_id = $1 OR provider_order_id = $1 OR razorpay_verification_order_id = $1 LIMIT 1',
+          [orderId]
+        );
+        return res.rows[0] || null;
+      }
+      return (sqliteDb!.prepare(
+        'SELECT * FROM subscriptions WHERE cashfree_order_id = ? OR provider_order_id = ? OR razorpay_verification_order_id = ? LIMIT 1'
+      ).get(orderId, orderId, orderId) as unknown as DbSubscription) || null;
     },
 
     async upsert(sub: DbSubscription): Promise<DbSubscription> {
       if (!databaseInitialized) await initDatabase();
+      const providerSubId = sub.provider_subscription_id || sub.cashfree_subscription_id || sub.razorpay_subscription_id || null;
+      const providerPlanId = sub.provider_plan_id || sub.cashfree_plan_id || sub.razorpay_plan_id || null;
+      const providerOrderId = sub.provider_order_id || sub.cashfree_order_id || sub.razorpay_verification_order_id || null;
+      const providerPayId = sub.provider_payment_id || sub.cashfree_payment_id || sub.payment_id || sub.razorpay_verification_payment_id || null;
+
       if (isPostgresActive && pgPool) {
         const query = `
           INSERT INTO subscriptions (
@@ -2990,6 +3720,12 @@ export const db = {
             verification_amount_cents, verification_currency, consent_accepted_at,
             trial_started_at, trial_ends_at, payment_verification_status,
             razorpay_verification_order_id, razorpay_verification_payment_id,
+            currency, amount, amount_usd, amount_inr,
+            payment_provider, provider_subscription_id, provider_plan_id,
+            provider_order_id, provider_payment_id,
+            cashfree_subscription_id, cf_subscription_id, cashfree_plan_id,
+            cashfree_order_id, cashfree_payment_id,
+            current_period_end, payment_id, refunded_amount, last_webhook_event_at,
             created_at, updated_at
           ) VALUES (
             $1, $2, $3, $4, $5, $6, $7,
@@ -3000,7 +3736,13 @@ export const db = {
             $20, $21, $22,
             $23, $24, $25,
             $26, $27,
-            $28, $29
+            $28, $29, $30, $31,
+            $32, $33, $34,
+            $35, $36,
+            $37, $38, $39,
+            $40, $41,
+            $42, $43, $44, $45,
+            $46, $47
           )
           ON CONFLICT (workspace_id) DO UPDATE SET
             tier = EXCLUDED.tier,
@@ -3026,6 +3768,24 @@ export const db = {
             payment_verification_status = EXCLUDED.payment_verification_status,
             razorpay_verification_order_id = COALESCE(EXCLUDED.razorpay_verification_order_id, subscriptions.razorpay_verification_order_id),
             razorpay_verification_payment_id = COALESCE(EXCLUDED.razorpay_verification_payment_id, subscriptions.razorpay_verification_payment_id),
+            currency = COALESCE(EXCLUDED.currency, subscriptions.currency),
+            amount = COALESCE(EXCLUDED.amount, subscriptions.amount),
+            amount_usd = COALESCE(EXCLUDED.amount_usd, subscriptions.amount_usd),
+            amount_inr = COALESCE(EXCLUDED.amount_inr, subscriptions.amount_inr),
+            payment_provider = COALESCE(EXCLUDED.payment_provider, subscriptions.payment_provider),
+            provider_subscription_id = COALESCE(EXCLUDED.provider_subscription_id, subscriptions.provider_subscription_id),
+            provider_plan_id = COALESCE(EXCLUDED.provider_plan_id, subscriptions.provider_plan_id),
+            provider_order_id = COALESCE(EXCLUDED.provider_order_id, subscriptions.provider_order_id),
+            provider_payment_id = COALESCE(EXCLUDED.provider_payment_id, subscriptions.provider_payment_id),
+            cashfree_subscription_id = COALESCE(EXCLUDED.cashfree_subscription_id, subscriptions.cashfree_subscription_id),
+            cf_subscription_id = COALESCE(EXCLUDED.cf_subscription_id, subscriptions.cf_subscription_id),
+            cashfree_plan_id = COALESCE(EXCLUDED.cashfree_plan_id, subscriptions.cashfree_plan_id),
+            cashfree_order_id = COALESCE(EXCLUDED.cashfree_order_id, subscriptions.cashfree_order_id),
+            cashfree_payment_id = COALESCE(EXCLUDED.cashfree_payment_id, subscriptions.cashfree_payment_id),
+            current_period_end = COALESCE(EXCLUDED.current_period_end, subscriptions.current_period_end),
+            payment_id = COALESCE(EXCLUDED.payment_id, subscriptions.payment_id),
+            refunded_amount = COALESCE(EXCLUDED.refunded_amount, subscriptions.refunded_amount),
+            last_webhook_event_at = COALESCE(EXCLUDED.last_webhook_event_at, subscriptions.last_webhook_event_at),
             updated_at = EXCLUDED.updated_at
           RETURNING *;
         `;
@@ -3039,6 +3799,13 @@ export const db = {
           sub.verification_amount_cents ?? null, sub.verification_currency || null, sub.consent_accepted_at || null,
           sub.trial_started_at || null, sub.trial_ends_at || null, sub.payment_verification_status,
           sub.razorpay_verification_order_id || null, sub.razorpay_verification_payment_id || null,
+          sub.currency || null, sub.amount ?? null, sub.amount_usd ?? null, sub.amount_inr ?? null,
+          sub.payment_provider || null, providerSubId, providerPlanId,
+          providerOrderId, providerPayId,
+          sub.cashfree_subscription_id || null, sub.cf_subscription_id || null, sub.cashfree_plan_id || null,
+          sub.cashfree_order_id || null, sub.cashfree_payment_id || null,
+          sub.current_period_end || sub.next_billing_at || null, sub.payment_id || null,
+          sub.refunded_amount ?? 0, sub.last_webhook_event_at || null,
           sub.created_at, sub.updated_at
         ]);
         return res.rows[0];
@@ -3054,8 +3821,17 @@ export const db = {
           verification_amount_cents, verification_currency, consent_accepted_at,
           trial_started_at, trial_ends_at, payment_verification_status,
           razorpay_verification_order_id, razorpay_verification_payment_id,
+          currency, amount, amount_usd, amount_inr,
+          payment_provider, provider_subscription_id, provider_plan_id,
+          provider_order_id, provider_payment_id,
+          cashfree_subscription_id, cf_subscription_id, cashfree_plan_id,
+          cashfree_order_id, cashfree_payment_id,
+          current_period_end, payment_id, refunded_amount, last_webhook_event_at,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        )
         ON CONFLICT (workspace_id) DO UPDATE SET
           tier = excluded.tier,
           plan_edition = COALESCE(excluded.plan_edition, subscriptions.plan_edition),
@@ -3080,6 +3856,24 @@ export const db = {
           payment_verification_status = excluded.payment_verification_status,
           razorpay_verification_order_id = COALESCE(excluded.razorpay_verification_order_id, subscriptions.razorpay_verification_order_id),
           razorpay_verification_payment_id = COALESCE(excluded.razorpay_verification_payment_id, subscriptions.razorpay_verification_payment_id),
+          currency = COALESCE(excluded.currency, subscriptions.currency),
+          amount = COALESCE(excluded.amount, subscriptions.amount),
+          amount_usd = COALESCE(excluded.amount_usd, subscriptions.amount_usd),
+          amount_inr = COALESCE(excluded.amount_inr, subscriptions.amount_inr),
+          payment_provider = COALESCE(excluded.payment_provider, subscriptions.payment_provider),
+          provider_subscription_id = COALESCE(excluded.provider_subscription_id, subscriptions.provider_subscription_id),
+          provider_plan_id = COALESCE(excluded.provider_plan_id, subscriptions.provider_plan_id),
+          provider_order_id = COALESCE(excluded.provider_order_id, subscriptions.provider_order_id),
+          provider_payment_id = COALESCE(excluded.provider_payment_id, subscriptions.provider_payment_id),
+          cashfree_subscription_id = COALESCE(excluded.cashfree_subscription_id, subscriptions.cashfree_subscription_id),
+          cf_subscription_id = COALESCE(excluded.cf_subscription_id, subscriptions.cf_subscription_id),
+          cashfree_plan_id = COALESCE(excluded.cashfree_plan_id, subscriptions.cashfree_plan_id),
+          cashfree_order_id = COALESCE(excluded.cashfree_order_id, subscriptions.cashfree_order_id),
+          cashfree_payment_id = COALESCE(excluded.cashfree_payment_id, subscriptions.cashfree_payment_id),
+          current_period_end = COALESCE(excluded.current_period_end, subscriptions.current_period_end),
+          payment_id = COALESCE(excluded.payment_id, subscriptions.payment_id),
+          refunded_amount = COALESCE(excluded.refunded_amount, subscriptions.refunded_amount),
+          last_webhook_event_at = COALESCE(excluded.last_webhook_event_at, subscriptions.last_webhook_event_at),
           updated_at = excluded.updated_at;
       `).run(
         sub.id, sub.workspace_id, sub.user_id, sub.email.toLowerCase().trim(),
@@ -3091,6 +3885,13 @@ export const db = {
         sub.verification_amount_cents ?? null, sub.verification_currency || null, sub.consent_accepted_at || null,
         sub.trial_started_at || null, sub.trial_ends_at || null, sub.payment_verification_status,
         sub.razorpay_verification_order_id || null, sub.razorpay_verification_payment_id || null,
+        sub.currency || null, sub.amount ?? null, sub.amount_usd ?? null, sub.amount_inr ?? null,
+        sub.payment_provider || null, providerSubId, providerPlanId,
+        providerOrderId, providerPayId,
+        sub.cashfree_subscription_id || null, sub.cf_subscription_id || null, sub.cashfree_plan_id || null,
+        sub.cashfree_order_id || null, sub.cashfree_payment_id || null,
+        sub.current_period_end || sub.next_billing_at || null, sub.payment_id || null,
+        sub.refunded_amount ?? 0, sub.last_webhook_event_at || null,
         sub.created_at, sub.updated_at
       );
       return sub;
@@ -3143,6 +3944,16 @@ export const db = {
       } catch (err) {
         return false;
       }
+    },
+
+    async deleteByIdempotencyKey(idempotencyKey: string): Promise<void> {
+      if (!databaseInitialized) await initDatabase();
+      if (!idempotencyKey) return;
+      if (isPostgresActive && pgPool) {
+        await pgPool.query('DELETE FROM webhook_events WHERE idempotency_key = $1', [idempotencyKey]);
+        return;
+      }
+      sqliteDb!.prepare('DELETE FROM webhook_events WHERE idempotency_key = ?').run(idempotencyKey);
     },
 
     async listRecent(limit = 50): Promise<Array<{
@@ -3344,25 +4155,41 @@ export const db = {
     async recordPayment(payment: DbSubscriptionPayment): Promise<DbSubscriptionPayment> {
       if (!databaseInitialized) await initDatabase();
       const rawJson = payment.raw_event ? (typeof payment.raw_event === 'string' ? payment.raw_event : JSON.stringify(payment.raw_event)) : null;
+      const providerPayId = payment.provider_payment_id || payment.cashfree_payment_id || payment.razorpay_payment_id;
 
       if (isPostgresActive && pgPool) {
         await pgPool.query(`
           INSERT INTO subscription_payments (
             id, workspace_id, user_id, subscription_id, razorpay_payment_id,
+            payment_provider, provider_payment_id, provider_order_id, provider_subscription_id,
+            cashfree_payment_id, cashfree_order_id, cashfree_subscription_id,
             currency, amount_usd, amount_cents, converted_inr_amount, fee, tax,
-            settlement_status, raw_event, created_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+            settlement_status, refunded_amount, last_refund_id, raw_event, created_at, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
           ON CONFLICT (razorpay_payment_id) DO UPDATE SET
             settlement_status = EXCLUDED.settlement_status,
+            payment_provider = COALESCE(EXCLUDED.payment_provider, subscription_payments.payment_provider),
+            provider_payment_id = COALESCE(EXCLUDED.provider_payment_id, subscription_payments.provider_payment_id),
+            provider_order_id = COALESCE(EXCLUDED.provider_order_id, subscription_payments.provider_order_id),
+            provider_subscription_id = COALESCE(EXCLUDED.provider_subscription_id, subscription_payments.provider_subscription_id),
+            cashfree_payment_id = COALESCE(EXCLUDED.cashfree_payment_id, subscription_payments.cashfree_payment_id),
+            cashfree_order_id = COALESCE(EXCLUDED.cashfree_order_id, subscription_payments.cashfree_order_id),
+            cashfree_subscription_id = COALESCE(EXCLUDED.cashfree_subscription_id, subscription_payments.cashfree_subscription_id),
             converted_inr_amount = COALESCE(EXCLUDED.converted_inr_amount, subscription_payments.converted_inr_amount),
             fee = COALESCE(EXCLUDED.fee, subscription_payments.fee),
             tax = COALESCE(EXCLUDED.tax, subscription_payments.tax),
+            refunded_amount = COALESCE(EXCLUDED.refunded_amount, subscription_payments.refunded_amount),
+            last_refund_id = COALESCE(EXCLUDED.last_refund_id, subscription_payments.last_refund_id),
             raw_event = COALESCE(EXCLUDED.raw_event, subscription_payments.raw_event),
             updated_at = EXCLUDED.updated_at;
         `, [
           payment.id, payment.workspace_id, payment.user_id || null, payment.subscription_id, payment.razorpay_payment_id,
+          payment.payment_provider || null, providerPayId, payment.provider_order_id || payment.cashfree_order_id || null,
+          payment.provider_subscription_id || payment.cashfree_subscription_id || null,
+          payment.cashfree_payment_id || null, payment.cashfree_order_id || null, payment.cashfree_subscription_id || null,
           payment.currency || 'USD', payment.amount_usd, payment.amount_cents, payment.converted_inr_amount || null,
-          payment.fee || null, payment.tax || null, payment.settlement_status || 'pending', rawJson,
+          payment.fee || null, payment.tax || null, payment.settlement_status || 'pending',
+          payment.refunded_amount ?? 0, payment.last_refund_id || null, rawJson,
           payment.created_at, payment.updated_at
         ]);
         return payment;
@@ -3371,20 +4198,35 @@ export const db = {
       sqliteDb!.prepare(`
         INSERT INTO subscription_payments (
           id, workspace_id, user_id, subscription_id, razorpay_payment_id,
+          payment_provider, provider_payment_id, provider_order_id, provider_subscription_id,
+          cashfree_payment_id, cashfree_order_id, cashfree_subscription_id,
           currency, amount_usd, amount_cents, converted_inr_amount, fee, tax,
-          settlement_status, raw_event, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          settlement_status, refunded_amount, last_refund_id, raw_event, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (razorpay_payment_id) DO UPDATE SET
           settlement_status = excluded.settlement_status,
+          payment_provider = COALESCE(excluded.payment_provider, subscription_payments.payment_provider),
+          provider_payment_id = COALESCE(excluded.provider_payment_id, subscription_payments.provider_payment_id),
+          provider_order_id = COALESCE(excluded.provider_order_id, subscription_payments.provider_order_id),
+          provider_subscription_id = COALESCE(excluded.provider_subscription_id, subscription_payments.provider_subscription_id),
+          cashfree_payment_id = COALESCE(excluded.cashfree_payment_id, subscription_payments.cashfree_payment_id),
+          cashfree_order_id = COALESCE(excluded.cashfree_order_id, subscription_payments.cashfree_order_id),
+          cashfree_subscription_id = COALESCE(excluded.cashfree_subscription_id, subscription_payments.cashfree_subscription_id),
           converted_inr_amount = COALESCE(excluded.converted_inr_amount, subscription_payments.converted_inr_amount),
           fee = COALESCE(excluded.fee, subscription_payments.fee),
           tax = COALESCE(excluded.tax, subscription_payments.tax),
+          refunded_amount = COALESCE(excluded.refunded_amount, subscription_payments.refunded_amount),
+          last_refund_id = COALESCE(excluded.last_refund_id, subscription_payments.last_refund_id),
           raw_event = COALESCE(excluded.raw_event, subscription_payments.raw_event),
           updated_at = excluded.updated_at;
       `).run(
         payment.id, payment.workspace_id, payment.user_id || null, payment.subscription_id, payment.razorpay_payment_id,
+        payment.payment_provider || null, providerPayId, payment.provider_order_id || payment.cashfree_order_id || null,
+        payment.provider_subscription_id || payment.cashfree_subscription_id || null,
+        payment.cashfree_payment_id || null, payment.cashfree_order_id || null, payment.cashfree_subscription_id || null,
         payment.currency || 'USD', payment.amount_usd, payment.amount_cents, payment.converted_inr_amount || null,
-        payment.fee || null, payment.tax || null, payment.settlement_status || 'pending', rawJson,
+        payment.fee || null, payment.tax || null, payment.settlement_status || 'pending',
+        payment.refunded_amount ?? 0, payment.last_refund_id || null, rawJson,
         payment.created_at, payment.updated_at
       );
       return payment;
@@ -3408,14 +4250,14 @@ export const db = {
       if (!databaseInitialized) await initDatabase();
       if (isPostgresActive && pgPool) {
         const res = await pgPool.query(
-          'SELECT * FROM subscription_payments WHERE razorpay_payment_id = $1',
+          'SELECT * FROM subscription_payments WHERE razorpay_payment_id = $1 OR provider_payment_id = $1 OR cashfree_payment_id = $1 LIMIT 1',
           [paymentId]
         );
         return res.rows[0] || null;
       }
       return (sqliteDb!.prepare(
-        'SELECT * FROM subscription_payments WHERE razorpay_payment_id = ?'
-      ).get(paymentId) as unknown as DbSubscriptionPayment) || null;
+        'SELECT * FROM subscription_payments WHERE razorpay_payment_id = ? OR provider_payment_id = ? OR cashfree_payment_id = ? LIMIT 1'
+      ).get(paymentId, paymentId, paymentId) as unknown as DbSubscriptionPayment) || null;
     },
 
     async updateSettlement(paymentId: string, updates: Partial<DbSubscriptionPayment>): Promise<void> {
@@ -3428,9 +4270,16 @@ export const db = {
             converted_inr_amount = COALESCE($2, converted_inr_amount),
             fee = COALESCE($3, fee),
             tax = COALESCE($4, tax),
-            updated_at = $5
-          WHERE razorpay_payment_id = $6
-        `, [updates.settlement_status || null, updates.converted_inr_amount || null, updates.fee || null, updates.tax || null, now, paymentId]);
+            refunded_amount = COALESCE($5, refunded_amount),
+            last_refund_id = COALESCE($6, last_refund_id),
+            updated_at = $7
+          WHERE razorpay_payment_id = $8 OR provider_payment_id = $8 OR cashfree_payment_id = $8
+        `, [
+          updates.settlement_status || null, updates.converted_inr_amount || null,
+          updates.fee || null, updates.tax || null,
+          updates.refunded_amount ?? null, updates.last_refund_id || null,
+          now, paymentId
+        ]);
         return;
       }
       sqliteDb!.prepare(`
@@ -3439,9 +4288,16 @@ export const db = {
           converted_inr_amount = COALESCE(?, converted_inr_amount),
           fee = COALESCE(?, fee),
           tax = COALESCE(?, tax),
+          refunded_amount = COALESCE(?, refunded_amount),
+          last_refund_id = COALESCE(?, last_refund_id),
           updated_at = ?
-        WHERE razorpay_payment_id = ?
-      `).run(updates.settlement_status || null, updates.converted_inr_amount || null, updates.fee || null, updates.tax || null, now, paymentId);
+        WHERE razorpay_payment_id = ? OR provider_payment_id = ? OR cashfree_payment_id = ?
+      `).run(
+        updates.settlement_status || null, updates.converted_inr_amount || null,
+        updates.fee || null, updates.tax || null,
+        updates.refunded_amount ?? null, updates.last_refund_id || null,
+        now, paymentId, paymentId, paymentId
+      );
     },
 
     async listAll(): Promise<DbSubscriptionPayment[]> {
@@ -4337,6 +5193,20 @@ export const db = {
             error: 'Duplicate send blocked: this approved message is currently being dispatched.'
           };
         }
+        return {
+          allowed: false,
+          statusCode: 409,
+          code: 'MESSAGE_SEND_INTERRUPTED',
+          error: 'Previous send attempt ended without provider confirmation (delivery unknown). Automatic retry is blocked — reconcile delivery status before retrying.'
+        };
+      }
+      if ((approval.status as string) === 'delivery_unknown') {
+        return {
+          allowed: false,
+          statusCode: 409,
+          code: 'MESSAGE_DELIVERY_UNKNOWN',
+          error: 'Delivery status for this message is unknown. Automatic retry is blocked — an authorized admin must reconcile it before retrying.'
+        };
       }
       if (approval.status === 'revoked') {
         return {
@@ -4595,6 +5465,106 @@ export const db = {
       return info.changes === 1;
     },
 
+    async resolveReconciledSent(
+      workspaceId: string,
+      messageId: string,
+      providerMessageId: string,
+      actor: { userId?: string | null; email?: string | null },
+      note?: string | null
+    ): Promise<boolean> {
+      if (!databaseInitialized) await initDatabase();
+      const id = this.buildId(workspaceId, messageId);
+      const nowIso = new Date().toISOString();
+      const applyUpdate = (existing: DbMessageApproval): DbMessageApproval => ({
+        ...existing,
+        status: 'sent',
+        claim_token: null,
+        claimed_at: null,
+        sent_at: existing.sent_at || nowIso,
+        provider_message_id: providerMessageId,
+        reconciled_by_user_id: actor.userId || null,
+        reconciled_by_email: actor.email || null,
+        reconciled_at: nowIso,
+        reconciliation_note: note || null
+      });
+
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          'SELECT * FROM retention_actions WHERE id = $1 AND workspace_id = $2 AND action_type = $3 LIMIT 1',
+          [id, workspaceId, 'outbound_message_approval']
+        );
+        const existing = this.parseRow(res.rows[0]);
+        if (!existing) return false;
+        const updated = applyUpdate(existing);
+        await pgPool.query(
+          'UPDATE retention_actions SET status = $1, notes = $2, updated_at = $3 WHERE id = $4 AND workspace_id = $5 AND action_type = $6',
+          ['sent', JSON.stringify(updated), nowIso, existing.id, workspaceId, 'outbound_message_approval']
+        );
+        return true;
+      }
+
+      const row = sqliteDb!.prepare(
+        'SELECT * FROM retention_actions WHERE id = ? AND workspace_id = ? AND action_type = ? LIMIT 1'
+      ).get(id, workspaceId, 'outbound_message_approval') || null;
+      const existing = this.parseRow(row);
+      if (!existing) return false;
+      const updated = applyUpdate(existing);
+      sqliteDb!.prepare(
+        'UPDATE retention_actions SET status = ?, notes = ?, updated_at = ? WHERE id = ? AND workspace_id = ? AND action_type = ?'
+      ).run('sent', JSON.stringify(updated), nowIso, existing.id, workspaceId, 'outbound_message_approval');
+      return true;
+    },
+
+    async resolveReconciledNotSent(
+      workspaceId: string,
+      messageId: string,
+      actor: { userId?: string | null; email?: string | null },
+      note?: string | null
+    ): Promise<boolean> {
+      if (!databaseInitialized) await initDatabase();
+      const id = this.buildId(workspaceId, messageId);
+      const nowIso = new Date().toISOString();
+      const applyRevoke = (existing: DbMessageApproval): DbMessageApproval => ({
+        ...existing,
+        status: 'revoked',
+        claim_token: null,
+        claimed_at: null,
+        revoked_by_user_id: actor.userId || null,
+        revoked_by_email: actor.email || null,
+        revoked_at: nowIso,
+        reconciled_by_user_id: actor.userId || null,
+        reconciled_by_email: actor.email || null,
+        reconciled_at: nowIso,
+        reconciliation_note: note || null
+      });
+
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          'SELECT * FROM retention_actions WHERE id = $1 AND workspace_id = $2 AND action_type = $3 LIMIT 1',
+          [id, workspaceId, 'outbound_message_approval']
+        );
+        const existing = this.parseRow(res.rows[0]);
+        if (!existing || existing.status === 'sent') return false;
+        const updated = applyRevoke(existing);
+        await pgPool.query(
+          'UPDATE retention_actions SET status = $1, notes = $2, updated_at = $3 WHERE id = $4 AND workspace_id = $5 AND action_type = $6',
+          ['revoked', JSON.stringify(updated), nowIso, existing.id, workspaceId, 'outbound_message_approval']
+        );
+        return true;
+      }
+
+      const row = sqliteDb!.prepare(
+        'SELECT * FROM retention_actions WHERE id = ? AND workspace_id = ? AND action_type = ? LIMIT 1'
+      ).get(id, workspaceId, 'outbound_message_approval') || null;
+      const existing = this.parseRow(row);
+      if (!existing || existing.status === 'sent') return false;
+      const updated = applyRevoke(existing);
+      sqliteDb!.prepare(
+        "UPDATE retention_actions SET status = ?, notes = ?, updated_at = ? WHERE id = ? AND workspace_id = ? AND action_type = ? AND status != 'sent'"
+      ).run('revoked', JSON.stringify(updated), nowIso, existing.id, workspaceId, 'outbound_message_approval');
+      return true;
+    },
+
     async verifyForDispatch(params: {
       workspaceId: string;
       messageId: string;
@@ -4608,6 +5578,1210 @@ export const db = {
     > {
       const approval = await this.get(params.workspaceId, params.messageId);
       return this.evaluateApprovalRecord(approval, params);
+    },
+
+    async listByWorkspace(workspaceId: string): Promise<DbMessageApproval[]> {
+      if (!databaseInitialized) await initDatabase();
+      let rows: any[] = [];
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          'SELECT * FROM retention_actions WHERE workspace_id = $1 AND action_type = $2',
+          [workspaceId, 'outbound_message_approval']
+        );
+        rows = res.rows;
+      } else {
+        rows = sqliteDb!.prepare(
+          'SELECT * FROM retention_actions WHERE workspace_id = ? AND action_type = ?'
+        ).all(workspaceId, 'outbound_message_approval') as any[];
+      }
+      return rows
+        .map((row) => this.parseRow(row))
+        .filter((item): item is DbMessageApproval => Boolean(item && item.workspace_id === workspaceId));
+    }
+  },
+
+  /**
+   * Persistent per-workspace Weekly Top 5 Attention Brief storage.
+   * Reuses `retention_actions` with `action_type = 'weekly_attention_brief'` so zero DDL migration is required
+   * and workspace deletion automatically cleans it up alongside customer retention actions.
+   */
+  weeklyBriefs: {
+    buildId(workspaceId: string): string {
+      const digest = crypto
+        .createHash('sha256')
+        .update(`weekly_brief\0${workspaceId}`)
+        .digest('hex')
+        .slice(0, 40);
+      return `wkly_${digest}`;
+    },
+
+    async getLatest(workspaceId: string): Promise<any | null> {
+      if (!databaseInitialized) await initDatabase();
+      const id = this.buildId(workspaceId);
+      let row: any = null;
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          'SELECT * FROM retention_actions WHERE id = $1 AND workspace_id = $2 AND action_type = $3 LIMIT 1',
+          [id, workspaceId, 'weekly_attention_brief']
+        );
+        row = res.rows[0] || null;
+      } else {
+        row = sqliteDb!.prepare(
+          'SELECT * FROM retention_actions WHERE id = ? AND workspace_id = ? AND action_type = ? LIMIT 1'
+        ).get(id, workspaceId, 'weekly_attention_brief') || null;
+      }
+      if (!row || row.workspace_id !== workspaceId || !row.notes) return null;
+      try {
+        const parsed = JSON.parse(String(row.notes));
+        if (!parsed || parsed.workspaceId !== workspaceId) return null;
+        return parsed;
+      } catch {
+        return null;
+      }
+    },
+
+    async upsert(workspaceId: string, brief: any): Promise<any> {
+      if (!databaseInitialized) await initDatabase();
+      const id = this.buildId(workspaceId);
+      const nowIso = new Date().toISOString();
+      const normalized = {
+        ...brief,
+        id: brief.id || id,
+        workspaceId,
+        updatedAt: brief.updatedAt || nowIso
+      };
+      const serialized = JSON.stringify(normalized);
+      const title = String(normalized.title || 'Weekly Attention Brief');
+
+      if (isPostgresActive && pgPool) {
+        await pgPool.query(
+          `INSERT INTO retention_actions (
+            id, workspace_id, customer_id, action_type, status, recommended_action, notes, created_at, updated_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+          ON CONFLICT (id) DO UPDATE SET
+            status = EXCLUDED.status,
+            recommended_action = EXCLUDED.recommended_action,
+            notes = EXCLUDED.notes,
+            updated_at = EXCLUDED.updated_at
+          WHERE retention_actions.workspace_id = EXCLUDED.workspace_id`,
+          [id, workspaceId, 'workspace_brief', 'weekly_attention_brief', 'completed', title, serialized, normalized.generatedAt || nowIso, nowIso]
+        );
+      } else {
+        sqliteDb!.prepare(
+          `INSERT INTO retention_actions (
+            id, workspace_id, customer_id, action_type, status, recommended_action, notes, created_at, updated_at
+          ) VALUES (?,?,?,?,?,?,?,?,?)
+          ON CONFLICT (id) DO UPDATE SET
+            status = excluded.status,
+            recommended_action = excluded.recommended_action,
+            notes = excluded.notes,
+            updated_at = excluded.updated_at
+          WHERE retention_actions.workspace_id = excluded.workspace_id`
+        ).run(id, workspaceId, 'workspace_brief', 'weekly_attention_brief', 'completed', title, serialized, normalized.generatedAt || nowIso, nowIso);
+      }
+      return normalized;
+    }
+  },
+
+  /**
+   * Durable canonical retention message drafts (survives brief refresh, page reload, and server restart).
+   * Preserves user-edited subject/body, canonical message IDs, and rejected/approved/queued/sent state.
+   */
+  retentionMessages: {
+    mapRow(row: any): DbRetentionMessage | null {
+      if (!row) return null;
+      const validStatuses = new Set(['ready', 'approved', 'queued', 'sending', 'delivery_unknown', 'copied', 'sent', 'failed', 'rejected']);
+      const rawStatus = String(row.status || 'ready').toLowerCase();
+      const status = (
+        rawStatus === 'draft'
+          ? 'ready'
+          : rawStatus === 'processing'
+            ? 'sending'
+            : rawStatus === 'unknown' || rawStatus === 'ambiguous'
+              ? 'delivery_unknown'
+              : validStatuses.has(rawStatus)
+                ? rawStatus
+                : 'ready'
+      ) as DbRetentionMessage['status'];
+      return {
+        id: String(row.id),
+        workspace_id: String(row.workspace_id),
+        customer_id: String(row.customer_id),
+        customer_name: String(row.customer_name || ''),
+        company_name: row.company_name || null,
+        customer_email: String(row.customer_email || ''),
+        customer_phone: row.customer_phone || null,
+        channel: row.channel === 'whatsapp' ? 'whatsapp' : 'email',
+        subject: row.subject ?? null,
+        content: String(row.content || ''),
+        generated_subject: row.generated_subject ?? null,
+        generated_content: row.generated_content ?? null,
+        content_source: row.content_source === 'user_edited' || row.is_user_edited === true || row.is_user_edited === 1 ? 'user_edited' : 'generated',
+        is_user_edited: Boolean(row.is_user_edited === true || row.is_user_edited === 1 || row.content_source === 'user_edited'),
+        edited_by_user_id: row.edited_by_user_id || null,
+        edited_by_email: row.edited_by_email || null,
+        edited_at: row.edited_at || null,
+        purpose: row.purpose || null,
+        lifecycle_key: row.lifecycle_key || null,
+        reason: String(row.reason || ''),
+        status,
+        mrr_protected: row.mrr_protected !== null && row.mrr_protected !== undefined ? Number(row.mrr_protected) : null,
+        approved_by_user_id: row.approved_by_user_id || null,
+        approved_by_email: row.approved_by_email || null,
+        approved_at: row.approved_at || null,
+        revoked_by_user_id: row.revoked_by_user_id || null,
+        revoked_by_email: row.revoked_by_email || null,
+        revoked_at: row.revoked_at || null,
+        rejected_by_user_id: row.rejected_by_user_id || null,
+        rejected_by_email: row.rejected_by_email || null,
+        rejected_at: row.rejected_at || null,
+        copied_at: row.copied_at || null,
+        queued_at: row.queued_at || null,
+        sent_at: row.sent_at || null,
+        sent_via: row.sent_via || null,
+        provider_message_id: row.provider_message_id || null,
+        delivery_status: row.delivery_status || null,
+        failed_at: row.failed_at || null,
+        failure_reason: row.failure_reason || null,
+        last_attempt_at: row.last_attempt_at || null,
+        reconciled_by_user_id: row.reconciled_by_user_id || null,
+        reconciled_by_email: row.reconciled_by_email || null,
+        reconciled_at: row.reconciled_at || null,
+        reconciliation_note: row.reconciliation_note || null,
+        created_at: String(row.created_at),
+        updated_at: String(row.updated_at)
+      };
+    },
+
+    async get(workspaceId: string, messageId: string): Promise<DbRetentionMessage | null> {
+      if (!databaseInitialized) await initDatabase();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          'SELECT * FROM retention_messages WHERE id = $1 AND workspace_id = $2 LIMIT 1',
+          [messageId, workspaceId]
+        );
+        return this.mapRow(res.rows[0]);
+      }
+      const row = sqliteDb!.prepare(
+        'SELECT * FROM retention_messages WHERE id = ? AND workspace_id = ? LIMIT 1'
+      ).get(messageId, workspaceId);
+      return this.mapRow(row);
+    },
+
+    async listByWorkspace(workspaceId: string): Promise<DbRetentionMessage[]> {
+      if (!databaseInitialized) await initDatabase();
+      let rows: any[] = [];
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          'SELECT * FROM retention_messages WHERE workspace_id = $1 ORDER BY updated_at DESC, id ASC',
+          [workspaceId]
+        );
+        rows = res.rows;
+      } else {
+        rows = sqliteDb!.prepare(
+          'SELECT * FROM retention_messages WHERE workspace_id = ? ORDER BY updated_at DESC, id ASC'
+        ).all(workspaceId) as any[];
+      }
+      return rows.map((r) => this.mapRow(r)).filter((m): m is DbRetentionMessage => Boolean(m && m.workspace_id === workspaceId));
+    },
+
+    async upsertGenerated(entry: {
+      id: string;
+      workspaceId: string;
+      customerId: string;
+      customerName: string;
+      companyName?: string | null;
+      customerEmail: string;
+      customerPhone?: string | null;
+      channel: 'whatsapp' | 'email';
+      subject?: string | null;
+      content: string;
+      purpose?: string | null;
+      lifecycleKey?: string | null;
+      reason: string;
+      mrrProtected?: number | null;
+      createdAt?: string;
+    }): Promise<DbRetentionMessage> {
+      if (!databaseInitialized) await initDatabase();
+      const nowIso = new Date().toISOString();
+      const existing = await this.get(entry.workspaceId, entry.id);
+      if (existing) {
+        const preserveContent =
+          existing.is_user_edited ||
+          existing.content_source === 'user_edited' ||
+          ['approved', 'queued', 'sending', 'delivery_unknown', 'sent', 'rejected'].includes(existing.status);
+        const nextSubject = preserveContent ? existing.subject : (entry.subject ?? existing.subject ?? null);
+        const nextContent = preserveContent ? existing.content : entry.content;
+        const nextReason = preserveContent && existing.reason ? existing.reason : (entry.reason || existing.reason);
+        const nextPurpose = existing.purpose || entry.purpose || null;
+        if (isPostgresActive && pgPool) {
+          const res = await pgPool.query(
+            `UPDATE retention_messages SET
+              customer_name = $1, company_name = $2, customer_email = $3, customer_phone = $4,
+              subject = $5, content = $6, generated_subject = $7, generated_content = $8,
+              purpose = $9, reason = $10, mrr_protected = $11, updated_at = $12
+             WHERE id = $13 AND workspace_id = $14
+             RETURNING *`,
+            [
+              entry.customerName || existing.customer_name,
+              entry.companyName ?? existing.company_name ?? null,
+              entry.customerEmail || existing.customer_email,
+              entry.customerPhone ?? existing.customer_phone ?? null,
+              nextSubject,
+              nextContent,
+              entry.subject ?? existing.generated_subject ?? null,
+              entry.content,
+              nextPurpose,
+              nextReason,
+              entry.mrrProtected ?? existing.mrr_protected ?? null,
+              nowIso,
+              entry.id,
+              entry.workspaceId
+            ]
+          );
+          return this.mapRow(res.rows[0])!;
+        }
+        sqliteDb!.prepare(
+          `UPDATE retention_messages SET
+            customer_name = ?, company_name = ?, customer_email = ?, customer_phone = ?,
+            subject = ?, content = ?, generated_subject = ?, generated_content = ?,
+            purpose = ?, reason = ?, mrr_protected = ?, updated_at = ?
+           WHERE id = ? AND workspace_id = ?`
+        ).run(
+          entry.customerName || existing.customer_name,
+          entry.companyName ?? existing.company_name ?? null,
+          entry.customerEmail || existing.customer_email,
+          entry.customerPhone ?? existing.customer_phone ?? null,
+          nextSubject,
+          nextContent,
+          entry.subject ?? existing.generated_subject ?? null,
+          entry.content,
+          nextPurpose,
+          nextReason,
+          entry.mrrProtected ?? existing.mrr_protected ?? null,
+          nowIso,
+          entry.id,
+          entry.workspaceId
+        );
+        return (await this.get(entry.workspaceId, entry.id))!;
+      }
+
+      const createdAt = entry.createdAt || nowIso;
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          `INSERT INTO retention_messages (
+            id, workspace_id, customer_id, customer_name, company_name, customer_email, customer_phone,
+            channel, subject, content, generated_subject, generated_content, content_source, is_user_edited,
+            purpose, lifecycle_key, reason, status, mrr_protected, delivery_status, created_at, updated_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'generated',FALSE,$13,$14,$15,'ready',$16,'not_connected',$17,$18)
+          ON CONFLICT (id) DO NOTHING
+          RETURNING *`,
+          [
+            entry.id,
+            entry.workspaceId,
+            entry.customerId,
+            entry.customerName || 'Customer',
+            entry.companyName ?? null,
+            entry.customerEmail || '',
+            entry.customerPhone ?? null,
+            entry.channel,
+            entry.subject ?? null,
+            entry.content,
+            entry.subject ?? null,
+            entry.content,
+            entry.purpose ?? null,
+            entry.lifecycleKey ?? null,
+            entry.reason || '',
+            entry.mrrProtected ?? null,
+            createdAt,
+            nowIso
+          ]
+        );
+        if (res.rows[0]) return this.mapRow(res.rows[0])!;
+        return (await this.get(entry.workspaceId, entry.id))!;
+      }
+
+      sqliteDb!.prepare(
+        `INSERT OR IGNORE INTO retention_messages (
+          id, workspace_id, customer_id, customer_name, company_name, customer_email, customer_phone,
+          channel, subject, content, generated_subject, generated_content, content_source, is_user_edited,
+          purpose, lifecycle_key, reason, status, mrr_protected, delivery_status, created_at, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'generated',0,?,?,?,'ready',?,'not_connected',?,?)`
+      ).run(
+        entry.id,
+        entry.workspaceId,
+        entry.customerId,
+        entry.customerName || 'Customer',
+        entry.companyName ?? null,
+        entry.customerEmail || '',
+        entry.customerPhone ?? null,
+        entry.channel,
+        entry.subject ?? null,
+        entry.content,
+        entry.subject ?? null,
+        entry.content,
+        entry.purpose ?? null,
+        entry.lifecycleKey ?? null,
+        entry.reason || '',
+        entry.mrrProtected ?? null,
+        createdAt,
+        nowIso
+      );
+      return (await this.get(entry.workspaceId, entry.id))!;
+    },
+
+    async save(msg: DbRetentionMessage): Promise<DbRetentionMessage> {
+      if (!databaseInitialized) await initDatabase();
+      const nowIso = msg.updated_at || new Date().toISOString();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          `INSERT INTO retention_messages (
+            id, workspace_id, customer_id, customer_name, company_name, customer_email, customer_phone,
+            channel, subject, content, generated_subject, generated_content, content_source, is_user_edited,
+            edited_by_user_id, edited_by_email, edited_at, purpose, lifecycle_key, reason, status, mrr_protected,
+            approved_by_user_id, approved_by_email, approved_at,
+            revoked_by_user_id, revoked_by_email, revoked_at,
+            rejected_by_user_id, rejected_by_email, rejected_at,
+            copied_at, queued_at, sent_at, sent_via, provider_message_id, delivery_status,
+            failed_at, failure_reason, last_attempt_at,
+            reconciled_by_user_id, reconciled_by_email, reconciled_at, reconciliation_note,
+            created_at, updated_at
+          ) VALUES (
+            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,
+            $23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45,$46
+          )
+          ON CONFLICT (id) DO UPDATE SET
+            customer_name = EXCLUDED.customer_name,
+            company_name = EXCLUDED.company_name,
+            customer_email = EXCLUDED.customer_email,
+            customer_phone = EXCLUDED.customer_phone,
+            subject = EXCLUDED.subject,
+            content = EXCLUDED.content,
+            generated_subject = EXCLUDED.generated_subject,
+            generated_content = EXCLUDED.generated_content,
+            content_source = EXCLUDED.content_source,
+            is_user_edited = EXCLUDED.is_user_edited,
+            edited_by_user_id = EXCLUDED.edited_by_user_id,
+            edited_by_email = EXCLUDED.edited_by_email,
+            edited_at = EXCLUDED.edited_at,
+            purpose = EXCLUDED.purpose,
+            lifecycle_key = EXCLUDED.lifecycle_key,
+            reason = EXCLUDED.reason,
+            status = EXCLUDED.status,
+            mrr_protected = EXCLUDED.mrr_protected,
+            approved_by_user_id = EXCLUDED.approved_by_user_id,
+            approved_by_email = EXCLUDED.approved_by_email,
+            approved_at = EXCLUDED.approved_at,
+            revoked_by_user_id = EXCLUDED.revoked_by_user_id,
+            revoked_by_email = EXCLUDED.revoked_by_email,
+            revoked_at = EXCLUDED.revoked_at,
+            rejected_by_user_id = EXCLUDED.rejected_by_user_id,
+            rejected_by_email = EXCLUDED.rejected_by_email,
+            rejected_at = EXCLUDED.rejected_at,
+            copied_at = EXCLUDED.copied_at,
+            queued_at = EXCLUDED.queued_at,
+            sent_at = EXCLUDED.sent_at,
+            sent_via = EXCLUDED.sent_via,
+            provider_message_id = EXCLUDED.provider_message_id,
+            delivery_status = EXCLUDED.delivery_status,
+            failed_at = EXCLUDED.failed_at,
+            failure_reason = EXCLUDED.failure_reason,
+            last_attempt_at = EXCLUDED.last_attempt_at,
+            reconciled_by_user_id = EXCLUDED.reconciled_by_user_id,
+            reconciled_by_email = EXCLUDED.reconciled_by_email,
+            reconciled_at = EXCLUDED.reconciled_at,
+            reconciliation_note = EXCLUDED.reconciliation_note,
+            updated_at = EXCLUDED.updated_at
+          WHERE retention_messages.workspace_id = EXCLUDED.workspace_id
+          RETURNING *`,
+          [
+            msg.id, msg.workspace_id, msg.customer_id, msg.customer_name, msg.company_name ?? null,
+            msg.customer_email, msg.customer_phone ?? null, msg.channel, msg.subject ?? null, msg.content,
+            msg.generated_subject ?? null, msg.generated_content ?? null, msg.content_source, Boolean(msg.is_user_edited),
+            msg.edited_by_user_id ?? null, msg.edited_by_email ?? null, msg.edited_at ?? null,
+            msg.purpose ?? null, msg.lifecycle_key ?? null, msg.reason, msg.status, msg.mrr_protected ?? null,
+            msg.approved_by_user_id ?? null, msg.approved_by_email ?? null, msg.approved_at ?? null,
+            msg.revoked_by_user_id ?? null, msg.revoked_by_email ?? null, msg.revoked_at ?? null,
+            msg.rejected_by_user_id ?? null, msg.rejected_by_email ?? null, msg.rejected_at ?? null,
+            msg.copied_at ?? null, msg.queued_at ?? null, msg.sent_at ?? null, msg.sent_via ?? null,
+            msg.provider_message_id ?? null, msg.delivery_status ?? null, msg.failed_at ?? null,
+            msg.failure_reason ?? null, msg.last_attempt_at ?? null,
+            msg.reconciled_by_user_id ?? null, msg.reconciled_by_email ?? null, msg.reconciled_at ?? null, msg.reconciliation_note ?? null,
+            msg.created_at, nowIso
+          ]
+        );
+        return this.mapRow(res.rows[0])!;
+      }
+
+      sqliteDb!.prepare(
+        `INSERT INTO retention_messages (
+          id, workspace_id, customer_id, customer_name, company_name, customer_email, customer_phone,
+          channel, subject, content, generated_subject, generated_content, content_source, is_user_edited,
+          edited_by_user_id, edited_by_email, edited_at, purpose, lifecycle_key, reason, status, mrr_protected,
+          approved_by_user_id, approved_by_email, approved_at,
+          revoked_by_user_id, revoked_by_email, revoked_at,
+          rejected_by_user_id, rejected_by_email, rejected_at,
+          copied_at, queued_at, sent_at, sent_via, provider_message_id, delivery_status,
+          failed_at, failure_reason, last_attempt_at,
+          reconciled_by_user_id, reconciled_by_email, reconciled_at, reconciliation_note,
+          created_at, updated_at
+        ) VALUES (
+          ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+        )
+        ON CONFLICT (id) DO UPDATE SET
+          customer_name = excluded.customer_name,
+          company_name = excluded.company_name,
+          customer_email = excluded.customer_email,
+          customer_phone = excluded.customer_phone,
+          subject = excluded.subject,
+          content = excluded.content,
+          generated_subject = excluded.generated_subject,
+          generated_content = excluded.generated_content,
+          content_source = excluded.content_source,
+          is_user_edited = excluded.is_user_edited,
+          edited_by_user_id = excluded.edited_by_user_id,
+          edited_by_email = excluded.edited_by_email,
+          edited_at = excluded.edited_at,
+          purpose = excluded.purpose,
+          lifecycle_key = excluded.lifecycle_key,
+          reason = excluded.reason,
+          status = excluded.status,
+          mrr_protected = excluded.mrr_protected,
+          approved_by_user_id = excluded.approved_by_user_id,
+          approved_by_email = excluded.approved_by_email,
+          approved_at = excluded.approved_at,
+          revoked_by_user_id = excluded.revoked_by_user_id,
+          revoked_by_email = excluded.revoked_by_email,
+          revoked_at = excluded.revoked_at,
+          rejected_by_user_id = excluded.rejected_by_user_id,
+          rejected_by_email = excluded.rejected_by_email,
+          rejected_at = excluded.rejected_at,
+          copied_at = excluded.copied_at,
+          queued_at = excluded.queued_at,
+          sent_at = excluded.sent_at,
+          sent_via = excluded.sent_via,
+          provider_message_id = excluded.provider_message_id,
+          delivery_status = excluded.delivery_status,
+          failed_at = excluded.failed_at,
+          failure_reason = excluded.failure_reason,
+          last_attempt_at = excluded.last_attempt_at,
+          reconciled_by_user_id = excluded.reconciled_by_user_id,
+          reconciled_by_email = excluded.reconciled_by_email,
+          reconciled_at = excluded.reconciled_at,
+          reconciliation_note = excluded.reconciliation_note,
+          updated_at = excluded.updated_at
+        WHERE retention_messages.workspace_id = excluded.workspace_id`
+      ).run(
+        msg.id, msg.workspace_id, msg.customer_id, msg.customer_name, msg.company_name ?? null,
+        msg.customer_email, msg.customer_phone ?? null, msg.channel, msg.subject ?? null, msg.content,
+        msg.generated_subject ?? null, msg.generated_content ?? null, msg.content_source, msg.is_user_edited ? 1 : 0,
+        msg.edited_by_user_id ?? null, msg.edited_by_email ?? null, msg.edited_at ?? null,
+        msg.purpose ?? null, msg.lifecycle_key ?? null, msg.reason, msg.status, msg.mrr_protected ?? null,
+        msg.approved_by_user_id ?? null, msg.approved_by_email ?? null, msg.approved_at ?? null,
+        msg.revoked_by_user_id ?? null, msg.revoked_by_email ?? null, msg.revoked_at ?? null,
+        msg.rejected_by_user_id ?? null, msg.rejected_by_email ?? null, msg.rejected_at ?? null,
+        msg.copied_at ?? null, msg.queued_at ?? null, msg.sent_at ?? null, msg.sent_via ?? null,
+        msg.provider_message_id ?? null, msg.delivery_status ?? null, msg.failed_at ?? null,
+        msg.failure_reason ?? null, msg.last_attempt_at ?? null,
+        msg.reconciled_by_user_id ?? null, msg.reconciled_by_email ?? null, msg.reconciled_at ?? null, msg.reconciliation_note ?? null,
+        msg.created_at, nowIso
+      );
+      return (await this.get(msg.workspace_id, msg.id))!;
+    },
+
+    async findByProviderMessageId(providerMessageId: string): Promise<DbRetentionMessage | null> {
+      if (!providerMessageId) return null;
+      if (!databaseInitialized) await initDatabase();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          'SELECT * FROM retention_messages WHERE provider_message_id = $1 LIMIT 1',
+          [providerMessageId]
+        );
+        return this.mapRow(res.rows[0]);
+      }
+      const row = sqliteDb!.prepare(
+        'SELECT * FROM retention_messages WHERE provider_message_id = ? LIMIT 1'
+      ).get(providerMessageId);
+      return this.mapRow(row);
+    },
+
+    async syncStatusFromQueue(params: {
+      workspaceId: string;
+      messageId: string;
+      status: 'queued' | 'sending' | 'delivery_unknown' | 'sent' | 'failed';
+      providerMessageId?: string | null;
+      sentVia?: string | null;
+      deliveryStatus?: string | null;
+      error?: string | null;
+      sentAt?: string | null;
+      failedAt?: string | null;
+      queuedAt?: string | null;
+      lastAttemptAt?: string | null;
+    }): Promise<void> {
+      if (!databaseInitialized) await initDatabase();
+      const existing = await this.get(params.workspaceId, params.messageId);
+      if (!existing) return;
+      if (existing.status === 'sent' && params.status !== 'sent') return;
+      if (existing.status === 'rejected' && params.status === 'queued') return;
+      const nowIso = new Date().toISOString();
+      const nextDeliveryStatus =
+        params.deliveryStatus ??
+        (params.status === 'sent'
+          ? 'accepted'
+          : params.status === 'delivery_unknown'
+            ? 'unknown'
+            : params.status === 'failed'
+              ? 'failed'
+              : existing.delivery_status);
+      const updated: DbRetentionMessage = {
+        ...existing,
+        status: params.status,
+        sent_via: params.sentVia ?? existing.sent_via ?? null,
+        provider_message_id: params.providerMessageId ?? existing.provider_message_id ?? null,
+        failure_reason: params.status === 'sent' ? null : (params.error ?? existing.failure_reason ?? null),
+        queued_at: params.queuedAt ?? existing.queued_at ?? null,
+        sent_at: params.sentAt ?? existing.sent_at ?? null,
+        failed_at: params.failedAt ?? existing.failed_at ?? null,
+        last_attempt_at: params.lastAttemptAt ?? existing.last_attempt_at ?? nowIso,
+        delivery_status: nextDeliveryStatus,
+        updated_at: nowIso
+      };
+      await this.save(updated);
+    }
+  },
+
+  /**
+   * Append-only durable history of outbound delivery attempts, lease interruptions,
+   * Gmail confirmations/uncertainties, webhook receipts, and human reconciliations.
+   */
+  outboundAttempts: {
+    mapRow(row: any): DbOutboundSendAttempt | null {
+      if (!row) return null;
+      return {
+        id: String(row.id),
+        workspace_id: String(row.workspace_id),
+        message_id: String(row.message_id),
+        attempt_number: Number(row.attempt_number || 1),
+        worker_id: row.worker_id || null,
+        channel: row.channel === 'whatsapp' ? 'whatsapp' : 'email',
+        provider: String(row.provider || 'unknown'),
+        outcome: String(row.outcome) as DbOutboundSendAttempt['outcome'],
+        provider_message_id: row.provider_message_id || null,
+        error: row.error || null,
+        started_at: String(row.started_at),
+        completed_at: row.completed_at || null,
+        reconciled_by_user_id: row.reconciled_by_user_id || null,
+        reconciled_by_email: row.reconciled_by_email || null,
+        reconciled_at: row.reconciled_at || null,
+        reconciliation_note: row.reconciliation_note || null
+      };
+    },
+
+    async record(entry: Omit<DbOutboundSendAttempt, 'id'> & { id?: string }): Promise<DbOutboundSendAttempt> {
+      if (!databaseInitialized) await initDatabase();
+      const id = entry.id || `att_${crypto.randomUUID()}`;
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          `INSERT INTO outbound_send_attempts (
+            id, workspace_id, message_id, attempt_number, worker_id, channel, provider, outcome,
+            provider_message_id, error, started_at, completed_at,
+            reconciled_by_user_id, reconciled_by_email, reconciled_at, reconciliation_note
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+          RETURNING *`,
+          [
+            id, entry.workspace_id, entry.message_id, entry.attempt_number, entry.worker_id ?? null,
+            entry.channel, entry.provider, entry.outcome, entry.provider_message_id ?? null,
+            entry.error ?? null, entry.started_at, entry.completed_at ?? null,
+            entry.reconciled_by_user_id ?? null, entry.reconciled_by_email ?? null,
+            entry.reconciled_at ?? null, entry.reconciliation_note ?? null
+          ]
+        );
+        return this.mapRow(res.rows[0])!;
+      }
+      sqliteDb!.prepare(
+        `INSERT INTO outbound_send_attempts (
+          id, workspace_id, message_id, attempt_number, worker_id, channel, provider, outcome,
+          provider_message_id, error, started_at, completed_at,
+          reconciled_by_user_id, reconciled_by_email, reconciled_at, reconciliation_note
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+      ).run(
+        id, entry.workspace_id, entry.message_id, entry.attempt_number, entry.worker_id ?? null,
+        entry.channel, entry.provider, entry.outcome, entry.provider_message_id ?? null,
+        entry.error ?? null, entry.started_at, entry.completed_at ?? null,
+        entry.reconciled_by_user_id ?? null, entry.reconciled_by_email ?? null,
+        entry.reconciled_at ?? null, entry.reconciliation_note ?? null
+      );
+      return {
+        id,
+        ...entry
+      };
+    },
+
+    async listByMessage(workspaceId: string, messageId: string): Promise<DbOutboundSendAttempt[]> {
+      if (!databaseInitialized) await initDatabase();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          'SELECT * FROM outbound_send_attempts WHERE workspace_id = $1 AND message_id = $2 ORDER BY started_at ASC, id ASC',
+          [workspaceId, messageId]
+        );
+        return res.rows.map((r: any) => this.mapRow(r)).filter((x: DbOutboundSendAttempt | null): x is DbOutboundSendAttempt => Boolean(x));
+      }
+      const rows = sqliteDb!.prepare(
+        'SELECT * FROM outbound_send_attempts WHERE workspace_id = ? AND message_id = ? ORDER BY started_at ASC, id ASC'
+      ).all(workspaceId, messageId) as any[];
+      return rows.map((r) => this.mapRow(r)).filter((x): x is DbOutboundSendAttempt => Boolean(x));
+    }
+  },
+
+  /**
+   * Durable database-backed outbound sending queue with atomic worker claiming.
+   * Uses PostgreSQL `FOR UPDATE SKIP LOCKED` when PG is active, and synchronous SQLite
+   * conditional updates when SQLite is active so two workers never process the same message twice.
+   */
+  outboundQueue: {
+    mapRow(row: any): DbOutboundQueueItem | null {
+      if (!row) return null;
+      return {
+        id: String(row.id),
+        workspace_id: String(row.workspace_id),
+        message_id: String(row.message_id),
+        channel: row.channel === 'whatsapp' ? 'whatsapp' : 'email',
+        customer_id: String(row.customer_id || 'cust-generic'),
+        customer_name: String(row.customer_name || ''),
+        recipient_phone: row.recipient_phone || null,
+        recipient_email: row.recipient_email || null,
+        subject: row.subject ?? null,
+        content: String(row.content || ''),
+        status: (['QUEUED', 'SENDING', 'DELIVERY_UNKNOWN', 'SENT', 'FAILED'].includes(String(row.status)) ? String(row.status) : 'QUEUED') as DbOutboundQueueItem['status'],
+        attempts: Number(row.attempts || 0),
+        max_attempts: Number(row.max_attempts || 3),
+        idempotency_key: String(row.idempotency_key),
+        claim_token: row.claim_token || null,
+        worker_id: row.worker_id || null,
+        locked_at: row.locked_at !== null && row.locked_at !== undefined ? Number(row.locked_at) : null,
+        lease_expires_at: row.lease_expires_at !== null && row.lease_expires_at !== undefined ? Number(row.lease_expires_at) : null,
+        next_attempt_at: row.next_attempt_at !== null && row.next_attempt_at !== undefined ? Number(row.next_attempt_at) : null,
+        provider_message_id: row.provider_message_id || null,
+        error: row.error || null,
+        queued_at: row.queued_at || null,
+        sent_at: row.sent_at || null,
+        failed_at: row.failed_at || null,
+        created_at: String(row.created_at),
+        updated_at: String(row.updated_at)
+      };
+    },
+
+    getSqliteSync(workspaceId: string, messageId: string): DbOutboundQueueItem | null {
+      if (isPostgresActive || !sqliteDb) return null;
+      const row = sqliteDb.prepare(
+        'SELECT * FROM outbound_queue_items WHERE workspace_id = ? AND message_id = ? LIMIT 1'
+      ).get(workspaceId, messageId);
+      return this.mapRow(row);
+    },
+
+    getAnySqliteSync(messageId: string): DbOutboundQueueItem | null {
+      if (isPostgresActive || !sqliteDb) return null;
+      const row = sqliteDb.prepare(
+        'SELECT * FROM outbound_queue_items WHERE message_id = ? LIMIT 1'
+      ).get(messageId);
+      return this.mapRow(row);
+    },
+
+    listSqliteSync(workspaceId?: string): DbOutboundQueueItem[] {
+      if (isPostgresActive || !sqliteDb) return [];
+      const rows = workspaceId
+        ? (sqliteDb.prepare('SELECT * FROM outbound_queue_items WHERE workspace_id = ? ORDER BY created_at ASC').all(workspaceId) as any[])
+        : (sqliteDb.prepare('SELECT * FROM outbound_queue_items ORDER BY created_at ASC').all() as any[]);
+      return rows.map((r) => this.mapRow(r)).filter((x): x is DbOutboundQueueItem => Boolean(x));
+    },
+
+    upsertSqliteSync(item: DbOutboundQueueItem): void {
+      if (isPostgresActive || !sqliteDb) return;
+      sqliteDb.prepare(
+        `INSERT INTO outbound_queue_items (
+          id, workspace_id, message_id, channel, customer_id, customer_name,
+          recipient_phone, recipient_email, subject, content, status,
+          attempts, max_attempts, idempotency_key, claim_token, worker_id,
+          locked_at, lease_expires_at, next_attempt_at, provider_message_id,
+          error, queued_at, sent_at, failed_at, created_at, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT (workspace_id, message_id) DO UPDATE SET
+          channel = excluded.channel,
+          customer_id = excluded.customer_id,
+          customer_name = excluded.customer_name,
+          recipient_phone = excluded.recipient_phone,
+          recipient_email = excluded.recipient_email,
+          subject = excluded.subject,
+          content = excluded.content,
+          status = excluded.status,
+          attempts = excluded.attempts,
+          max_attempts = excluded.max_attempts,
+          idempotency_key = excluded.idempotency_key,
+          claim_token = excluded.claim_token,
+          worker_id = excluded.worker_id,
+          locked_at = excluded.locked_at,
+          lease_expires_at = excluded.lease_expires_at,
+          next_attempt_at = excluded.next_attempt_at,
+          provider_message_id = excluded.provider_message_id,
+          error = excluded.error,
+          queued_at = excluded.queued_at,
+          sent_at = excluded.sent_at,
+          failed_at = excluded.failed_at,
+          updated_at = excluded.updated_at`
+      ).run(
+        item.id, item.workspace_id, item.message_id, item.channel, item.customer_id, item.customer_name,
+        item.recipient_phone ?? null, item.recipient_email ?? null, item.subject ?? null, item.content,
+        item.status, item.attempts, item.max_attempts, item.idempotency_key,
+        item.claim_token ?? null, item.worker_id ?? null, item.locked_at ?? null,
+        item.lease_expires_at ?? null, item.next_attempt_at ?? null,
+        item.provider_message_id ?? null, item.error ?? null, item.queued_at ?? null,
+        item.sent_at ?? null, item.failed_at ?? null, item.created_at, item.updated_at
+      );
+    },
+
+    removeWorkspaceSqliteSync(workspaceId: string): number {
+      if (isPostgresActive || !sqliteDb) return 0;
+      const info = sqliteDb.prepare('DELETE FROM outbound_queue_items WHERE workspace_id = ?').run(workspaceId);
+      return Number(info.changes || 0);
+    },
+
+    async get(workspaceId: string, messageId: string): Promise<DbOutboundQueueItem | null> {
+      if (!databaseInitialized) await initDatabase();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          'SELECT * FROM outbound_queue_items WHERE workspace_id = $1 AND message_id = $2 LIMIT 1',
+          [workspaceId, messageId]
+        );
+        return this.mapRow(res.rows[0]);
+      }
+      return this.getSqliteSync(workspaceId, messageId);
+    },
+
+    async list(workspaceId?: string): Promise<DbOutboundQueueItem[]> {
+      if (!databaseInitialized) await initDatabase();
+      if (isPostgresActive && pgPool) {
+        const res = workspaceId
+          ? await pgPool.query('SELECT * FROM outbound_queue_items WHERE workspace_id = $1 ORDER BY created_at ASC', [workspaceId])
+          : await pgPool.query('SELECT * FROM outbound_queue_items ORDER BY created_at ASC');
+        return res.rows.map((r: any) => this.mapRow(r)).filter((x: DbOutboundQueueItem | null): x is DbOutboundQueueItem => Boolean(x));
+      }
+      return this.listSqliteSync(workspaceId);
+    },
+
+    async upsert(item: DbOutboundQueueItem): Promise<DbOutboundQueueItem> {
+      if (!databaseInitialized) await initDatabase();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          `INSERT INTO outbound_queue_items (
+            id, workspace_id, message_id, channel, customer_id, customer_name,
+            recipient_phone, recipient_email, subject, content, status,
+            attempts, max_attempts, idempotency_key, claim_token, worker_id,
+            locked_at, lease_expires_at, next_attempt_at, provider_message_id,
+            error, queued_at, sent_at, failed_at, created_at, updated_at
+          ) VALUES (
+            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26
+          )
+          ON CONFLICT (workspace_id, message_id) DO UPDATE SET
+            channel = EXCLUDED.channel,
+            customer_id = EXCLUDED.customer_id,
+            customer_name = EXCLUDED.customer_name,
+            recipient_phone = EXCLUDED.recipient_phone,
+            recipient_email = EXCLUDED.recipient_email,
+            subject = EXCLUDED.subject,
+            content = EXCLUDED.content,
+            status = EXCLUDED.status,
+            attempts = EXCLUDED.attempts,
+            max_attempts = EXCLUDED.max_attempts,
+            idempotency_key = EXCLUDED.idempotency_key,
+            claim_token = EXCLUDED.claim_token,
+            worker_id = EXCLUDED.worker_id,
+            locked_at = EXCLUDED.locked_at,
+            lease_expires_at = EXCLUDED.lease_expires_at,
+            next_attempt_at = EXCLUDED.next_attempt_at,
+            provider_message_id = EXCLUDED.provider_message_id,
+            error = EXCLUDED.error,
+            queued_at = EXCLUDED.queued_at,
+            sent_at = EXCLUDED.sent_at,
+            failed_at = EXCLUDED.failed_at,
+            updated_at = EXCLUDED.updated_at
+          RETURNING *`,
+          [
+            item.id, item.workspace_id, item.message_id, item.channel, item.customer_id, item.customer_name,
+            item.recipient_phone ?? null, item.recipient_email ?? null, item.subject ?? null, item.content,
+            item.status, item.attempts, item.max_attempts, item.idempotency_key,
+            item.claim_token ?? null, item.worker_id ?? null, item.locked_at ?? null,
+            item.lease_expires_at ?? null, item.next_attempt_at ?? null,
+            item.provider_message_id ?? null, item.error ?? null, item.queued_at ?? null,
+            item.sent_at ?? null, item.failed_at ?? null, item.created_at, item.updated_at
+          ]
+        );
+        return this.mapRow(res.rows[0])!;
+      }
+      this.upsertSqliteSync(item);
+      return this.getSqliteSync(item.workspace_id, item.message_id) || item;
+    },
+
+    /**
+     * Safely transitions interrupted SENDING items whose worker lease has expired to DELIVERY_UNKNOWN.
+     * NEVER treats an expired lease as proof of provider rejection, and NEVER auto-retries it.
+     * Records an append-only 'interrupted_unknown' row in outbound_send_attempts.
+     */
+    async recoverInterruptedSending(nowMs: number = Date.now()): Promise<DbOutboundQueueItem[]> {
+      if (!databaseInitialized) await initDatabase();
+      const nowIso = new Date(nowMs).toISOString();
+      const reason = 'Worker lease expired before provider confirmation. Delivery status is unknown — automatic retry is blocked until an authorized admin reconciles provider delivery.';
+
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          `UPDATE outbound_queue_items
+           SET status = 'DELIVERY_UNKNOWN', error = $1, updated_at = $2, claim_token = NULL, worker_id = NULL, locked_at = NULL, lease_expires_at = NULL
+           WHERE status = 'SENDING' AND lease_expires_at IS NOT NULL AND lease_expires_at <= $3
+           RETURNING *`,
+          [reason, nowIso, nowMs]
+        );
+        const recovered = res.rows.map((r: any) => this.mapRow(r)).filter((x: DbOutboundQueueItem | null): x is DbOutboundQueueItem => Boolean(x));
+        for (const r of recovered) {
+          await db.outboundAttempts.record({
+            workspace_id: r.workspace_id,
+            message_id: r.message_id,
+            attempt_number: Math.max(1, r.attempts || 1),
+            worker_id: null,
+            channel: r.channel,
+            provider: r.channel === 'whatsapp' ? 'whatsapp' : 'resend',
+            outcome: 'interrupted_unknown',
+            provider_message_id: r.provider_message_id ?? null,
+            error: reason,
+            started_at: r.updated_at || nowIso,
+            completed_at: nowIso
+          }).catch(() => {});
+        }
+        return recovered;
+      }
+
+      const staleRows = sqliteDb!.prepare(
+        `SELECT * FROM outbound_queue_items WHERE status = 'SENDING' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`
+      ).all(nowMs) as any[];
+      const recovered: DbOutboundQueueItem[] = [];
+      for (const row of staleRows) {
+        const previousWorker = row.worker_id || null;
+        const previousLockedAt = row.locked_at ? new Date(Number(row.locked_at)).toISOString() : nowIso;
+        const info = sqliteDb!.prepare(
+          `UPDATE outbound_queue_items
+           SET status = 'DELIVERY_UNKNOWN', error = ?, updated_at = ?, claim_token = NULL, worker_id = NULL, locked_at = NULL, lease_expires_at = NULL
+           WHERE id = ? AND status = 'SENDING' AND lease_expires_at <= ?`
+        ).run(reason, nowIso, row.id, nowMs);
+        if (info.changes === 1) {
+          const updated = this.getSqliteSync(row.workspace_id, row.message_id);
+          if (updated) {
+            recovered.push(updated);
+            await db.outboundAttempts.record({
+              workspace_id: updated.workspace_id,
+              message_id: updated.message_id,
+              attempt_number: Math.max(1, updated.attempts || 1),
+              worker_id: previousWorker,
+              channel: updated.channel,
+              provider: updated.channel === 'whatsapp' ? 'whatsapp' : 'resend',
+              outcome: 'interrupted_unknown',
+              provider_message_id: updated.provider_message_id ?? null,
+              error: reason,
+              started_at: previousLockedAt,
+              completed_at: nowIso
+            }).catch(() => {});
+          }
+        }
+      }
+      return recovered;
+    },
+
+    /**
+     * Atomically claims the next due QUEUED item across concurrent workers.
+     */
+    async claimNextDue(workerId: string, nowMs: number = Date.now(), leaseMs: number = 60_000): Promise<{ item: DbOutboundQueueItem; claimToken: string } | null> {
+      if (!databaseInitialized) await initDatabase();
+      const claimToken = crypto.randomUUID();
+      const leaseExpiresAt = nowMs + Math.max(5000, leaseMs);
+      const nowIso = new Date(nowMs).toISOString();
+
+      if (isPostgresActive && pgPool) {
+        const client = await pgPool.connect();
+        try {
+          await client.query('BEGIN');
+          const candidate = await client.query(
+            `SELECT * FROM outbound_queue_items
+             WHERE status = 'QUEUED'
+               AND (next_attempt_at IS NULL OR next_attempt_at <= $1)
+               AND (lease_expires_at IS NULL OR lease_expires_at <= $1)
+             ORDER BY created_at ASC
+             LIMIT 1
+             FOR UPDATE SKIP LOCKED`,
+            [nowMs]
+          );
+          if (candidate.rows.length === 0) {
+            await client.query('ROLLBACK');
+            return null;
+          }
+          const row = candidate.rows[0];
+          const updated = await client.query(
+            `UPDATE outbound_queue_items
+             SET status = 'SENDING', claim_token = $1, worker_id = $2, locked_at = $3, lease_expires_at = $4, attempts = attempts + 1, updated_at = $5
+             WHERE id = $6
+             RETURNING *`,
+            [claimToken, workerId, nowMs, leaseExpiresAt, nowIso, row.id]
+          );
+          await client.query('COMMIT');
+          const mapped = this.mapRow(updated.rows[0]);
+          return mapped ? { item: mapped, claimToken } : null;
+        } catch (err) {
+          await client.query('ROLLBACK').catch(() => {});
+          throw err;
+        } finally {
+          client.release();
+        }
+      }
+
+      // SQLite synchronous critical section: zero awaits between SELECT and conditional UPDATE
+      const candidates = sqliteDb!.prepare(
+        `SELECT * FROM outbound_queue_items
+         WHERE status = 'QUEUED'
+           AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+           AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+         ORDER BY created_at ASC
+         LIMIT 5`
+      ).all(nowMs, nowMs) as any[];
+      for (const row of candidates) {
+        const info = sqliteDb!.prepare(
+          `UPDATE outbound_queue_items
+           SET status = 'SENDING', claim_token = ?, worker_id = ?, locked_at = ?, lease_expires_at = ?, attempts = attempts + 1, updated_at = ?
+           WHERE id = ? AND status = 'QUEUED' AND claim_token IS NULL`
+        ).run(claimToken, workerId, nowMs, leaseExpiresAt, nowIso, row.id);
+        if (info.changes === 1) {
+          const mapped = this.getSqliteSync(row.workspace_id, row.message_id);
+          return mapped ? { item: mapped, claimToken } : null;
+        }
+      }
+      return null;
+    },
+
+    async claimByMessageId(
+      workspaceId: string,
+      messageId: string,
+      workerId: string,
+      nowMs: number = Date.now(),
+      leaseMs: number = 60_000
+    ): Promise<{ item: DbOutboundQueueItem; claimToken: string } | null> {
+      if (!databaseInitialized) await initDatabase();
+      const claimToken = crypto.randomUUID();
+      const leaseExpiresAt = nowMs + Math.max(5000, leaseMs);
+      const nowIso = new Date(nowMs).toISOString();
+
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          `UPDATE outbound_queue_items
+           SET status = 'SENDING', claim_token = $1, worker_id = $2, locked_at = $3, lease_expires_at = $4, attempts = attempts + 1, updated_at = $5
+           WHERE workspace_id = $6 AND message_id = $7 AND status = 'QUEUED' AND claim_token IS NULL
+             AND (next_attempt_at IS NULL OR next_attempt_at <= $3)
+           RETURNING *`,
+          [claimToken, workerId, nowMs, leaseExpiresAt, nowIso, workspaceId, messageId]
+        );
+        if (res.rows.length === 0) return null;
+        const mapped = this.mapRow(res.rows[0]);
+        return mapped ? { item: mapped, claimToken } : null;
+      }
+
+      const info = sqliteDb!.prepare(
+        `UPDATE outbound_queue_items
+         SET status = 'SENDING', claim_token = ?, worker_id = ?, locked_at = ?, lease_expires_at = ?, attempts = attempts + 1, updated_at = ?
+         WHERE workspace_id = ? AND message_id = ? AND status = 'QUEUED' AND claim_token IS NULL
+           AND (next_attempt_at IS NULL OR next_attempt_at <= ?)`
+      ).run(claimToken, workerId, nowMs, leaseExpiresAt, nowIso, workspaceId, messageId, nowMs);
+      if (info.changes !== 1) return null;
+      const mapped = this.getSqliteSync(workspaceId, messageId);
+      return mapped ? { item: mapped, claimToken } : null;
+    },
+
+    async markSent(workspaceId: string, messageId: string, claimToken: string, providerMessageId: string, sentAt?: string): Promise<boolean> {
+      if (!databaseInitialized) await initDatabase();
+      const nowIso = sentAt || new Date().toISOString();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          `UPDATE outbound_queue_items
+           SET status = 'SENT', provider_message_id = $1, sent_at = $2, error = NULL, claim_token = NULL, worker_id = NULL, locked_at = NULL, lease_expires_at = NULL, next_attempt_at = NULL, updated_at = $2
+           WHERE workspace_id = $3 AND message_id = $4 AND status = 'SENDING' AND claim_token = $5`,
+          [providerMessageId, nowIso, workspaceId, messageId, claimToken]
+        );
+        return (res.rowCount || 0) === 1;
+      }
+      const info = sqliteDb!.prepare(
+        `UPDATE outbound_queue_items
+         SET status = 'SENT', provider_message_id = ?, sent_at = ?, error = NULL, claim_token = NULL, worker_id = NULL, locked_at = NULL, lease_expires_at = NULL, next_attempt_at = NULL, updated_at = ?
+         WHERE workspace_id = ? AND message_id = ? AND status = 'SENDING' AND claim_token = ?`
+      ).run(providerMessageId, nowIso, nowIso, workspaceId, messageId, claimToken);
+      return info.changes === 1;
+    },
+
+    async markFailed(workspaceId: string, messageId: string, claimToken: string, error: string, failedAt?: string): Promise<boolean> {
+      if (!databaseInitialized) await initDatabase();
+      const nowIso = failedAt || new Date().toISOString();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          `UPDATE outbound_queue_items
+           SET status = 'FAILED', error = $1, failed_at = $2, claim_token = NULL, worker_id = NULL, locked_at = NULL, lease_expires_at = NULL, next_attempt_at = NULL, updated_at = $2
+           WHERE workspace_id = $3 AND message_id = $4 AND status = 'SENDING' AND claim_token = $5`,
+          [error, nowIso, workspaceId, messageId, claimToken]
+        );
+        return (res.rowCount || 0) === 1;
+      }
+      const info = sqliteDb!.prepare(
+        `UPDATE outbound_queue_items
+         SET status = 'FAILED', error = ?, failed_at = ?, claim_token = NULL, worker_id = NULL, locked_at = NULL, lease_expires_at = NULL, next_attempt_at = NULL, updated_at = ?
+         WHERE workspace_id = ? AND message_id = ? AND status = 'SENDING' AND claim_token = ?`
+      ).run(error, nowIso, nowIso, workspaceId, messageId, claimToken);
+      return info.changes === 1;
+    },
+
+    async markDeliveryUnknown(workspaceId: string, messageId: string, claimToken: string, error: string, attemptedAt?: string): Promise<boolean> {
+      if (!databaseInitialized) await initDatabase();
+      const nowIso = attemptedAt || new Date().toISOString();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          `UPDATE outbound_queue_items
+           SET status = 'DELIVERY_UNKNOWN', error = $1, claim_token = NULL, worker_id = NULL, locked_at = NULL, lease_expires_at = NULL, next_attempt_at = NULL, updated_at = $2
+           WHERE workspace_id = $3 AND message_id = $4 AND status = 'SENDING' AND claim_token = $5`,
+          [error, nowIso, workspaceId, messageId, claimToken]
+        );
+        return (res.rowCount || 0) === 1;
+      }
+      const info = sqliteDb!.prepare(
+        `UPDATE outbound_queue_items
+         SET status = 'DELIVERY_UNKNOWN', error = ?, claim_token = NULL, worker_id = NULL, locked_at = NULL, lease_expires_at = NULL, next_attempt_at = NULL, updated_at = ?
+         WHERE workspace_id = ? AND message_id = ? AND status = 'SENDING' AND claim_token = ?`
+      ).run(error, nowIso, workspaceId, messageId, claimToken);
+      return info.changes === 1;
+    },
+
+    async reconcileConfirmedSent(workspaceId: string, messageId: string, providerMessageId: string, sentAt?: string): Promise<boolean> {
+      if (!databaseInitialized) await initDatabase();
+      const nowIso = sentAt || new Date().toISOString();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          `UPDATE outbound_queue_items
+           SET status = 'SENT', provider_message_id = $1, sent_at = COALESCE(sent_at, $2), error = NULL, claim_token = NULL, worker_id = NULL, locked_at = NULL, lease_expires_at = NULL, next_attempt_at = NULL, updated_at = $2
+           WHERE workspace_id = $3 AND message_id = $4 AND status IN ('DELIVERY_UNKNOWN', 'SENDING', 'FAILED')`,
+          [providerMessageId, nowIso, workspaceId, messageId]
+        );
+        return (res.rowCount || 0) === 1;
+      }
+      const info = sqliteDb!.prepare(
+        `UPDATE outbound_queue_items
+         SET status = 'SENT', provider_message_id = ?, sent_at = COALESCE(sent_at, ?), error = NULL, claim_token = NULL, worker_id = NULL, locked_at = NULL, lease_expires_at = NULL, next_attempt_at = NULL, updated_at = ?
+         WHERE workspace_id = ? AND message_id = ? AND status IN ('DELIVERY_UNKNOWN', 'SENDING', 'FAILED')`
+      ).run(providerMessageId, nowIso, nowIso, workspaceId, messageId);
+      return info.changes === 1;
+    },
+
+    async reconcileConfirmedNotSent(workspaceId: string, messageId: string, note: string, failedAt?: string): Promise<boolean> {
+      if (!databaseInitialized) await initDatabase();
+      const nowIso = failedAt || new Date().toISOString();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          `UPDATE outbound_queue_items
+           SET status = 'FAILED', error = $1, failed_at = $2, claim_token = NULL, worker_id = NULL, locked_at = NULL, lease_expires_at = NULL, next_attempt_at = NULL, updated_at = $2
+           WHERE workspace_id = $3 AND message_id = $4 AND status IN ('DELIVERY_UNKNOWN', 'SENDING')`,
+          [note, nowIso, workspaceId, messageId]
+        );
+        return (res.rowCount || 0) === 1;
+      }
+      const info = sqliteDb!.prepare(
+        `UPDATE outbound_queue_items
+         SET status = 'FAILED', error = ?, failed_at = ?, claim_token = NULL, worker_id = NULL, locked_at = NULL, lease_expires_at = NULL, next_attempt_at = NULL, updated_at = ?
+         WHERE workspace_id = ? AND message_id = ? AND status IN ('DELIVERY_UNKNOWN', 'SENDING')`
+      ).run(note, nowIso, nowIso, workspaceId, messageId);
+      return info.changes === 1;
+    },
+
+    async findByProviderMessageId(providerMessageId: string): Promise<DbOutboundQueueItem | null> {
+      if (!providerMessageId) return null;
+      if (!databaseInitialized) await initDatabase();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          'SELECT * FROM outbound_queue_items WHERE provider_message_id = $1 LIMIT 1',
+          [providerMessageId]
+        );
+        return this.mapRow(res.rows[0]);
+      }
+      const row = sqliteDb!.prepare(
+        'SELECT * FROM outbound_queue_items WHERE provider_message_id = ? LIMIT 1'
+      ).get(providerMessageId);
+      return this.mapRow(row);
+    },
+
+    async requeueTransient(workspaceId: string, messageId: string, claimToken: string, error: string, nextAttemptAt: number | null): Promise<boolean> {
+      if (!databaseInitialized) await initDatabase();
+      const nowIso = new Date().toISOString();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          `UPDATE outbound_queue_items
+           SET status = 'QUEUED', error = $1, next_attempt_at = $2, claim_token = NULL, worker_id = NULL, locked_at = NULL, lease_expires_at = NULL, updated_at = $3
+           WHERE workspace_id = $4 AND message_id = $5 AND status = 'SENDING' AND claim_token = $6`,
+          [error, nextAttemptAt, nowIso, workspaceId, messageId, claimToken]
+        );
+        return (res.rowCount || 0) === 1;
+      }
+      const info = sqliteDb!.prepare(
+        `UPDATE outbound_queue_items
+         SET status = 'QUEUED', error = ?, next_attempt_at = ?, claim_token = NULL, worker_id = NULL, locked_at = NULL, lease_expires_at = NULL, updated_at = ?
+         WHERE workspace_id = ? AND message_id = ? AND status = 'SENDING' AND claim_token = ?`
+      ).run(error, nextAttemptAt, nowIso, workspaceId, messageId, claimToken);
+      return info.changes === 1;
+    },
+
+    async releaseUnconfigured(workspaceId: string, messageId: string, claimToken: string, error: string): Promise<boolean> {
+      if (!databaseInitialized) await initDatabase();
+      const nowIso = new Date().toISOString();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          `UPDATE outbound_queue_items
+           SET status = 'QUEUED', error = $1, attempts = GREATEST(0, attempts - 1), claim_token = NULL, worker_id = NULL, locked_at = NULL, lease_expires_at = NULL, updated_at = $2
+           WHERE workspace_id = $3 AND message_id = $4 AND status = 'SENDING' AND claim_token = $5`,
+          [error, nowIso, workspaceId, messageId, claimToken]
+        );
+        return (res.rowCount || 0) === 1;
+      }
+      const info = sqliteDb!.prepare(
+        `UPDATE outbound_queue_items
+         SET status = 'QUEUED', error = ?, attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, claim_token = NULL, worker_id = NULL, locked_at = NULL, lease_expires_at = NULL, updated_at = ?
+         WHERE workspace_id = ? AND message_id = ? AND status = 'SENDING' AND claim_token = ?`
+      ).run(error, nowIso, workspaceId, messageId, claimToken);
+      return info.changes === 1;
+    },
+
+    async failIfQueued(workspaceId: string, messageId: string, error: string): Promise<boolean> {
+      if (!databaseInitialized) await initDatabase();
+      const nowIso = new Date().toISOString();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          `UPDATE outbound_queue_items
+           SET status = 'FAILED', error = $1, failed_at = $2, claim_token = NULL, worker_id = NULL, locked_at = NULL, lease_expires_at = NULL, next_attempt_at = NULL, updated_at = $2
+           WHERE workspace_id = $3 AND message_id = $4 AND status = 'QUEUED'`,
+          [error, nowIso, workspaceId, messageId]
+        );
+        return (res.rowCount || 0) === 1;
+      }
+      const info = sqliteDb!.prepare(
+        `UPDATE outbound_queue_items
+         SET status = 'FAILED', error = ?, failed_at = ?, claim_token = NULL, worker_id = NULL, locked_at = NULL, lease_expires_at = NULL, next_attempt_at = NULL, updated_at = ?
+         WHERE workspace_id = ? AND message_id = ? AND status = 'QUEUED'`
+      ).run(error, nowIso, nowIso, workspaceId, messageId);
+      return info.changes === 1;
+    },
+
+    async removeWorkspace(workspaceId: string): Promise<number> {
+      if (!databaseInitialized) await initDatabase();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query('DELETE FROM outbound_queue_items WHERE workspace_id = $1', [workspaceId]);
+        return Number(res.rowCount || 0);
+      }
+      return this.removeWorkspaceSqliteSync(workspaceId);
     }
   },
 
@@ -5580,6 +7754,9 @@ export const db = {
           await del('scheduler_settings', 'DELETE FROM scheduler_settings WHERE workspace_id = $1', [workspaceId]);
           await del('owner_briefs', 'DELETE FROM owner_briefs WHERE workspace_id = $1', [workspaceId]);
           await del('outbound_messages_log', 'DELETE FROM outbound_messages_log WHERE workspace_id = $1', [workspaceId]);
+          await del('retention_messages', 'DELETE FROM retention_messages WHERE workspace_id = $1', [workspaceId]);
+          await del('outbound_queue_items', 'DELETE FROM outbound_queue_items WHERE workspace_id = $1', [workspaceId]);
+          await del('outbound_send_attempts', 'DELETE FROM outbound_send_attempts WHERE workspace_id = $1', [workspaceId]);
           await del('workspace_integration_connections', 'DELETE FROM workspace_integration_connections WHERE workspace_id = $1', [workspaceId]);
           await del('analytics_customer_metrics', 'DELETE FROM analytics_customer_metrics WHERE workspace_id = $1', [workspaceId]);
           await del('analytics_feature_usage', 'DELETE FROM analytics_feature_usage WHERE workspace_id = $1', [workspaceId]);
@@ -5614,6 +7791,9 @@ export const db = {
         delSqlite('scheduler_settings', 'DELETE FROM scheduler_settings WHERE workspace_id = ?', workspaceId);
         delSqlite('owner_briefs', 'DELETE FROM owner_briefs WHERE workspace_id = ?', workspaceId);
         delSqlite('outbound_messages_log', 'DELETE FROM outbound_messages_log WHERE workspace_id = ?', workspaceId);
+        delSqlite('retention_messages', 'DELETE FROM retention_messages WHERE workspace_id = ?', workspaceId);
+        delSqlite('outbound_queue_items', 'DELETE FROM outbound_queue_items WHERE workspace_id = ?', workspaceId);
+        delSqlite('outbound_send_attempts', 'DELETE FROM outbound_send_attempts WHERE workspace_id = ?', workspaceId);
         delSqlite('workspace_integration_connections', 'DELETE FROM workspace_integration_connections WHERE workspace_id = ?', workspaceId);
         delSqlite('analytics_customer_metrics', 'DELETE FROM analytics_customer_metrics WHERE workspace_id = ?', workspaceId);
         delSqlite('analytics_feature_usage', 'DELETE FROM analytics_feature_usage WHERE workspace_id = ?', workspaceId);

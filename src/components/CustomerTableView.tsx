@@ -22,7 +22,7 @@ import {
 } from 'lucide-react';
 import { Customer } from '../types';
 import { formatCurrency, getRiskColorClass } from '../utils/formatters';
-import { isCriticalRiskScore, isAtRiskScore, CHURN_RISK_THRESHOLDS } from '../config/riskThresholds';
+import { isCriticalRiskScore, isAtRiskScore, isInsufficientDataCustomer, CHURN_RISK_THRESHOLDS } from '../config/riskThresholds';
 import { assessCustomerTelemetry } from '../utils/telemetryCompleteness';
 
 interface CustomerTableViewProps {
@@ -297,6 +297,7 @@ export const CustomerTableView: React.FC<CustomerTableViewProps> = ({
               <option value="high">High (61-85)</option>
               <option value="medium">Medium (31-60)</option>
               <option value="low">Low (&lt; 31)</option>
+              <option value="insufficient data">Insufficient Data</option>
             </select>
           </div>
 
@@ -479,14 +480,31 @@ export const CustomerTableView: React.FC<CustomerTableViewProps> = ({
                     {/* Risk Score */}
                     <td className="py-3 px-3 whitespace-nowrap">
                       <div className="flex items-center gap-1.5">
-                        <span
-                          className={`px-2 py-0.5 rounded-full font-bold text-[11px] font-mono tabular-nums flex items-center gap-1 ${riskClasses.badge}`}
-                        >
-                          <span className={`w-1.5 h-1.5 rounded-full ${riskClasses.dot}`}></span>
-                          {cust.riskScore}
-                        </span>
-                        {cust.isAiAnalyzed && (
-                          <Sparkles className="w-3 h-3 text-blue-900" title="Analyzed with Churnveda AI" />
+                        {isInsufficientDataCustomer(cust) ? (
+                          <span
+                            className="px-2 py-0.5 rounded-full font-semibold text-[10px] flex items-center gap-1 bg-slate-100 text-slate-600 border border-slate-200"
+                            title="Insufficient telemetry to compute a reliable churn risk score"
+                          >
+                            <span className="w-1.5 h-1.5 rounded-full bg-slate-400"></span>
+                            Insufficient Data
+                          </span>
+                        ) : (
+                          <>
+                            <span
+                              className={`px-2 py-0.5 rounded-full font-bold text-[11px] font-mono tabular-nums flex items-center gap-1 ${riskClasses.badge}`}
+                            >
+                              <span className={`w-1.5 h-1.5 rounded-full ${riskClasses.dot}`}></span>
+                              {cust.riskScore}
+                            </span>
+                            {cust.riskConfidence === 'Low' && (
+                              <span className="text-[9px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-1 py-0.2 rounded" title="Low confidence — limited telemetry signals">
+                                Low conf
+                              </span>
+                            )}
+                            {cust.isAiAnalyzed && (
+                              <Sparkles className="w-3 h-3 text-blue-900" title="Analyzed with Churnveda AI" />
+                            )}
+                          </>
                         )}
                       </div>
                     </td>
@@ -509,7 +527,7 @@ export const CustomerTableView: React.FC<CustomerTableViewProps> = ({
 
                     {/* Days Since Login */}
                     <td className="py-3 px-3 whitespace-nowrap">
-                      {telemetry.hasUsageTelemetry ? (
+                      {telemetry.hasUsageTelemetry && typeof cust.lastLoginDays === 'number' ? (
                         <span className={`font-mono tabular-nums font-medium ${cust.lastLoginDays > 14 ? 'text-red-600 font-semibold' : 'text-gray-600'}`}>
                           {cust.lastLoginDays}d ago
                         </span>
@@ -520,7 +538,7 @@ export const CustomerTableView: React.FC<CustomerTableViewProps> = ({
 
                     {/* Open Tickets */}
                     <td className="py-3 px-3 whitespace-nowrap">
-                      {!telemetry.hasSupportTelemetry ? (
+                      {!telemetry.hasSupportTelemetry || typeof cust.openTicketsCount !== 'number' ? (
                         <span className="text-gray-400 text-[11px]">Not tracked</span>
                       ) : cust.openTicketsCount > 0 ? (
                         <span className="text-amber-700 font-semibold bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200 font-mono tabular-nums">

@@ -329,6 +329,19 @@ async function sendOwnerBriefEmail(brief: OwnerRetentionBrief): Promise<{
 }
 
 /**
+ * Returns true if an automated daily brief has already completed today in the workspace timezone.
+ * Used by the centralized quota layer so idempotent duplicate cron retries do not consume or hit quota.
+ */
+export function hasCompletedAutomatedDailyScanToday(workspaceId: string): { completed: boolean; dateStr: string } {
+  const wsConfig = getWorkspaceConfig(workspaceId);
+  const zoned = getZonedDateTimeParts(new Date(), wsConfig.timezone);
+  const completed =
+    wsConfig.lastRunDate === zoned.dateStr &&
+    briefHistory.some(b => b.workspaceId === workspaceId);
+  return { completed, dateStr: zoned.dateStr };
+}
+
+/**
  * Triggers the automated daily retention scan for a single workspace.
  * Enforces concurrency lock and prevents duplicate same-day automated briefs.
  */
@@ -522,7 +535,14 @@ export function getBriefHistory(workspaceId?: string): OwnerRetentionBrief[] {
 /**
  * Starts the multi-tenant timezone-aware in-process scheduler runner.
  */
-export function startSchedulerRunner(getCustomerDataCallback: (workspaceId: string) => Promise<any[]>): void {
+export function startSchedulerRunner(
+  getCustomerDataCallback: (workspaceId: string) => Promise<any[]>,
+  quotaGuard?: {
+    reserve: (workspaceId: string) => { allowed: boolean; date: string; error?: string };
+    release: (workspaceId: string, dateKey: string) => void;
+    getTopLimit?: (workspaceId: string) => number;
+  }
+): void {
   if (schedulerTimer) return;
 
   if (!schedulerConfigs.has('ws-default')) {
@@ -536,15 +556,27 @@ export function startSchedulerRunner(getCustomerDataCallback: (workspaceId: stri
 
       const zoned = getZonedDateTimeParts(now, cfg.timezone);
       if (zoned.timeStr === cfg.scanTime && cfg.lastRunDate !== zoned.dateStr) {
+        const reservation = quotaGuard ? quotaGuard.reserve(workspaceId) : null;
+        if (reservation && !reservation.allowed) {
+          console.warn(`[Churnveda Scheduler] Skipped scheduled scan for ${workspaceId}: ${reservation.error || 'daily scan quota reached'}`);
+          continue;
+        }
         try {
           const customers = await getCustomerDataCallback(workspaceId);
-          await executeDailyRetentionScan({
+          const scanResult = await executeDailyRetentionScan({
             workspaceId,
             customers,
             ownerEmail: cfg.ownerNotificationEmail,
-            triggerType: 'scheduled'
+            triggerType: 'scheduled',
+            topLimit: quotaGuard?.getTopLimit ? quotaGuard.getTopLimit(workspaceId) : undefined
           });
+          if (reservation && scanResult?.deduplicated) {
+            quotaGuard?.release(workspaceId, reservation.date);
+          }
         } catch (err) {
+          if (reservation) {
+            quotaGuard?.release(workspaceId, reservation.date);
+          }
           console.error(`[Churnveda Scheduler Error] Automated daily scan failed for ${workspaceId}:`, err);
         }
       }

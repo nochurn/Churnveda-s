@@ -1,10 +1,19 @@
 import React, { useState, useMemo } from 'react';
 import { Customer, CustomerRetentionAction, ChurnReasonType } from '../types';
 import {
-  calculatePriorityScore,
-  calculateUrgencyMultiplier,
-  calculateHealthPillars
+  calculatePriorityScore
 } from '../utils/retentionEngine';
+import {
+  assessUrgency,
+  evaluatesCustomerForWeeklyAttention,
+  resolveEffectiveRiskScore,
+  resolveRenewalDaysLeft
+} from '../utils/weeklyAttentionEngine';
+import {
+  compareActionQueueItems,
+  matchesRenewalWithin30Days
+} from '../utils/weeklyBriefViewHelpers';
+import { apiService } from '../services/api';
 import { formatCurrency, formatNumber } from '../utils/formatters';
 import { HealthPillarsCard } from './HealthPillarsCard';
 import { summarizePortfolioTelemetry } from '../utils/telemetryCompleteness';
@@ -37,7 +46,8 @@ import {
 interface ActionQueueViewProps {
   customers: Customer[];
   onSelectCustomer: (customer: Customer) => void;
-  onUpdateCustomerStatus?: (customerId: string, status: 'active' | 'saved' | 'churned') => void;
+  onUpdateCustomerStatus?: (customerId: string, status: 'active' | 'saved' | 'churned') => Promise<void> | void;
+  onMarkFalseAlert?: (customerId: string) => Promise<void>;
   onRecordOutcome: (data: {
     customerId: string;
     status: 'recovered' | 'churned';
@@ -55,6 +65,7 @@ export const ActionQueueView: React.FC<ActionQueueViewProps> = ({
   customers,
   onSelectCustomer,
   onUpdateCustomerStatus,
+  onMarkFalseAlert,
   onRecordOutcome,
   onShowToast,
   onNavigate
@@ -76,24 +87,36 @@ export const ActionQueueView: React.FC<ActionQueueViewProps> = ({
 
   // Local map to track in-memory action statuses if not yet persisted in customer object
   const [statusOverrides, setStatusOverrides] = useState<Record<string, 'pending' | 'in_progress' | 'recovered' | 'churned'>>({});
+  const [savingFalseAlertId, setSavingFalseAlertId] = useState<string | null>(null);
 
-  // Rank customers using priority formula
+  // Rank customers using unified Weekly Attention Engine priority, urgency, and deterministic tie-breakers
   const rankedItems = useMemo(() => {
-    return customers.map((c) => {
-      const priorityScore = calculatePriorityScore(c);
-      const urgencyInfo = calculateUrgencyMultiplier(c);
-      const currentStatus =
-        statusOverrides[c.id] ||
-        (c.status === 'saved' ? 'recovered' : c.status === 'churned' ? 'churned' : 'pending');
+    return customers
+      .map((c) => {
+        const qualification = evaluatesCustomerForWeeklyAttention(c);
+        const priorityScore = calculatePriorityScore(c);
+        const urgency = assessUrgency(c);
+        const currentStatus =
+          statusOverrides[c.id] ||
+          (c.status === 'saved' ? 'recovered' : c.status === 'churned' ? 'churned' : 'pending');
 
-      return {
-        customer: c,
-        priorityScore,
-        urgencyMultiplier: urgencyInfo.multiplier,
-        urgencyReason: urgencyInfo.reason,
-        status: currentStatus
-      };
-    }).sort((a, b) => b.priorityScore - a.priorityScore);
+        return {
+          customer: c,
+          qualifiesForPending: qualification.qualifies,
+          priorityScore,
+          urgencyRank: urgency.rank,
+          acuteCount: urgency.acuteTriggers.length,
+          riskScore: resolveEffectiveRiskScore(c),
+          mrr: Number(c.mrr || 0),
+          urgencyLabel: urgency.label,
+          actionWindow: urgency.actionWindow,
+          urgencyReason: urgency.primaryReason,
+          urgencyLevel: urgency.level,
+          status: currentStatus
+        };
+      })
+      .filter((item) => item.status !== 'pending' || item.qualifiesForPending)
+      .sort(compareActionQueueItems);
   }, [customers, statusOverrides]);
 
   // Filter items based on active tab and dropdown filters
@@ -110,10 +133,10 @@ export const ActionQueueView: React.FC<ActionQueueViewProps> = ({
         return false;
       }
 
-      // Urgency filter
-      if (selectedUrgency === 'renewal' && (item.customer.renewalDaysLeft || 999) > 30) return false;
+      // Urgency filter (treats renewalDaysLeft === 0 as valid same-day renewal; excludes null/undefined)
+      if (selectedUrgency === 'renewal' && !matchesRenewalWithin30Days(item.customer)) return false;
       if (selectedUrgency === 'payment' && !['Failed', 'Retried', 'Disputed'].includes(item.customer.paymentStatus)) return false;
-      if (selectedUrgency === 'inactive' && (item.customer.lastLoginDays || 0) <= 21) return false;
+      if (selectedUrgency === 'inactive' && (typeof item.customer.lastLoginDays !== 'number' || item.customer.lastLoginDays <= 21)) return false;
 
       // Owner filter
       if (selectedOwner !== 'all' && item.customer.owner !== selectedOwner) return false;
@@ -150,12 +173,26 @@ export const ActionQueueView: React.FC<ActionQueueViewProps> = ({
     setStatusOverrides((prev) => ({ ...prev, [customerId]: 'in_progress' }));
   };
 
-  const handleFalseAlert = (customerId: string) => {
-    // Demote risk score by 35 points
-    const cust = customers.find((c) => c.id === customerId);
-    if (cust) {
-      cust.riskScore = Math.max(5, cust.riskScore - 35);
+  const handleFalseAlert = async (customerId: string) => {
+    if (savingFalseAlertId === customerId) return;
+    setSavingFalseAlertId(customerId);
+    try {
+      if (onMarkFalseAlert) {
+        await onMarkFalseAlert(customerId);
+      } else if (onUpdateCustomerStatus) {
+        await onUpdateCustomerStatus(customerId, 'saved');
+      } else {
+        await apiService.updateCustomerStatus(customerId, {
+          status: 'saved',
+          savedNotes: 'Flagged as false alert from Action Queue'
+        });
+      }
       setStatusOverrides((prev) => ({ ...prev, [customerId]: 'recovered' }));
+      onShowToast?.('Account flagged as false alert and updated in your workspace.', 'success');
+    } catch (err: any) {
+      onShowToast?.(err?.message || 'Failed to persist false alert status.', 'error');
+    } finally {
+      setSavingFalseAlertId(null);
     }
   };
 
@@ -209,19 +246,19 @@ export const ActionQueueView: React.FC<ActionQueueViewProps> = ({
             <div className="flex items-center gap-2">
               <div className="px-2.5 py-1 rounded-full bg-blue-700/60 text-blue-200 border border-blue-400/30 text-xs font-black uppercase tracking-wider flex items-center gap-1.5">
                 <Flame className="w-3.5 h-3.5 text-orange-400" />
-                Revenue-Prioritized Action Queue
+                Unified Retention Action Queue
               </div>
               <span className="text-xs text-blue-200 font-medium">{latestAnalyzedLabel}</span>
             </div>
             <h1 className="text-2xl font-black tracking-tight">
-              Today's High-Impact Retention Actions
+              Prioritized Retention Interventions
             </h1>
             <p className="text-xs text-blue-200/90 max-w-2xl leading-relaxed">
-              Every customer is ranked using the dynamic priority algorithm:{' '}
+              Every customer is ranked by{' '}
               <code className="bg-blue-950/80 px-2 py-0.5 rounded text-amber-300 font-mono font-bold">
-                Priority = Risk Score × MRR Weight × Urgency Multiplier
+                Risk Evidence + Intervention Urgency (Bounded MRR Context)
               </code>
-              . Focus your customer success effort on the accounts that safeguard the highest recurring revenue.
+              . Insufficient-data and healthy low-risk accounts without acute triggers are excluded from the active queue.
             </p>
           </div>
 
@@ -419,7 +456,7 @@ export const ActionQueueView: React.FC<ActionQueueViewProps> = ({
                               P{index + 1} • {item.priorityScore}
                             </span>
                             <span className="text-[10px] text-gray-500 font-semibold">
-                              Urgency: <strong className="text-gray-900">{item.urgencyMultiplier}x</strong>
+                              <strong className="text-gray-900">{item.urgencyLabel}</strong> · {item.actionWindow}
                             </span>
                           </div>
                         </td>
@@ -458,11 +495,14 @@ export const ActionQueueView: React.FC<ActionQueueViewProps> = ({
                             <span className="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold bg-gray-100 text-gray-700">
                               {c.plan || 'Unassigned'}
                             </span>
-                            {c.renewalDaysLeft && (
-                              <div className="text-[10px] text-amber-700 font-medium">
-                                Renews in {c.renewalDaysLeft}d
-                              </div>
-                            )}
+                            {(() => {
+                              const days = resolveRenewalDaysLeft(c);
+                              return typeof days === 'number' ? (
+                                <div className="text-[10px] text-amber-700 font-medium">
+                                  {days === 0 ? 'Renews today' : `Renews in ${days}d`}
+                                </div>
+                              ) : null;
+                            })()}
                           </div>
                         </td>
 
@@ -582,9 +622,10 @@ export const ActionQueueView: React.FC<ActionQueueViewProps> = ({
                             <button
                               type="button"
                               onClick={() => handleFalseAlert(c.id)}
-                              className="text-[10px] text-gray-600 hover:text-gray-700 underline cursor-pointer"
+                              disabled={savingFalseAlertId === c.id}
+                              className="text-[10px] text-gray-600 hover:text-gray-700 underline cursor-pointer disabled:opacity-50"
                             >
-                              Flag as False Alert
+                              {savingFalseAlertId === c.id ? 'Saving...' : 'Flag as False Alert'}
                             </button>
                           </div>
                         </td>

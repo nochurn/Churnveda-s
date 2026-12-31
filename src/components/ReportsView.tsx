@@ -16,7 +16,7 @@ import {
   ChevronRight
 } from 'lucide-react';
 import { aiEmployeeService } from '../services/aiEmployeeService';
-import { isCriticalRiskScore } from '../config/riskThresholds';
+import { isCriticalRiskScore, isInsufficientDataCustomer } from '../config/riskThresholds';
 import { assessCustomerTelemetry, summarizePortfolioTelemetry } from '../utils/telemetryCompleteness';
 
 interface ReportsViewProps {
@@ -43,6 +43,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
 
   const activeReport = reports[selectedReportIndex] || null;
   const telemetrySummary = summarizePortfolioTelemetry(customers);
+  const insufficientCount = customers.filter(c => isInsufficientDataCustomer(c)).length;
 
   const handleSendOwnerDigest = async () => {
     setIsSendingOwnerDigest(true);
@@ -181,6 +182,15 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             </div>
           </div>
 
+          {insufficientCount > 0 && (
+            <div className="flex items-start gap-2.5 p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700">
+              <AlertTriangle className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" />
+              <span>
+                <strong>{insufficientCount}</strong> account{insufficientCount > 1 ? 's have' : ' has'} <strong>Insufficient Data</strong> (missing login, usage, support, or payment-failure telemetry) and {insufficientCount > 1 ? 'are' : 'is'} excluded from Low Risk / Healthy counts until signals are connected.
+              </span>
+            </div>
+          )}
+
           {/* Top 5 Priorities Breakdown (Section 15) */}
           <div className="space-y-3 pt-2">
             <div className="flex items-center justify-between">
@@ -203,16 +213,25 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                   className="p-4 hover:bg-gray-50 transition-colors flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs"
                 >
                   <div className="space-y-1">
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono font-bold text-gray-500">#{idx + 1}</span>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-mono font-bold text-gray-500">#{p.rank || idx + 1}</span>
                       <strong className="font-bold text-gray-900 text-sm">
                         {p.customer.company_name || p.customer.name}
                       </strong>
                       <span className={`px-2 py-0.2 rounded-full font-bold text-[10px] ${
-                        isCriticalRiskScore(p.riskScore) ? 'bg-red-100 text-red-800' : 'bg-orange-100 text-orange-800'
+                        isCriticalRiskScore(p.riskScore)
+                          ? 'bg-red-100 text-red-800'
+                          : p.riskScore >= 61
+                          ? 'bg-orange-100 text-orange-800'
+                          : 'bg-amber-100 text-amber-800'
                       }`}>
-                        Score {p.riskScore}
+                        Risk {p.riskScore}/100 ({p.riskCategory || 'At Risk'})
                       </span>
+                      {p.urgencyLabel && (
+                        <span className="px-2 py-0.2 rounded-full font-bold text-[10px] bg-slate-100 text-slate-800 border border-slate-200">
+                          {p.urgencyLabel} · {p.actionWindow}
+                        </span>
+                      )}
                       <span className="font-mono text-gray-700 font-semibold">
                         {assessCustomerTelemetry(p.customer).hasBillingData || p.revenueAtRisk > 0
                           ? `${formatCurrency(p.revenueAtRisk)} MRR`

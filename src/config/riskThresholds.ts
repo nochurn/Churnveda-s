@@ -55,6 +55,25 @@ export function isMediumRiskScore(score: number | null | undefined): boolean {
 }
 
 export function isLowRiskScore(score: number | null | undefined): boolean {
-  if (score === null || score === undefined || Number.isNaN(Number(score))) return true;
+  if (score === null || score === undefined || Number.isNaN(Number(score))) return false;
   return Number(score) < CHURN_RISK_THRESHOLDS.MEDIUM_MIN;
+}
+
+export function isInsufficientDataCustomer(customer: {
+  riskCategory?: string | null;
+  risk_level?: string | null;
+  riskConfidence?: string | null;
+  scoringSource?: string | null;
+} | null | undefined): boolean {
+  if (!customer) return true;
+  const cat = String(customer.riskCategory || '').toLowerCase();
+  const lvl = String(customer.risk_level || '').toLowerCase();
+  const conf = String(customer.riskConfidence || '').toLowerCase();
+  const src = String(customer.scoringSource || '').toLowerCase();
+  return (
+    cat === 'insufficient data' ||
+    lvl === 'insufficient data' ||
+    conf === 'insufficient data' ||
+    src === 'insufficient-data'
+  );
 }

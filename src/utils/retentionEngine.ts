@@ -1,104 +1,144 @@
-import { Customer, CustomerRetentionAction, HealthPillars, CohortMonthRecord, ChurnReasonStats, ChurnReasonType } from '../types';
-import { isAtRiskScore } from '../config/riskThresholds';
+import {
+  Customer,
+  CustomerRetentionAction,
+  HealthPillars,
+  CohortMonthRecord,
+  ChurnReasonStats
+} from '../types';
+import { isAtRiskScore, isInsufficientDataCustomer } from '../config/riskThresholds';
 import { assessCustomerTelemetry } from './telemetryCompleteness';
+import {
+  assessUrgency,
+  buildCustomerDraftMessages,
+  buildEvidenceSummary,
+  computeUnifiedPriorityScore,
+  evaluatesCustomerForWeeklyAttention,
+  resolveLastLoginDays,
+  resolveOpenTicketsCount,
+  resolveRenewalDaysLeft,
+  selectSpecificNextAction
+} from './weeklyAttentionEngine';
 
 /**
- * Calculates MRR Weight for Action Priority
- * MRR Weight = min(2.5, 0.5 + (MRR / 1000))
+ * Bounded MRR supporting factor (never lets healthy high-MRR outrank at-risk customers).
+ * Preserved as a helper export for compatibility while removing old 2.5x/5x domination.
  */
 export function calculateMrrWeight(mrr: number): number {
-  return Math.min(2.5, 0.5 + (mrr / 1000));
+  const safe = Math.max(0, Number(mrr || 0));
+  return Math.min(1.08, 1.0 + (safe / 10000) * 0.08);
 }
 
 /**
- * Calculates Urgency Multiplier
- * 1.5x: Renewal < 30 days OR payment Failed/Disputed
- * 1.3x: Inactive > 21 days with >= 2 open/urgent tickets
- * 1.1x: Usage trend < -40%
- * 1.0x: Standard baseline
+ * Delegates urgency evaluation to the authoritative weeklyAttentionEngine.
+ * Fixes renewalDaysLeft === 0 falsy bug and keeps churn risk separate from urgency.
  */
 export function calculateUrgencyMultiplier(customer: Partial<Customer>): { multiplier: number; reason: string } {
-  if (customer.renewalDaysLeft && customer.renewalDaysLeft <= 30) {
-    return { multiplier: 1.5, reason: `Renewal in ${customer.renewalDaysLeft} days` };
-  }
-  if (customer.paymentStatus === 'Failed' || customer.paymentStatus === 'Disputed') {
-    return { multiplier: 1.5, reason: `Payment ${customer.paymentStatus} (Invoice overdue)` };
-  }
-  if ((customer.lastLoginDays || 0) > 21 && (customer.openTicketsCount || 0) >= 2) {
-    return { multiplier: 1.3, reason: `Inactive ${customer.lastLoginDays}d with ${customer.openTicketsCount} open tickets` };
-  }
-  if ((customer.usageTrendPercentage || 0) < -40) {
-    return { multiplier: 1.1, reason: `Usage contracted ${customer.usageTrendPercentage}% MoM` };
-  }
-  return { multiplier: 1.0, reason: 'Standard baseline trajectory' };
+  const u = assessUrgency(customer);
+  const multiplier =
+    u.level === 'immediate'
+      ? 1.5
+      : u.level === 'this_week'
+      ? 1.3
+      : u.level === 'soon'
+      ? 1.1
+      : 1.0;
+  return { multiplier, reason: u.primaryReason };
 }
 
 /**
- * Calculates Normalized Priority Score (1 - 100)
- * Priority = Risk Score * MRR Weight * Urgency Weight
+ * Unified Priority Score (1 - 100) backed by weeklyAttentionEngine.
+ * Replaces legacy "Risk * MRR Weight * Urgency" formula so MRR never distorts risk ranking.
  */
 export function calculatePriorityScore(customer: Customer): number {
-  const mrrW = calculateMrrWeight(customer.mrr);
-  const urgency = calculateUrgencyMultiplier(customer).multiplier;
-  const raw = customer.riskScore * mrrW * urgency;
-  // Normalize raw (which can reach ~375) down to a balanced 1-100 score
-  const normalized = Math.min(100, Math.round((raw / 375) * 100));
-  return Math.max(1, normalized);
+  const u = assessUrgency(customer);
+  const q = evaluatesCustomerForWeeklyAttention(customer);
+  return computeUnifiedPriorityScore(customer, u, q.acuteOverride);
 }
 
 /**
- * 5-Pillar Health Score Calculator
- * Churn Risk Score = (Product * 0.35) + (Billing * 0.25) + (Support * 0.15) + (Relationship * 0.15) + (Engagement * 0.10)
+ * Honest 5-Pillar Health Calculator.
+ * Missing telemetry yields `null` pillar values instead of fabricating fake defaults
+ * like `lastLoginDays || 10`, `emailOpenRate || 15`, `npsScore || 50`, or `renewalDaysLeft || 45`.
  */
 export function calculateHealthPillars(customer: Customer): HealthPillars {
   if (customer.healthPillars) return customer.healthPillars;
 
-  // 1. Product Adoption (35%)
-  const usageDrop = Math.max(0, -customer.usageTrendPercentage);
-  const loginInactivity = Math.min(100, (customer.lastLoginDays / 30) * 100);
-  const seatUtil = customer.activeSeats && customer.totalSeats
-    ? (customer.activeSeats / customer.totalSeats) * 100
-    : Math.max(10, 100 - usageDrop * 0.8);
-  const productScore = Math.min(100, Math.round((loginInactivity * 0.45) + (usageDrop * 0.35) + ((100 - seatUtil) * 0.2)));
+  const telemetry = assessCustomerTelemetry(customer);
+  const lastLogin = resolveLastLoginDays(customer);
+  const openTickets = resolveOpenTicketsCount(customer);
+  const renewalDays = resolveRenewalDaysLeft(customer);
 
-  // 2. Billing Health (25%)
-  let billingScore = 15;
-  if (customer.paymentStatus === 'Failed' || customer.paymentStatus === 'Disputed') {
-    billingScore = 95;
-  } else if (customer.paymentStatus === 'Retried') {
-    billingScore = 65;
-  } else if (customer.renewalDaysLeft && customer.renewalDaysLeft <= 30 && productScore > 60) {
-    billingScore = 80;
+  // 1. Product Adoption (null when usage/analytics telemetry unavailable)
+  let productScore: number | null = null;
+  let seatUtilizationRate: number | null = null;
+  if (telemetry.hasUsageTelemetry) {
+    const usageChange = customer.analyticsSummary?.usageChangePercent ?? customer.usageTrendPercentage;
+    const usageDrop = typeof usageChange === 'number' ? Math.max(0, -usageChange) : 0;
+    const loginInactivity = lastLogin !== null ? Math.min(100, (lastLogin / 30) * 100) : 0;
+    seatUtilizationRate =
+      typeof customer.activeSeats === 'number' && typeof customer.totalSeats === 'number' && customer.totalSeats > 0
+        ? Math.round((customer.activeSeats / customer.totalSeats) * 100)
+        : null;
+    const seatPenalty = seatUtilizationRate !== null ? (100 - seatUtilizationRate) * 0.2 : 0;
+    const divisor = seatUtilizationRate !== null ? 1.0 : 0.8;
+    productScore = Math.min(100, Math.round(((loginInactivity * 0.45) + (usageDrop * 0.35) + seatPenalty) / divisor));
   }
 
-  // 3. Support Health (15%)
-  const ticketPenalty = Math.min(60, (customer.openTicketsCount || 0) * 20);
-  const supportScore = Math.min(100, Math.round(ticketPenalty + (customer.lastLoginDays > 14 ? 25 : 10)));
+  // 2. Billing Health (null if neither payment status nor billing telemetry connected)
+  let billingScore: number | null = null;
+  const paymentStatus = String(customer.paymentStatus || customer.payment_status || '');
+  if (paymentStatus === 'Failed' || paymentStatus === 'Disputed') {
+    billingScore = 95;
+  } else if (paymentStatus === 'Retried') {
+    billingScore = 65;
+  } else if (telemetry.hasBillingData) {
+    billingScore = 15;
+  }
 
-  // 4. Relationship Health (15%)
-  const championDays = customer.lastLoginDays || 10;
-  const npsDeficit = customer.npsScore ? Math.max(0, (10 - customer.npsScore) * 10) : 50;
-  const relationshipScore = Math.min(100, Math.round((championDays > 25 ? 80 : championDays * 2.5) * 0.6 + npsDeficit * 0.4));
+  // 3. Support Health (null if no support telemetry recorded)
+  let supportScore: number | null = null;
+  if (telemetry.hasSupportTelemetry) {
+    const ticketPenalty = Math.min(70, openTickets * 22);
+    supportScore = Math.min(100, Math.max(10, ticketPenalty + (lastLogin !== null && lastLogin > 14 ? 20 : 5)));
+  }
 
-  // 5. Engagement Health (10%)
-  const openRate = customer.emailOpenRate || 15;
-  const engagementScore = Math.min(100, Math.max(10, Math.round(100 - openRate * 2.5)));
+  // 4. Relationship Health (null when neither NPS nor real login recency exists)
+  let relationshipScore: number | null = null;
+  if (typeof customer.npsScore === 'number' || (telemetry.hasUsageTelemetry && lastLogin !== null)) {
+    const npsDeficit = typeof customer.npsScore === 'number' ? Math.max(0, (10 - customer.npsScore) * 10) : null;
+    const inactivityRisk = lastLogin !== null ? Math.min(100, lastLogin * 2.5) : null;
+    if (npsDeficit !== null && inactivityRisk !== null) {
+      relationshipScore = Math.min(100, Math.round(inactivityRisk * 0.6 + npsDeficit * 0.4));
+    } else if (npsDeficit !== null) {
+      relationshipScore = Math.min(100, Math.round(npsDeficit));
+    } else if (inactivityRisk !== null) {
+      relationshipScore = Math.min(100, Math.round(inactivityRisk));
+    }
+  }
 
-  // Root Cause Diagnosis
-  const telemetry = assessCustomerTelemetry(customer);
-  let rootCauseDiagnosis = 'Connected signals are within normal baseline thresholds.';
-  if (telemetry.isInsufficientData && billingScore < 80 && supportScore < 70) {
-    rootCauseDiagnosis = `Limited telemetry available (${telemetry.availableSignals.join(', ') || 'basic profile only'}). Connect billing, product login tracking, or support tickets for complete 5-pillar diagnosis.`;
-  } else if (billingScore >= 80) {
-    rootCauseDiagnosis = 'Recent payment charge failed or requires dunning intervention before automatic suspension.';
-  } else if (productScore >= 75) {
-    rootCauseDiagnosis = 'Severe drop in active user sessions; team stopped utilizing core reporting and workflows.';
-  } else if (supportScore >= 70) {
-    rootCauseDiagnosis = 'Multiple unresolved integration or critical defect tickets blocking customer value realization.';
-  } else if (relationshipScore >= 70) {
-    rootCauseDiagnosis = 'Primary executive champion has disengaged with no recent login activity recorded.';
+  // 5. Engagement Health (null when emailOpenRate/engagement telemetry missing)
+  let engagementScore: number | null = null;
+  if (
+    telemetry.hasEngagementTelemetry &&
+    typeof customer.emailOpenRate === 'number' &&
+    (Boolean(customer.isDemo || customer.is_demo_data) || customer.emailOpenRate !== 40)
+  ) {
+    engagementScore = Math.min(100, Math.max(10, Math.round(100 - customer.emailOpenRate * 2.2)));
+  }
+
+  let rootCauseDiagnosis = 'Connected telemetry is within normal customer baseline thresholds.';
+  if (telemetry.isInsufficientData || isInsufficientDataCustomer(customer)) {
+    rootCauseDiagnosis = `Insufficient telemetry (${telemetry.availableSignals.join(', ') || 'basic profile only'}). Missing ${telemetry.missingSignals.join(', ')}.`;
+  } else if ((billingScore ?? 0) >= 80) {
+    rootCauseDiagnosis = 'Recent payment charge failed or requires immediate billing recovery to prevent involuntary churn.';
+  } else if ((productScore ?? 0) >= 75) {
+    rootCauseDiagnosis = 'Significant contraction in active usage or recurring product workflows against prior baseline.';
+  } else if ((supportScore ?? 0) >= 70) {
+    rootCauseDiagnosis = 'Multiple unresolved support tickets indicate active product friction.';
+  } else if ((relationshipScore ?? 0) >= 70) {
+    rootCauseDiagnosis = 'Low NPS or prolonged disengagement recorded across customer contacts.';
   } else if (isAtRiskScore(customer.riskScore)) {
-    rootCauseDiagnosis = 'Combined telemetry signals indicate early silent disengagement ahead of upcoming contract renewal.';
+    rootCauseDiagnosis = 'Verified risk indicators across connected telemetry warrant timely Customer Success outreach.';
   }
 
   return {
@@ -108,58 +148,75 @@ export function calculateHealthPillars(customer: Customer): HealthPillars {
     relationshipScore,
     engagementScore,
     rootCauseDiagnosis,
-    seatUtilizationRate: Math.round(seatUtil),
-    activeSeats: customer.activeSeats || Math.max(1, Math.round((seatUtil / 100) * 10)),
-    totalSeats: customer.totalSeats || 10,
-    renewalDaysLeft: customer.renewalDaysLeft || 45,
-    championLastActiveDays: customer.lastLoginDays
+    seatUtilizationRate,
+    activeSeats: typeof customer.activeSeats === 'number' ? customer.activeSeats : null,
+    totalSeats: typeof customer.totalSeats === 'number' ? customer.totalSeats : null,
+    renewalDaysLeft: renewalDays,
+    championLastActiveDays: telemetry.hasUsageTelemetry ? lastLogin : null
   };
 }
 
 /**
- * Generates Ranked Action Queue Items
+ * Generates Ranked Action Queue Items aligned with the authoritative weeklyAttentionEngine.
+ * Excludes saved, churned, Insufficient Data, and healthy non-acute customers.
  */
 export function generateActionQueue(customers: Customer[]): CustomerRetentionAction[] {
-  const activeList = customers.filter(c => c.status !== 'saved');
+  const qualifiedList = customers.filter((c) => evaluatesCustomerForWeeklyAttention(c).qualifies);
 
-  const scored = activeList.map(c => {
-    const priorityScore = calculatePriorityScore(c);
-    const whyAtRisk = c.topFactors?.[0]?.factor || 'Low engagement detected';
-    const recAction = c.recommendedAction || 'Schedule executive check-in';
-    const draft = c.retentionRecommendation ? {
-      subject: c.retentionRecommendation.emailScript.split('\n')[0].replace(/^Subject:\s*/i, '') || `${c.name} & Churnveda: Action Required`,
-      body: c.retentionRecommendation.emailScript,
-      channel: c.retentionRecommendation.suggestedChannel || 'Email',
-      effortMinutes: c.retentionRecommendation.effortMinutes || 20
-    } : {
-      subject: `Urgent: Ensuring ${c.name} receives expected value from Churnveda`,
-      body: `Hi ${c.adminName || 'Team'},\n\nI wanted to reach out personally from our leadership team. I noticed your recent telemetry indicated some roadblocks with your account.\n\nCould we hop on a brief 10-minute sync this week so we can resolve any friction directly?\n\nBest regards,\nCustomer Success Team`,
-      channel: 'Email',
-      effortMinutes: 15
-    };
+  const scored = qualifiedList.map((c) => {
+    const urgency = assessUrgency(c);
+    const evidence = buildEvidenceSummary(c, urgency);
+    const nextAction = selectSpecificNextAction(c, urgency);
+    const priorityScore = computeUnifiedPriorityScore(c, urgency, evaluatesCustomerForWeeklyAttention(c).acuteOverride);
+    const drafts = buildCustomerDraftMessages(c, nextAction.actionType, nextAction.concreteNextAction);
+
+    const draft = c.retentionRecommendation
+      ? {
+          subject:
+            c.retentionRecommendation.emailScript.split('\n')[0].replace(/^Subject:\s*/i, '') ||
+            drafts.emailSubject,
+          body: c.retentionRecommendation.emailScript,
+          channel: c.retentionRecommendation.suggestedChannel || 'Email',
+          effortMinutes: c.retentionRecommendation.effortMinutes || 20
+        }
+      : {
+          subject: drafts.emailSubject,
+          body: drafts.emailDraft,
+          channel: 'Email',
+          effortMinutes: urgency.level === 'immediate' ? 15 : 20
+        };
+
+    const daysForDue = urgency.level === 'immediate' ? 0 : urgency.level === 'this_week' ? 3 : 7;
 
     return {
       id: `act-${c.id}`,
       customerId: c.id,
       customerName: c.name,
       companyCity: c.companyCity || '',
-      adminName: c.adminName || c.email.split('@')[0],
+      adminName: c.adminName || (c.email ? c.email.split('@')[0] : c.name),
       ownerEmail: c.owner || '',
-      priorityRank: 0, // Assigned after sort
+      priorityRank: 0,
       priorityScore,
+      urgencyLevel: urgency.level,
+      urgencyLabel: urgency.label,
+      actionWindow: urgency.actionWindow,
+      urgencyReason: urgency.primaryReason,
       mrr: c.mrr,
       riskScore: c.riskScore,
-      whyAtRisk,
-      recommendedAction: recAction,
+      whyAtRisk: evidence.whyNeedsAttention,
+      recommendedAction: nextAction.concreteNextAction,
       actionEmailDraft: draft,
-      status: (c.status === 'churned' ? 'churned' : 'pending') as any,
+      status: 'pending' as const,
       assignedTo: c.owner || 'Unassigned',
-      dueDate: new Date(Date.now() + 86400000 * 2).toISOString().split('T')[0]
+      dueDate: new Date(Date.now() + 86400000 * daysForDue).toISOString().split('T')[0]
     };
   });
 
-  // Sort descending by priority score
-  scored.sort((a, b) => b.priorityScore - a.priorityScore);
+  scored.sort((a, b) => {
+    if (b.priorityScore !== a.priorityScore) return b.priorityScore - a.priorityScore;
+    if (b.riskScore !== a.riskScore) return b.riskScore - a.riskScore;
+    return b.mrr - a.mrr;
+  });
 
   return scored.map((item, index) => ({
     ...item,

@@ -21,6 +21,9 @@ import {
   GmailConnectionState,
   GmailThreadMessage
 } from '../services/gmailService';
+import { recordGmailSendOnServer } from '../services/api';
+import { buildCanonicalMessageId } from '../utils/messageIdentity';
+import { authService } from '../services/authService';
 
 interface QuickEmailModalProps {
   customer: Customer;
@@ -102,26 +105,102 @@ export const QuickEmailModal: React.FC<QuickEmailModalProps> = ({
   const handleConfirmSendGmail = async () => {
     setSendingGmail(true);
     setGmailError(null);
+    const workspaceId = authService.getCurrentUser()?.workspaceId || 'ws-default';
+    const rawKey = actionItem?.id
+      ? `quick_email:${actionItem.id}`
+      : `quick_email:${subject.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 48) || 'outreach'}`;
+    const messageId = buildCanonicalMessageId(workspaceId, customer.id, 'email', rawKey);
+
     try {
       const res = await sendGmailRetentionEmail({
         to: customer.email,
         subject,
         body
       });
-      if (!res.success) {
-        setGmailError(res.error || 'Gmail could not send this email.');
+
+      if (!res.success || res.outcome !== 'confirmed' || !res.messageId) {
+        const isUncertain = Boolean(res.uncertain || res.outcome === 'uncertain');
+        // Record uncertain or failed attempt server-side without fabricating 'sent'
+        await recordGmailSendOnServer(messageId, {
+          outcome: isUncertain ? 'uncertain' : 'failed',
+          customerId: customer.id,
+          customerName: customer.name,
+          companyName: customer.company_name,
+          customerEmail: customer.email,
+          subject,
+          content: body,
+          error: res.error || (isUncertain ? 'Gmail delivery outcome is uncertain.' : 'Gmail rejected send request.'),
+          purpose: 'Quick email outreach',
+          lifecycleKey: rawKey,
+          reason: actionItem?.whyAtRisk || 'Manual retention email from Quick Email modal',
+          mrrProtected: customer.mrr
+        }).catch(() => {});
+
+        const warningText =
+          res.error ||
+          (isUncertain
+            ? 'Delivery outcome is uncertain. Check your Gmail Sent folder before retrying.'
+            : 'Gmail could not send this email.');
+        setGmailError(warningText);
+        if (onShowToast) {
+          onShowToast(warningText, isUncertain ? 'info' : 'error');
+        }
         return;
       }
+
+      const persistRes = await recordGmailSendOnServer(messageId, {
+        outcome: 'confirmed',
+        gmailMessageId: res.messageId,
+        gmailThreadId: res.threadId,
+        customerId: customer.id,
+        customerName: customer.name,
+        companyName: customer.company_name,
+        customerEmail: customer.email,
+        subject,
+        content: body,
+        purpose: 'Quick email outreach',
+        lifecycleKey: rawKey,
+        reason: actionItem?.whyAtRisk || 'Manual retention email from Quick Email modal',
+        mrrProtected: customer.mrr
+      });
+
+      if (!persistRes.success) {
+        const persistWarn = `Email was accepted by Gmail (ID: ${res.messageId}), but Churnveda could not record it server-side: ${persistRes.error || 'please refresh history'}. Do not resend without checking Gmail Sent.`;
+        setGmailError(persistWarn);
+        if (onShowToast) {
+          onShowToast(persistWarn, 'error');
+        }
+        return;
+      }
+
       setGmailSentSuccess(true);
       if (onShowToast) {
-        onShowToast(`Retention email dispatched via Gmail (${gmailState.email}) to ${customer.email}.`, 'success');
+        onShowToast(`Accepted by Gmail (${gmailState.email}) for ${customer.email}. Recipient delivery is not yet confirmed.`, 'success');
       }
       onMarkContacted(customer.id);
       setTimeout(() => {
         onClose();
       }, 900);
     } catch (err: any) {
-      setGmailError(err?.message || 'Unexpected error while sending via Gmail.');
+      const uncertainMsg = `Unexpected error during Gmail send (${err?.message || 'network interrupted'}). Check your Gmail Sent folder before retrying.`;
+      await recordGmailSendOnServer(messageId, {
+        outcome: 'uncertain',
+        customerId: customer.id,
+        customerName: customer.name,
+        companyName: customer.company_name,
+        customerEmail: customer.email,
+        subject,
+        content: body,
+        error: uncertainMsg,
+        purpose: 'Quick email outreach',
+        lifecycleKey: rawKey,
+        reason: actionItem?.whyAtRisk || 'Manual retention email from Quick Email modal',
+        mrrProtected: customer.mrr
+      }).catch(() => {});
+      setGmailError(uncertainMsg);
+      if (onShowToast) {
+        onShowToast(uncertainMsg, 'error');
+      }
     } finally {
       setSendingGmail(false);
     }

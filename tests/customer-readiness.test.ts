@@ -248,12 +248,14 @@ describe('Customer Launch Readiness: CSV Mapping, Telemetry Honesty, Sandbox Iso
     assert.equal(northwind.mrr, 1450);
     assert.equal(northwind.openTicketsCount, 3);
     assert.equal(northwind.paymentStatus, 'Failed');
-    // Northwind Co: explicit risk_score 84, Failed (+30), 3 tickets (+25), overdue renewal (+10)
-    // Rule-based score = 30 + 30 + 25 + 10 = 95; combined via max(84, 95) = 95 (no double-counting to 100).
+    // Northwind Co: explicit risk_score 84, Failed (+30), 3 tickets (+25).
+    // Renewal proximity (overdue renewal_date) must drive URGENCY (Immediate), NOT inflate churn risk probability (+0 pts).
+    // Rule-based score = 30 + 30 + 25 = 85; combined via max(84, 85) = 85 (High).
     assert.ok(northwind.riskScore >= 84 && northwind.riskScore <= 99);
-    assert.equal(northwind.riskScore, 95);
-    assert.equal(northwind.riskCategory, 'Critical');
-    assert.ok(Array.isArray(northwind.topFactors) && northwind.topFactors.some((f: any) => /Failed|tickets|Renewal/i.test(f.factor)));
+    assert.equal(northwind.riskScore, 85);
+    assert.equal(northwind.riskCategory, 'High');
+    assert.equal(northwind.urgencyLabel, 'Immediate');
+    assert.ok(Array.isArray(northwind.topFactors) && northwind.topFactors.some((f: any) => /Failed|tickets/i.test(f.factor)));
     assert.equal(northwind.isDemo, false);
     // Must not inject fabricated phone numbers, cities, or fake AI-analyzed badges
     assert.ok(!northwind.phone);
@@ -294,8 +296,8 @@ describe('Customer Launch Readiness: CSV Mapping, Telemetry Honesty, Sandbox Iso
     assert.equal(overwrittenNorthwind.name, 'Northwind Co');
     assert.equal(overwrittenNorthwind.paymentStatus, 'Failed');
     assert.equal(overwrittenNorthwind.openTicketsCount, 3);
-    assert.equal(overwrittenNorthwind.riskScore, 95);
-    assert.equal(overwrittenNorthwind.riskCategory, 'Critical');
+    assert.equal(overwrittenNorthwind.riskScore, 85);
+    assert.equal(overwrittenNorthwind.riskCategory, 'High');
   });
 
   test('2. Telemetry completeness distinguishes missing telemetry from healthy low-risk accounts & applies renewal proximity', async () => {
@@ -451,10 +453,10 @@ describe('Customer Launch Readiness: CSV Mapping, Telemetry Honesty, Sandbox Iso
     assert.equal(slackPreview.status, 200);
     assert.equal(slackPreview.data.delivered, false);
     assert.equal(slackPreview.data.simulated, true);
-    // Partial CSV overwrite preserved Northwind Co's overdue renewal & risk 95 ($1,999/mo),
-    // which legitimately outranks Critical Client Alpha (risk 85, $2,800/mo, no renewal date).
+    // Partial CSV overwrite preserved Northwind Co's overdue renewal & Failed+3 tickets (risk 85, Immediate urgency, 3 acute triggers),
+    // which outranks Critical Client Alpha (risk 85, 2 acute triggers, no renewal due today) even though Alpha has higher MRR ($2,800 vs $1,999).
     assert.match(String(slackPreview.data.payload?.text || ''), /Northwind Co/);
-    assert.match(String(slackPreview.data.payload?.text || ''), /Risk 95\/100/);
+    assert.match(String(slackPreview.data.payload?.text || ''), /Risk 85\/100/);
     assert.match(String(slackPreview.data.payload?.text || ''), /\$1999\/mo MRR/);
     // Never leaks Founder B's accounts into Founder A's digest preview
     assert.doesNotMatch(String(slackPreview.data.payload?.text || ''), /Liam/);
@@ -548,7 +550,7 @@ describe('Customer Launch Readiness: CSV Mapping, Telemetry Honesty, Sandbox Iso
       body: { channel: '#retention' }
     });
     assert.equal(digestTie.status, 200);
-    assert.match(String(digestTie.data.payload?.text || ''), /Stale Low Co \(Risk 85\/100, \$2800\/mo MRR\)/);
+    assert.match(String(digestTie.data.payload?.text || ''), /Stale Low Co \(Risk 85\/100, Urgency: .*, \$2800\/mo MRR\)/);
   });
 
   test('5. Partial CSV overwrite, explicit blanks, new Insufficient Data & contradictory/external risk-score matrix', async () => {

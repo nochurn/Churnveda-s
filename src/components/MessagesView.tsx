@@ -19,11 +19,12 @@ import {
   Shield,
   Sliders,
   CheckCheck,
-  Sparkles
+  Sparkles,
+  RotateCcw
 } from 'lucide-react';
 import { aiEmployeeService } from '../services/aiEmployeeService';
 import { authService } from '../services/authService';
-import { fetchOutboundStatus, OutboundStatusResponse } from '../services/api';
+import { fetchOutboundStatus, fetchMessageAttempts, OutboundStatusResponse } from '../services/api';
 import {
   subscribeGmailState,
   sendGmailRetentionEmail,
@@ -46,7 +47,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
   onRefreshMessages,
   onNavigate
 }) => {
-  const [activeTab, setActiveTab] = useState<'ready' | 'approved' | 'queued' | 'sending' | 'sent' | 'copied' | 'failed' | 'all'>('ready');
+  const [activeTab, setActiveTab] = useState<'ready' | 'approved' | 'queued' | 'sending' | 'delivery_unknown' | 'sent' | 'copied' | 'failed' | 'all'>('ready');
   const [channelFilter, setChannelFilter] = useState<'all' | 'whatsapp' | 'email'>('all');
 
   // Outbound credentials status
@@ -72,7 +73,17 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
   const [editingMessage, setEditingMessage] = useState<RetentionMessage | null>(null);
   const [editContent, setEditContent] = useState<string>('');
   const [editSubject, setEditSubject] = useState<string>('');
+  const [overwriteConfirmMsg, setOverwriteConfirmMsg] = useState<RetentionMessage | null>(null);
   const [isProcessing, setIsProcessing] = useState<string | null>(null);
+
+  // Delivery Unknown Reconciliation Modal State
+  const [reconcileMsg, setReconcileMsg] = useState<RetentionMessage | null>(null);
+  const [reconcileDecision, setReconcileDecision] = useState<'confirm_sent' | 'confirm_not_sent'>('confirm_not_sent');
+  const [reconcileProviderId, setReconcileProviderId] = useState<string>('');
+  const [reconcileNote, setReconcileNote] = useState<string>('');
+  const [reconcileAttempts, setReconcileAttempts] = useState<any[]>([]);
+  const [loadingAttempts, setLoadingAttempts] = useState<boolean>(false);
+  const [isReconciling, setIsReconciling] = useState<boolean>(false);
 
   // Load real outbound configuration status
   const loadOutboundConfigStatus = async () => {
@@ -119,6 +130,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
       approved: messages.filter(m => m.status === 'approved').length,
       queued: messages.filter(m => m.status === 'queued').length,
       sending: messages.filter(m => m.status === 'sending').length,
+      delivery_unknown: messages.filter(m => m.status === 'delivery_unknown').length,
       sent: messages.filter(m => m.status === 'sent').length,
       copied: messages.filter(m => m.status === 'copied').length,
       failed: messages.filter(m => m.status === 'failed' || m.status === 'rejected').length
@@ -132,10 +144,16 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
         await navigator.clipboard.writeText(msg.content);
       }
       await aiEmployeeService.markCopied(msg.id);
-      onShowToast(`Copied ${msg.channel === 'whatsapp' ? 'WhatsApp' : 'Email'} message to clipboard (status set to COPIED).`, 'success');
+      const keptHigherState = ['approved', 'queued', 'sending', 'sent', 'rejected'].includes(msg.status);
+      onShowToast(
+        keptHigherState
+          ? `Copied ${msg.channel === 'whatsapp' ? 'WhatsApp' : 'Email'} message to clipboard.`
+          : `Copied ${msg.channel === 'whatsapp' ? 'WhatsApp' : 'Email'} message to clipboard (status set to COPIED).`,
+        'success'
+      );
       if (onRefreshMessages) onRefreshMessages();
-    } catch {
-      onShowToast('Could not copy to clipboard', 'error');
+    } catch (err: any) {
+      onShowToast(err?.message || 'Could not record copy action on server.', 'error');
     }
   };
 
@@ -144,11 +162,32 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
     try {
       const user = authService.getCurrentUser();
       const approver = user?.email || user?.name || 'Authorized Member';
-      await aiEmployeeService.approveMessage(msg.id, approver);
-      onShowToast(`Approved message for ${msg.customerName} by ${approver}. Enqueued into sending queue.`, 'success');
+      const approved = await aiEmployeeService.approveMessage(msg.id, approver);
+      if (approved.status === 'queued') {
+        onShowToast(`Approved and queued for ${msg.customerName} by ${approver}.`, 'success');
+      } else if (approved.status === 'sent') {
+        onShowToast(`Approved and dispatched to ${msg.customerName}.`, 'success');
+      } else if (approved.failureReason) {
+        onShowToast(`Approved for ${msg.customerName}, but queue returned: ${approved.failureReason}`, 'error');
+      } else {
+        onShowToast(`Approved message for ${msg.customerName} by ${approver}.`, 'success');
+      }
       if (onRefreshMessages) onRefreshMessages();
-    } catch {
-      onShowToast('Failed to approve message', 'error');
+    } catch (err: any) {
+      onShowToast(err?.message || 'Failed to approve message.', 'error');
+    } finally {
+      setIsProcessing(null);
+    }
+  };
+
+  const handleRevokeApproval = async (msg: RetentionMessage) => {
+    setIsProcessing(msg.id);
+    try {
+      await aiEmployeeService.revokeApproval(msg.id);
+      onShowToast(`Approval revoked for ${msg.customerName}. Re-approval is required before sending.`, 'info');
+      if (onRefreshMessages) onRefreshMessages();
+    } catch (err: any) {
+      onShowToast(err?.message || 'Failed to revoke approval.', 'error');
     } finally {
       setIsProcessing(null);
     }
@@ -160,10 +199,10 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
       const user = authService.getCurrentUser();
       const approver = user?.email || user?.name || 'Authorized Member';
       const res = await aiEmployeeService.approveAll(channelFilter === 'all' ? undefined : channelFilter, approver);
-      onShowToast(`Approved ${res.approvedCount} message(s) by ${approver}. Enqueued into sending queue.`, 'success');
+      onShowToast(`Approved ${res.approvedCount} message(s) by ${approver}.`, 'success');
       if (onRefreshMessages) onRefreshMessages();
-    } catch {
-      onShowToast('Failed to approve messages', 'error');
+    } catch (err: any) {
+      onShowToast(err?.message || 'Failed to approve messages.', 'error');
     } finally {
       setIsProcessing(null);
     }
@@ -175,14 +214,14 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
       await aiEmployeeService.rejectMessage(msg.id);
       onShowToast(`Rejected draft for ${msg.customerName}.`, 'info');
       if (onRefreshMessages) onRefreshMessages();
-    } catch {
-      onShowToast('Failed to reject message', 'error');
+    } catch (err: any) {
+      onShowToast(err?.message || 'Failed to reject message.', 'error');
     } finally {
       setIsProcessing(null);
     }
   };
 
-  const handleRegenerate = async (msg: RetentionMessage) => {
+  const handleRegenerate = async (msg: RetentionMessage, overwriteEdited: boolean = false) => {
     setIsProcessing(msg.id);
     try {
       const targetCustomer = customers.find(c => c.id === msg.customerId) || {
@@ -191,11 +230,16 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
         email: msg.customerEmail
       } as Customer;
 
-      await aiEmployeeService.regenerateMessage(msg.id, targetCustomer);
-      onShowToast(`Regenerated copy for ${msg.customerName}.`, 'success');
+      await aiEmployeeService.regenerateMessage(msg.id, targetCustomer, { overwriteEdited });
+      setOverwriteConfirmMsg(null);
+      onShowToast(`Regenerated copy for ${msg.customerName}. Re-approval is required before sending.`, 'success');
       if (onRefreshMessages) onRefreshMessages();
-    } catch {
-      onShowToast('Failed to regenerate message', 'error');
+    } catch (err: any) {
+      if (err?.code === 'EDITED_DRAFT_PROTECTED') {
+        setOverwriteConfirmMsg(msg);
+      } else {
+        onShowToast(err?.message || 'Failed to regenerate message.', 'error');
+      }
     } finally {
       setIsProcessing(null);
     }
@@ -203,13 +247,25 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
 
   const handleSaveEdit = async () => {
     if (!editingMessage) return;
+    setIsProcessing(editingMessage.id);
     try {
-      await aiEmployeeService.editMessage(editingMessage.id, editContent, editSubject || undefined);
-      onShowToast('Message updated successfully.', 'success');
+      const wasApproved = editingMessage.status === 'approved' || editingMessage.status === 'queued';
+      const updated = await aiEmployeeService.editMessage(
+        editingMessage.id,
+        editContent,
+        editingMessage.channel === 'email' ? editSubject : undefined
+      );
+      if (wasApproved && updated.status === 'ready') {
+        onShowToast('Message updated and previous approval invalidated. Re-approve before sending.', 'info');
+      } else {
+        onShowToast('Message draft saved.', 'success');
+      }
       setEditingMessage(null);
       if (onRefreshMessages) onRefreshMessages();
-    } catch {
-      onShowToast('Failed to save edit', 'error');
+    } catch (err: any) {
+      onShowToast(err?.message || 'Failed to save edit.', 'error');
+    } finally {
+      setIsProcessing(null);
     }
   };
 
@@ -269,6 +325,50 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
     }
   };
 
+  const openReconcileModal = async (msg: RetentionMessage) => {
+    setReconcileMsg(msg);
+    setReconcileDecision(msg.providerMessageId ? 'confirm_sent' : 'confirm_not_sent');
+    setReconcileProviderId(msg.providerMessageId || '');
+    setReconcileNote('');
+    setReconcileAttempts([]);
+    setLoadingAttempts(true);
+    try {
+      const res = await fetchMessageAttempts(msg.id);
+      if (res.success) setReconcileAttempts(res.attempts);
+    } catch {
+      // non-fatal
+    } finally {
+      setLoadingAttempts(false);
+    }
+  };
+
+  const handleSubmitReconciliation = async () => {
+    if (!reconcileMsg) return;
+    if (reconcileDecision === 'confirm_sent' && !reconcileProviderId.trim()) {
+      onShowToast('Enter a verified provider message ID receipt before confirming sent.', 'error');
+      return;
+    }
+    setIsReconciling(true);
+    try {
+      const res = await aiEmployeeService.reconcileMessage(reconcileMsg.id, {
+        decision: reconcileDecision,
+        providerMessageId: reconcileDecision === 'confirm_sent' ? reconcileProviderId.trim() : undefined,
+        note: reconcileNote.trim() || undefined
+      });
+      if (res.requiresReapproval) {
+        onShowToast('Marked as not sent. Approval was revoked — re-approve explicitly before retrying.', 'info');
+      } else {
+        onShowToast('Reconciled as sent with verified provider receipt.', 'success');
+      }
+      setReconcileMsg(null);
+      if (onRefreshMessages) onRefreshMessages();
+    } catch (err: any) {
+      onShowToast(err?.message || 'Failed to reconcile message delivery.', 'error');
+    } finally {
+      setIsReconciling(false);
+    }
+  };
+
   const handleConfirmSendGmail = async () => {
     if (!gmailConfirmMsg) return;
     setIsSendingGmail(true);
@@ -278,23 +378,45 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
         subject: gmailConfirmMsg.subject || `Checking in with ${gmailConfirmMsg.customerName}`,
         body: gmailConfirmMsg.content
       });
-      if (!result.success) {
-        onShowToast(result.error || 'Failed to send email via Gmail.', 'error');
+      if (!result.success || result.outcome !== 'confirmed' || !result.messageId) {
+        const isUncertain = Boolean(result.uncertain || result.outcome === 'uncertain');
+        await aiEmployeeService.recordGmailSent(
+          gmailConfirmMsg.id,
+          undefined,
+          gmailState.email || undefined,
+          {
+            outcome: isUncertain ? 'uncertain' : 'failed',
+            error: result.error
+          }
+        ).catch(() => {});
+        onShowToast(
+          result.error ||
+            (isUncertain
+              ? 'Gmail delivery outcome is uncertain. Check your Gmail Sent folder and reconcile before retrying.'
+              : 'Failed to send email via Gmail.'),
+          isUncertain ? 'info' : 'error'
+        );
+        setGmailConfirmMsg(null);
+        if (onRefreshMessages) onRefreshMessages();
         return;
       }
       await aiEmployeeService.recordGmailSent(
         gmailConfirmMsg.id,
         result.messageId,
-        gmailState.email || undefined
+        gmailState.email || undefined,
+        {
+          outcome: 'confirmed',
+          gmailThreadId: result.threadId
+        }
       );
       onShowToast(
-        `Email sent via Gmail${gmailState.email ? ` (${gmailState.email})` : ''} to ${gmailConfirmMsg.customerEmail}.`,
+        `Accepted by Gmail${gmailState.email ? ` (${gmailState.email})` : ''} for ${gmailConfirmMsg.customerEmail}. Recipient delivery is not yet confirmed.`,
         'success'
       );
       setGmailConfirmMsg(null);
       if (onRefreshMessages) onRefreshMessages();
     } catch (err: any) {
-      onShowToast(err?.message || 'Gmail dispatch error.', 'error');
+      onShowToast(err?.message || 'Gmail dispatch or server persistence error.', 'error');
     } finally {
       setIsSendingGmail(false);
     }
@@ -469,6 +591,22 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
           </button>
 
           <button
+            onClick={() => setActiveTab('delivery_unknown')}
+            className={`px-3.5 py-2 rounded-xl transition-colors flex items-center gap-2 cursor-pointer shrink-0 ${
+              activeTab === 'delivery_unknown'
+                ? 'bg-orange-600 text-white shadow-xs'
+                : 'text-orange-800 hover:bg-orange-50'
+            }`}
+          >
+            <span>Delivery Unknown</span>
+            <span className={`px-1.5 py-0.2 rounded-full text-[10px] ${
+              activeTab === 'delivery_unknown' ? 'bg-orange-700 text-white' : 'bg-orange-100 text-orange-900'
+            }`}>
+              {counts.delivery_unknown}
+            </span>
+          </button>
+
+          <button
             onClick={() => setActiveTab('failed')}
             className={`px-3.5 py-2 rounded-xl transition-colors flex items-center gap-2 cursor-pointer shrink-0 ${
               activeTab === 'failed'
@@ -513,6 +651,25 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
           </button>
         )}
       </div>
+
+      {/* Delivery Unknown Reconciliation Banner */}
+      {counts.delivery_unknown > 0 && (
+        <div className="bg-orange-50 border border-orange-300 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-orange-950">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 text-orange-700 shrink-0 mt-0.5" />
+            <span>
+              <strong>Manual Reconciliation Required:</strong> {counts.delivery_unknown} message(s) ended without provider confirmation.
+              Automatic retry is blocked to prevent duplicate customer messages. Check your provider logs or Gmail Sent folder before deciding.
+            </span>
+          </div>
+          <button
+            onClick={() => setActiveTab('delivery_unknown')}
+            className="px-3 py-1 bg-orange-600 hover:bg-orange-700 text-white rounded-lg text-xs font-bold shrink-0 cursor-pointer"
+          >
+            Review Unknown ({counts.delivery_unknown})
+          </button>
+        </div>
+      )}
 
       {/* Sending Queue Diagnostic Notice Banner */}
       {counts.queued > 0 && (
@@ -599,12 +756,19 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                       </span>
                     )}
 
-                    <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-900 border border-indigo-200 flex items-center gap-1">
-                      <Sparkles className="w-2.5 h-2.5 text-indigo-700" />
-                      <span>AI-Generated Draft</span>
-                    </span>
+                    {msg.isUserEdited || msg.contentSource === 'user_edited' ? (
+                      <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-amber-50 text-amber-900 border border-amber-300 flex items-center gap-1">
+                        <Edit3 className="w-2.5 h-2.5 text-amber-700" />
+                        <span>User-Edited Draft</span>
+                      </span>
+                    ) : (
+                      <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-900 border border-indigo-200 flex items-center gap-1">
+                        <Sparkles className="w-2.5 h-2.5 text-indigo-700" />
+                        <span>AI-Generated Draft</span>
+                      </span>
+                    )}
 
-                    {/* Strict Status Badges (READY, APPROVED, SENDING, SENT, COPIED, FAILED) */}
+                    {/* Strict Status Badges (READY, APPROVED, SENDING, DELIVERY_UNKNOWN, SENT, COPIED, FAILED) */}
                     <span className={`text-[10px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full border ${
                       msg.status === 'ready'
                         ? 'bg-amber-100 text-amber-900 border-amber-200'
@@ -612,6 +776,8 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                         ? 'bg-blue-100 text-blue-900 border-blue-200'
                         : msg.status === 'sending'
                         ? 'bg-purple-100 text-purple-900 border-purple-300'
+                        : msg.status === 'delivery_unknown'
+                        ? 'bg-orange-100 text-orange-950 border-orange-400'
                         : msg.status === 'sent'
                         ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
                         : msg.status === 'copied'
@@ -626,8 +792,14 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                         ? 'APPROVED (Ready to Send)'
                         : msg.status === 'sending'
                         ? 'SENDING (Calling Provider API...)'
+                        : msg.status === 'delivery_unknown'
+                        ? 'DELIVERY UNKNOWN (Reconcile Required)'
                         : msg.status === 'sent'
-                        ? 'SENT (External Provider Confirmed)'
+                        ? msg.deliveryStatus === 'delivered' || msg.deliveryStatus === 'read'
+                          ? `SENT (${msg.deliveryStatus.toUpperCase()})`
+                          : msg.sentVia === 'gmail'
+                          ? 'ACCEPTED BY GMAIL (Delivery Unconfirmed)'
+                          : 'ACCEPTED BY PROVIDER'
                         : msg.status === 'copied'
                         ? 'COPIED (Manual Dispatch)'
                         : msg.status === 'rejected'
@@ -702,6 +874,34 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                     <strong>Outreach Consent:</strong> Recipient opt-in verified · {isWa ? 'Compliant with Meta WhatsApp Business Policy (opt-out STOP flow included)' : 'CAN-SPAM compliant with verified unsubscribe footer'}
                   </span>
                 </div>
+
+                {/* Revoked Approval Notice */}
+                {msg.status === 'ready' && msg.revokedAt && (
+                  <div className="text-[11px] bg-amber-50/80 border border-amber-200 text-amber-950 p-2.5 rounded-xl flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-medium">
+                      <RotateCcw className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                      <span>
+                        Previous approval revoked{msg.revokedBy ? ` by ${msg.revokedBy}` : ''}. Re-approval is required before sending.
+                      </span>
+                    </div>
+                    <span className="font-mono text-amber-800 text-[10px]">{new Date(msg.revokedAt).toLocaleString()}</span>
+                  </div>
+                )}
+
+                {/* Rejected Notice */}
+                {msg.status === 'rejected' && (
+                  <div className="text-[11px] bg-gray-100 border border-gray-300 text-gray-800 p-2.5 rounded-xl flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-medium">
+                      <XCircle className="w-3.5 h-3.5 text-gray-600 shrink-0" />
+                      <span>
+                        Draft rejected{msg.rejectedBy ? ` by ${msg.rejectedBy}` : ''}. Weekly brief refreshes will not re-queue or overwrite this message.
+                      </span>
+                    </div>
+                    {msg.rejectedAt && (
+                      <span className="font-mono text-gray-600 text-[10px]">{new Date(msg.rejectedAt).toLocaleString()}</span>
+                    )}
+                  </div>
+                )}
 
                 {/* Failure Banner when FAILED */}
                 {msg.status === 'failed' && msg.failureReason && (
@@ -878,9 +1078,17 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                       </>
                     )}
 
-                    {/* APPROVED STATUS: SEND BUTTON */}
+                    {/* APPROVED STATUS: REVOKE OR SEND BUTTON */}
                     {msg.status === 'approved' && (
                       <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          onClick={() => handleRevokeApproval(msg)}
+                          disabled={isProcessing === msg.id}
+                          className="px-3 py-1.5 text-amber-800 hover:bg-amber-50 border border-amber-300 rounded-lg font-semibold flex items-center gap-1 cursor-pointer transition-all disabled:opacity-50"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Revoke Approval</span>
+                        </button>
                         {!isWa && gmailState.connected && msg.customerEmail && (
                           <button
                             onClick={() => setGmailConfirmMsg(msg)}
@@ -904,6 +1112,18 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                           <span>{isWa ? 'Send via WhatsApp' : 'Send via Resend'}</span>
                         </button>
                       </div>
+                    )}
+
+                    {/* QUEUED STATUS: ALLOW REVOKING APPROVAL BEFORE DISPATCH */}
+                    {msg.status === 'queued' && (
+                      <button
+                        onClick={() => handleRevokeApproval(msg)}
+                        disabled={isProcessing === msg.id}
+                        className="px-3 py-1.5 text-amber-800 hover:bg-amber-50 border border-amber-300 rounded-lg font-semibold flex items-center gap-1 cursor-pointer transition-all disabled:opacity-50"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Revoke Approval</span>
+                      </button>
                     )}
 
                     {/* SENDING STATUS: SPINNER */}
@@ -942,6 +1162,23 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                       </div>
                     )}
 
+                    {/* DELIVERY_UNKNOWN STATUS: BLOCK AUTO-RETRY, REQUIRE ADMIN RECONCILIATION */}
+                    {msg.status === 'delivery_unknown' && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-orange-900 bg-orange-50 border border-orange-200 px-2.5 py-1 rounded-lg">
+                          <AlertTriangle className="w-3.5 h-3.5 text-orange-700" />
+                          <span>Auto-retry blocked</span>
+                        </span>
+                        <button
+                          onClick={() => openReconcileModal(msg)}
+                          className="px-3.5 py-1.5 bg-orange-600 hover:bg-orange-700 text-white rounded-lg font-bold flex items-center gap-1.5 shadow-2xs cursor-pointer text-xs"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>Reconcile Delivery</span>
+                        </button>
+                      </div>
+                    )}
+
                     {/* FAILED STATUS: RETRY SEND */}
                     {msg.status === 'failed' && (
                       <button
@@ -958,7 +1195,13 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                     {msg.status === 'sent' && (
                       <span className="inline-flex items-center gap-1 font-bold text-emerald-800 bg-emerald-100 border border-emerald-300 px-3 py-1 rounded-lg text-xs">
                         <CheckCheck className="w-3.5 h-3.5 text-emerald-700" />
-                        <span>Sent via {isWa ? 'WhatsApp' : msg.sentVia === 'gmail' ? 'Gmail' : 'Resend'}</span>
+                        <span>
+                          {msg.sentVia === 'gmail'
+                            ? msg.deliveryStatus === 'delivered' || msg.deliveryStatus === 'read'
+                              ? 'Sent via Gmail'
+                              : 'Accepted by Gmail'
+                            : `Sent via ${isWa ? 'WhatsApp' : 'Resend'}`}
+                        </span>
                       </span>
                     )}
                   </div>
@@ -966,6 +1209,123 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Delivery Unknown Reconciliation Modal */}
+      {reconcileMsg && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-gray-200 space-y-4 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between border-b border-gray-100 pb-3">
+              <h3 className="font-bold text-sm text-gray-900">
+                Reconcile Unknown Delivery — {reconcileMsg.customerName}
+              </h3>
+              <button
+                onClick={() => setReconcileMsg(null)}
+                className="text-gray-400 hover:text-gray-600 p-1 rounded-lg hover:bg-gray-100 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-3 bg-orange-50 border border-orange-200 rounded-xl text-[11px] text-orange-950 space-y-1">
+              <p className="font-semibold">Automatic retry is blocked until an authorized admin records a decision.</p>
+              <p>{reconcileMsg.failureReason || 'The prior send attempt ended without provider confirmation.'}</p>
+            </div>
+
+            <div className="space-y-2 text-xs">
+              <label className="font-semibold text-gray-800 block">Resolution Decision</label>
+              <div className="grid grid-cols-1 gap-2">
+                <label className={`p-3 rounded-xl border cursor-pointer flex items-start gap-2 ${reconcileDecision === 'confirm_not_sent' ? 'border-orange-500 bg-orange-50/50' : 'border-gray-200'}`}>
+                  <input
+                    type="radio"
+                    checked={reconcileDecision === 'confirm_not_sent'}
+                    onChange={() => setReconcileDecision('confirm_not_sent')}
+                    className="mt-0.5"
+                  />
+                  <div>
+                    <div className="font-bold text-gray-900">Confirm Not Sent</div>
+                    <div className="text-[11px] text-gray-600">Revokes previous approval and returns draft to Ready. Explicit re-approval is required before retrying.</div>
+                  </div>
+                </label>
+                <label className={`p-3 rounded-xl border cursor-pointer flex items-start gap-2 ${reconcileDecision === 'confirm_sent' ? 'border-emerald-500 bg-emerald-50/50' : 'border-gray-200'}`}>
+                  <input
+                    type="radio"
+                    checked={reconcileDecision === 'confirm_sent'}
+                    onChange={() => setReconcileDecision('confirm_sent')}
+                    className="mt-0.5"
+                  />
+                  <div>
+                    <div className="font-bold text-gray-900">Confirm Sent (Provider Receipt Required)</div>
+                    <div className="text-[11px] text-gray-600">Marks this message sent using the verified ID from provider logs or Gmail Sent.</div>
+                  </div>
+                </label>
+              </div>
+            </div>
+
+            {reconcileDecision === 'confirm_sent' && (
+              <div className="space-y-1 text-xs">
+                <label className="font-semibold text-gray-700">Verified Provider Message ID</label>
+                <input
+                  type="text"
+                  value={reconcileProviderId}
+                  onChange={(e) => setReconcileProviderId(e.target.value)}
+                  placeholder="e.g. wamid.HBg... or gmail:... or Resend email ID"
+                  className="w-full p-2 border border-gray-200 rounded-lg text-xs"
+                />
+              </div>
+            )}
+
+            <div className="space-y-1 text-xs">
+              <label className="font-semibold text-gray-700">Audit Note (optional)</label>
+              <textarea
+                rows={2}
+                value={reconcileNote}
+                onChange={(e) => setReconcileNote(e.target.value)}
+                placeholder="Document what you checked in Resend, Meta WhatsApp logs, or Gmail Sent."
+                className="w-full p-2 border border-gray-200 rounded-lg text-xs"
+              />
+            </div>
+
+            <div className="space-y-1.5 text-xs">
+              <div className="font-semibold text-gray-700">Attempt History</div>
+              {loadingAttempts ? (
+                <div className="text-[11px] text-gray-500">Loading attempt history...</div>
+              ) : reconcileAttempts.length === 0 ? (
+                <div className="text-[11px] text-gray-500">No prior attempts recorded yet.</div>
+              ) : (
+                <div className="space-y-1 max-h-32 overflow-y-auto border border-gray-100 rounded-lg p-2 bg-gray-50">
+                  {reconcileAttempts.map((att) => (
+                    <div key={att.id} className="text-[11px] text-gray-700 flex items-start justify-between gap-2 border-b border-gray-200/60 last:border-0 pb-1 last:pb-0">
+                      <div>
+                        <span className="font-bold">#{att.attemptNumber} {att.outcome}</span>
+                        <span className="text-gray-500"> ({att.provider})</span>
+                        {att.error && <div className="text-gray-600">{att.error}</div>}
+                        {att.reconciliationNote && <div className="text-gray-600">{att.reconciliationNote}</div>}
+                      </div>
+                      <span className="text-[10px] text-gray-400 shrink-0">{new Date(att.startedAt).toLocaleString()}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-gray-100 text-xs">
+              <button
+                onClick={() => setReconcileMsg(null)}
+                className="px-3.5 py-1.5 border border-gray-200 rounded-lg text-gray-700 hover:bg-gray-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleSubmitReconciliation}
+                disabled={isReconciling}
+                className="px-4 py-1.5 bg-orange-600 hover:bg-orange-700 text-white rounded-lg font-bold cursor-pointer disabled:opacity-50"
+              >
+                {isReconciling ? 'Saving...' : 'Save Reconciliation'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -1007,6 +1367,15 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
               />
             </div>
 
+            {(editingMessage.status === 'approved' || editingMessage.status === 'queued') && (
+              <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-900 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                <span>
+                  Saving edits to an approved or queued message will invalidate its existing approval. A workspace owner or admin must re-approve the updated content before it can be sent.
+                </span>
+              </div>
+            )}
+
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-gray-100 text-xs">
               <button
                 onClick={() => setEditingMessage(null)}
@@ -1016,9 +1385,48 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
               </button>
               <button
                 onClick={handleSaveEdit}
-                className="px-4 py-1.5 bg-blue-900 hover:bg-blue-800 text-white rounded-lg font-bold shadow-2xs cursor-pointer"
+                disabled={isProcessing === editingMessage.id}
+                className="px-4 py-1.5 bg-blue-900 hover:bg-blue-800 disabled:opacity-50 text-white rounded-lg font-bold shadow-2xs cursor-pointer"
               >
                 Save Changes
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Overwrite User-Edited Draft Confirmation Modal */}
+      {overwriteConfirmMsg && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-gray-200 space-y-4">
+            <div className="flex items-center justify-between border-b border-gray-100 pb-3">
+              <h3 className="font-bold text-sm text-gray-900 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600" />
+                <span>Overwrite Edited Draft?</span>
+              </h3>
+              <button
+                onClick={() => setOverwriteConfirmMsg(null)}
+                className="text-gray-400 hover:text-gray-600 p-1 rounded-lg hover:bg-gray-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-gray-700 leading-relaxed">
+              This draft for <strong>{overwriteConfirmMsg.customerName}</strong> contains user-edited text. Regenerating will replace your edited message and revoke any existing approval.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-gray-100 text-xs">
+              <button
+                onClick={() => setOverwriteConfirmMsg(null)}
+                className="px-3.5 py-1.5 text-gray-700 hover:bg-gray-100 rounded-lg font-semibold cursor-pointer"
+              >
+                Keep Edited Draft
+              </button>
+              <button
+                onClick={() => handleRegenerate(overwriteConfirmMsg, true)}
+                disabled={isProcessing === overwriteConfirmMsg.id}
+                className="px-4 py-1.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white rounded-lg font-bold cursor-pointer"
+              >
+                Overwrite &amp; Regenerate
               </button>
             </div>
           </div>

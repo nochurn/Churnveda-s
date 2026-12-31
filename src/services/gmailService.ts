@@ -302,21 +302,37 @@ export async function fetchCustomerEmailThreads(
   };
 }
 
+export interface GmailSendResult {
+  success: boolean;
+  outcome: 'confirmed' | 'uncertain' | 'failed';
+  uncertain?: boolean;
+  messageId?: string;
+  threadId?: string;
+  error?: string;
+}
+
 export async function sendGmailRetentionEmail(params: {
   to: string;
   subject: string;
   body: string;
-}): Promise<{ success: boolean; messageId?: string; threadId?: string; error?: string }> {
+}): Promise<GmailSendResult> {
   if (!inMemoryGmailAccessToken || !gmailState.connected) {
     return {
       success: false,
+      outcome: 'failed',
+      uncertain: false,
       error: 'Gmail is not connected. Connect your Gmail account in Integrations before sending.'
     };
   }
 
   const cleanTo = params.to.trim();
   if (!cleanTo || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanTo)) {
-    return { success: false, error: 'Recipient email address is invalid.' };
+    return {
+      success: false,
+      outcome: 'failed',
+      uncertain: false,
+      error: 'Recipient email address is invalid.'
+    };
   }
 
   const subjectLine = (params.subject || 'Checking in regarding your account').replace(/[\r\n]+/g, ' ').trim();
@@ -333,34 +349,66 @@ export async function sendGmailRetentionEmail(params: {
 
   const raw = encodeBase64UrlUtf8(mimeMessage);
 
-  const sendRes = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${inMemoryGmailAccessToken}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({ raw })
-  });
+  let sendRes: Response;
+  try {
+    sendRes = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${inMemoryGmailAccessToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ raw })
+    });
+  } catch (networkErr: any) {
+    return {
+      success: false,
+      outcome: 'uncertain',
+      uncertain: true,
+      error: `Network error before Gmail confirmation (${networkErr?.message || 'connection interrupted'}). The email may have been sent — check your Gmail Sent folder before retrying.`
+    };
+  }
 
   if (sendRes.status === 401 || sendRes.status === 403) {
     clearGmailToken();
     return {
       success: false,
+      outcome: 'failed',
+      uncertain: false,
       error: 'Your Gmail session expired or permission was revoked. Please reconnect Gmail.'
     };
   }
 
-  const data = await sendRes.json().catch(() => ({} as any));
+  const data = await sendRes.json().catch(() => null as any);
   if (!sendRes.ok) {
+    const isAmbiguousServerStatus = sendRes.status >= 500;
     return {
       success: false,
-      error: data?.error?.message || `Gmail send failed (${sendRes.status}).`
+      outcome: isAmbiguousServerStatus ? 'uncertain' : 'failed',
+      uncertain: isAmbiguousServerStatus,
+      error:
+        data?.error?.message ||
+        (isAmbiguousServerStatus
+          ? `Gmail returned HTTP ${sendRes.status}. Delivery outcome is uncertain — check your Gmail Sent folder before retrying.`
+          : `Gmail send failed (${sendRes.status}).`)
+    };
+  }
+
+  const messageId = typeof data?.id === 'string' ? data.id.trim() : '';
+  if (!messageId) {
+    // Never treat a 200 OK without a verified Gmail message ID as confirmed sent.
+    return {
+      success: false,
+      outcome: 'uncertain',
+      uncertain: true,
+      error: 'Gmail did not return a message ID receipt. Delivery outcome is uncertain — check your Gmail Sent folder before retrying.'
     };
   }
 
   return {
     success: true,
-    messageId: String(data?.id || ''),
-    threadId: String(data?.threadId || '')
+    outcome: 'confirmed',
+    uncertain: false,
+    messageId,
+    threadId: typeof data?.threadId === 'string' ? data.threadId.trim() : undefined
   };
 }

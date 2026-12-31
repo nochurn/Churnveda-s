@@ -18,6 +18,20 @@ export const HealthPillarsCard: React.FC<HealthPillarsCardProps> = ({ customer, 
     typeof customer.totalSeats === 'number' ||
     Boolean(customer.isDemo || customer.is_demo_data);
 
+  const getBarColor = (score: number | null) => {
+    if (score === null) return 'bg-gray-300';
+    if (score > 70) return 'bg-red-500';
+    if (score > 40) return 'bg-amber-500';
+    return 'bg-emerald-500';
+  };
+
+  const getTextColor = (score: number | null) => {
+    if (score === null) return 'text-gray-500';
+    if (score > 70) return 'text-red-700';
+    if (score > 40) return 'text-amber-700';
+    return 'text-emerald-700';
+  };
+
   const pillarItems = [
     {
       id: 'product',
@@ -25,13 +39,15 @@ export const HealthPillarsCard: React.FC<HealthPillarsCardProps> = ({ customer, 
       weight: '35%',
       score: pillars.productScore,
       icon: Activity,
-      color: pillars.productScore > 70 ? 'bg-red-500' : pillars.productScore > 40 ? 'bg-amber-500' : 'bg-emerald-500',
-      textColor: pillars.productScore > 70 ? 'text-red-700' : pillars.productScore > 40 ? 'text-amber-700' : 'text-emerald-700',
+      color: getBarColor(pillars.productScore),
+      textColor: getTextColor(pillars.productScore),
       meta: !telemetry.hasUsageTelemetry && !hasSeatData
         ? 'Not tracked'
         : hasSeatData
-        ? `${pillars.activeSeats || 0}/${pillars.totalSeats || 10} seats active (${pillars.seatUtilizationRate || 0}%)`
-        : `${customer.usageTrendPercentage ?? 0}% usage trend`
+        ? `${pillars.activeSeats ?? 0}/${pillars.totalSeats ?? 0} seats active (${pillars.seatUtilizationRate ?? 0}%)`
+        : typeof customer.usageTrendPercentage === 'number'
+        ? `${customer.usageTrendPercentage}% usage trend`
+        : 'Not tracked'
     },
     {
       id: 'billing',
@@ -39,16 +55,20 @@ export const HealthPillarsCard: React.FC<HealthPillarsCardProps> = ({ customer, 
       weight: '25%',
       score: pillars.billingScore,
       icon: CreditCard,
-      color: pillars.billingScore > 70 ? 'bg-red-500' : pillars.billingScore > 40 ? 'bg-amber-500' : 'bg-emerald-500',
-      textColor: pillars.billingScore > 70 ? 'text-red-700' : pillars.billingScore > 40 ? 'text-amber-700' : 'text-emerald-700',
+      color: getBarColor(pillars.billingScore),
+      textColor: getTextColor(pillars.billingScore),
       meta: !telemetry.hasBillingData
         ? 'Not connected'
         : customer.paymentStatus === 'Failed'
         ? 'Payment Failed'
+        : customer.paymentStatus === 'Disputed'
+        ? 'Payment Disputed'
         : customer.paymentStatus === 'Retried'
         ? 'Payment Retried'
-        : customer.renewalDate || customer.renewal_date
-        ? `Current (Renews in ${pillars.renewalDaysLeft}d)`
+        : typeof pillars.renewalDaysLeft === 'number'
+        ? pillars.renewalDaysLeft === 0
+          ? 'Current (Renews today)'
+          : `Current (Renews in ${pillars.renewalDaysLeft}d)`
         : 'Current'
     },
     {
@@ -57,10 +77,10 @@ export const HealthPillarsCard: React.FC<HealthPillarsCardProps> = ({ customer, 
       weight: '15%',
       score: pillars.supportScore,
       icon: Headphones,
-      color: pillars.supportScore > 70 ? 'bg-red-500' : pillars.supportScore > 40 ? 'bg-amber-500' : 'bg-emerald-500',
-      textColor: pillars.supportScore > 70 ? 'text-red-700' : pillars.supportScore > 40 ? 'text-amber-700' : 'text-emerald-700',
-      meta: telemetry.hasSupportTelemetry
-        ? `${customer.openTicketsCount || 0} open tickets`
+      color: getBarColor(pillars.supportScore),
+      textColor: getTextColor(pillars.supportScore),
+      meta: telemetry.hasSupportTelemetry && typeof customer.openTicketsCount === 'number'
+        ? `${customer.openTicketsCount} open tickets`
         : 'Not tracked'
     },
     {
@@ -69,11 +89,11 @@ export const HealthPillarsCard: React.FC<HealthPillarsCardProps> = ({ customer, 
       weight: '15%',
       score: pillars.relationshipScore,
       icon: HeartHandshake,
-      color: pillars.relationshipScore > 70 ? 'bg-red-500' : pillars.relationshipScore > 40 ? 'bg-amber-500' : 'bg-emerald-500',
-      textColor: pillars.relationshipScore > 70 ? 'text-red-700' : pillars.relationshipScore > 40 ? 'text-amber-700' : 'text-emerald-700',
+      color: getBarColor(pillars.relationshipScore),
+      textColor: getTextColor(pillars.relationshipScore),
       meta: typeof customer.npsScore === 'number'
         ? `NPS: ${customer.npsScore}/10`
-        : telemetry.hasUsageTelemetry
+        : telemetry.hasUsageTelemetry && typeof customer.lastLoginDays === 'number'
         ? `Admin inactive ${customer.lastLoginDays}d`
         : 'Not tracked'
     },
@@ -83,13 +103,15 @@ export const HealthPillarsCard: React.FC<HealthPillarsCardProps> = ({ customer, 
       weight: '10%',
       score: pillars.engagementScore,
       icon: Mail,
-      color: pillars.engagementScore > 70 ? 'bg-red-500' : pillars.engagementScore > 40 ? 'bg-amber-500' : 'bg-emerald-500',
-      textColor: pillars.engagementScore > 70 ? 'text-red-700' : pillars.engagementScore > 40 ? 'text-amber-700' : 'text-emerald-700',
+      color: getBarColor(pillars.engagementScore),
+      textColor: getTextColor(pillars.engagementScore),
       meta: telemetry.hasEngagementTelemetry && typeof customer.emailOpenRate === 'number'
         ? `${customer.emailOpenRate}% email open rate`
         : 'Not tracked'
     }
   ];
+
+  const isInsufficient = customer.riskCategory === 'Insufficient Data' || customer.riskConfidence === 'Insufficient Data';
 
   return (
     <div className="bg-white rounded-xl border border-gray-200 p-4 shadow-xs space-y-3.5">
@@ -101,7 +123,10 @@ export const HealthPillarsCard: React.FC<HealthPillarsCardProps> = ({ customer, 
           </h4>
         </div>
         <span className="text-[11px] font-semibold text-gray-500">
-          Composite Score: <strong className="text-gray-900">{customer.riskScore}/100</strong>
+          Composite Score:{' '}
+          <strong className="text-gray-900">
+            {isInsufficient ? 'Insufficient Data' : `${customer.riskScore}/100`}
+          </strong>
         </span>
       </div>
 
@@ -109,6 +134,7 @@ export const HealthPillarsCard: React.FC<HealthPillarsCardProps> = ({ customer, 
       <div className="grid grid-cols-1 sm:grid-cols-5 gap-3">
         {pillarItems.map((item) => {
           const Icon = item.icon;
+          const barWidth = item.score === null ? 0 : Math.min(100, Math.max(8, item.score));
           return (
             <div key={item.id} className="bg-gray-50 rounded-lg p-2.5 border border-gray-200/80 flex flex-col justify-between">
               <div className="flex items-center justify-between text-[11px] mb-1">
@@ -123,13 +149,15 @@ export const HealthPillarsCard: React.FC<HealthPillarsCardProps> = ({ customer, 
               <div className="w-full bg-gray-200 h-2 rounded-full overflow-hidden my-1">
                 <div
                   className={`h-full ${item.color} rounded-full transition-all duration-300`}
-                  style={{ width: `${Math.min(100, Math.max(8, item.score))}%` }}
+                  style={{ width: `${barWidth}%` }}
                 />
               </div>
 
               <div className="flex items-center justify-between text-[10px] text-gray-600 mt-1">
                 <span className="truncate">{item.meta}</span>
-                <span className={`font-bold ${item.textColor}`}>{item.score} pts</span>
+                <span className={`font-bold shrink-0 ml-1 ${item.textColor}`}>
+                  {item.score === null ? '—' : `${item.score} pts`}
+                </span>
               </div>
             </div>
           );

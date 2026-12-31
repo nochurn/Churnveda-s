@@ -33,6 +33,12 @@ import { aiEmployeeService } from '../services/aiEmployeeService';
 import { authService } from '../services/authService';
 import { isAtRiskScore } from '../config/riskThresholds';
 import { assessCustomerTelemetry } from '../utils/telemetryCompleteness';
+import {
+  assessUrgency,
+  buildEvidenceSummary,
+  resolveAnalysisOrigin,
+  resolveRenewalDaysLeft
+} from '../utils/weeklyAttentionEngine';
 
 interface CustomerDetailModalProps {
   customer: Customer | null;
@@ -69,12 +75,18 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
   const [showSaveConfirm, setShowSaveConfirm] = useState(false);
   const [savedNotes, setSavedNotes] = useState('');
   const [selectedChannel, setSelectedChannel] = useState<'whatsapp' | 'email'>('email');
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
 
   if (!customer) return null;
 
   const riskClasses = getRiskColorClass(customer.riskCategory);
   const plainEnglishRisk = generatePlainEnglishRiskExplanation(customer);
   const telemetry = assessCustomerTelemetry(customer);
+  const urgency = assessUrgency(customer);
+  const origin = resolveAnalysisOrigin(customer);
+  const evidenceInfo = buildEvidenceSummary(customer, urgency);
+  const resolvedRenewalDays = resolveRenewalDaysLeft(customer);
 
   // Retrieve any active message from aiEmployeeService for this customer
   const existingMessages = aiEmployeeService.getMessages().filter(m => m.customerId === customer.id);
@@ -95,36 +107,48 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
 
   const handleApproveAndSend = async () => {
     setIsApproving(true);
+    setActionError(null);
+    setActionNotice(null);
     try {
       const user = authService.getCurrentUser();
       const approver = user?.email || user?.name || 'Authorized Member';
+      let result: RetentionMessage;
       if (activeMessage) {
         if (customDraft && customDraft !== activeMessage.content) {
           await aiEmployeeService.editMessage(activeMessage.id, customDraft);
         }
-        await aiEmployeeService.approveMessage(activeMessage.id, approver);
+        result = await aiEmployeeService.approveMessage(activeMessage.id, approver);
       } else {
-        await aiEmployeeService.createDraftAndApprove(
+        result = await aiEmployeeService.createDraftAndApprove(
           customer,
           selectedChannel,
           draftText,
           approver
         );
       }
-    } catch (e) {
-      console.warn('[CustomerDetailModal] Approve failed:', e);
+      setCustomDraft('');
+      setIsEditingDraft(false);
+      if (result.failureReason && result.status === 'approved') {
+        setActionError(`Approved, but queue returned: ${result.failureReason}`);
+      } else {
+        setActionNotice(`Draft status confirmed: ${result.status.toUpperCase()}.`);
+      }
+    } catch (e: any) {
+      setActionError(e?.message || 'Failed to approve draft on server.');
     } finally {
       setIsApproving(false);
     }
   };
 
   const handleReject = async () => {
-    if (activeMessage) {
-      try {
-        await aiEmployeeService.rejectMessage(activeMessage.id);
-      } catch (e) {
-        // Ignored
-      }
+    if (!activeMessage) return;
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      await aiEmployeeService.rejectMessage(activeMessage.id);
+      setActionNotice('Draft rejected on server.');
+    } catch (e: any) {
+      setActionError(e?.message || 'Failed to reject draft on server.');
     }
   };
 
@@ -133,7 +157,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
     const list: TimelineEvent[] = [];
 
     // 1. Last Login
-    if (customer.lastLoginDays !== undefined) {
+    if (typeof customer.lastLoginDays === 'number' && Number.isFinite(customer.lastLoginDays)) {
       const loginDate = new Date(Date.now() - customer.lastLoginDays * 86400000).toISOString().split('T')[0];
       list.push({
         id: 'evt-login',
@@ -176,15 +200,16 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
       });
     }
 
-    // 4. Risk Score Changes (from riskTrend)
+    // 4. Risk Score Changes (from riskTrend — never fabricate synthetic calendar dates)
     if (customer.riskTrend && customer.riskTrend.length > 0) {
+      const analyzedDay = customer.lastAnalyzedAt ? customer.lastAnalyzedAt.split('T')[0] : '';
       customer.riskTrend.forEach((pt, i) => {
         list.push({
           id: `evt-risk-${i}`,
           type: 'risk_score',
           title: `Risk Score Evaluated: ${pt.score}/100`,
-          description: `Monthly telemetry assessment during ${pt.month}`,
-          date: `2026-${String(i + 1).padStart(2, '0')}-01`,
+          description: `Telemetry assessment snapshot (${pt.month})`,
+          date: analyzedDay || pt.month,
           statusBadge: isAtRiskScore(pt.score) ? 'At Risk' : 'Healthy',
           badgeColor: isAtRiskScore(pt.score) ? 'bg-red-50 text-red-700' : 'bg-emerald-50 text-emerald-700'
         });
@@ -222,6 +247,19 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                 <h3 className="text-lg font-bold text-gray-900 leading-none">{customer.name}</h3>
                 <span className={`text-xs px-2 py-0.5 rounded font-semibold ${riskClasses.badge}`}>
                   Risk Score: {customer.riskScore}/100 · {customer.riskCategory}
+                </span>
+                <span
+                  className={`text-[11px] px-2 py-0.5 rounded font-semibold border ${
+                    urgency.level === 'immediate'
+                      ? 'bg-red-100 text-red-800 border-red-200'
+                      : urgency.level === 'this_week'
+                      ? 'bg-orange-100 text-orange-800 border-orange-200'
+                      : urgency.level === 'soon'
+                      ? 'bg-amber-100 text-amber-800 border-amber-200'
+                      : 'bg-slate-100 text-slate-700 border-slate-200'
+                  }`}
+                >
+                  Urgency: {urgency.label} ({urgency.actionWindow})
                 </span>
                 {typeof customer.previousRiskScore === 'number' && typeof customer.riskScoreDelta === 'number' && customer.riskScoreDelta !== 0 && (
                   <span
@@ -329,22 +367,34 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
           {/* TAB 1: WHY AT RISK & WHAT WE KNOW (Requirement 2) */}
           {activeTab === 'risk' && (
             <div className="space-y-6">
-              {/* Plain English "Why this customer is at risk" card */}
-              <div className="bg-red-50/70 border border-red-200 rounded-xl p-4.5 space-y-2">
-                <div className="flex items-center justify-between gap-2">
+              {/* Plain English "Why this customer is at risk" + Urgency & Baseline card */}
+              <div className="bg-red-50/70 border border-red-200 rounded-xl p-4.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-2">
                     <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
                     <h4 className="text-xs font-bold uppercase tracking-wider text-red-900">
-                      Why this customer is at risk
+                      Why this customer needs attention
                     </h4>
                   </div>
-                  <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-900 border border-indigo-200">
-                    AI-Generated Summary
+                  <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-slate-100 text-slate-800 border border-slate-300">
+                    {origin.label}
                   </span>
                 </div>
                 <p className="text-sm font-medium text-gray-900 leading-relaxed pl-6">
-                  "{plainEnglishRisk}"
+                  {plainEnglishRisk}
                 </p>
+                <div className="pl-6 pt-1 space-y-1 text-xs text-gray-700">
+                  <div>
+                    <strong className="text-gray-900">Intervention Urgency:</strong>{' '}
+                    {urgency.label} ({urgency.actionWindow}) — {urgency.primaryReason}
+                  </div>
+                  {evidenceInfo.behavioralBaselineContext && (
+                    <div>
+                      <strong className="text-gray-900">Baseline Context:</strong>{' '}
+                      {evidenceInfo.behavioralBaselineContext}
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* WHAT WE KNOW (Observed Account Telemetry) */}
@@ -372,7 +422,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                   {/* Signal 1: Usage Decline */}
                   <div className="p-3.5 bg-gray-50 rounded-xl border border-gray-200 space-y-1">
                     <span className="text-[11px] text-gray-500 font-medium">Usage Decline</span>
-                    {telemetry.hasUsageTelemetry ? (
+                    {telemetry.hasUsageTelemetry && typeof customer.usageTrendPercentage === 'number' ? (
                       <>
                         <div className="flex items-center gap-1 text-base font-bold">
                           {customer.usageTrendPercentage < 0 ? (
@@ -397,7 +447,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                   {/* Signal 2: Last Login */}
                   <div className="p-3.5 bg-gray-50 rounded-xl border border-gray-200 space-y-1">
                     <span className="text-[11px] text-gray-500 font-medium">Last Login</span>
-                    {telemetry.hasUsageTelemetry ? (
+                    {telemetry.hasUsageTelemetry && typeof customer.lastLoginDays === 'number' ? (
                       <>
                         <div className={`text-base font-bold ${customer.lastLoginDays > 14 ? 'text-red-600' : 'text-gray-900'}`}>
                           {customer.lastLoginDays > 0 ? `${customer.lastLoginDays} days ago` : 'Today'}
@@ -427,7 +477,11 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                       </span>
                     </div>
                     <p className="text-[10px] text-gray-500">
-                      {customer.renewalDaysLeft ? `Renews in ${customer.renewalDaysLeft}d · ` : ''}
+                      {typeof resolvedRenewalDays === 'number'
+                        ? resolvedRenewalDays === 0
+                          ? 'Renews today · '
+                          : `Renews in ${resolvedRenewalDays}d · `
+                        : ''}
                       Customer since {customer.customerSince || '—'}
                     </p>
                   </div>
@@ -435,7 +489,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                   {/* Signal 4: Support Tickets */}
                   <div className="p-3.5 bg-gray-50 rounded-xl border border-gray-200 space-y-1">
                     <span className="text-[11px] text-gray-500 font-medium">Support Tickets</span>
-                    {telemetry.hasSupportTelemetry ? (
+                    {telemetry.hasSupportTelemetry && typeof customer.openTicketsCount === 'number' ? (
                       <>
                         <div className="text-base font-bold text-gray-900">
                           {customer.openTicketsCount} Open
@@ -455,10 +509,10 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                   {/* Signal 5: Engagement Trend */}
                   <div className="p-3.5 bg-gray-50 rounded-xl border border-gray-200 space-y-1">
                     <span className="text-[11px] text-gray-500 font-medium">Engagement Trend</span>
-                    {telemetry.hasEngagementTelemetry ? (
+                    {telemetry.hasEngagementTelemetry && (typeof customer.emailOpenRate === 'number' || typeof customer.npsScore === 'number') ? (
                       <>
                         <div className="text-base font-bold text-gray-900">
-                          {customer.emailOpenRate !== undefined ? `${customer.emailOpenRate}% open rate` : `NPS ${customer.npsScore}/10`}
+                          {typeof customer.emailOpenRate === 'number' ? `${customer.emailOpenRate}% open rate` : `NPS ${customer.npsScore}/10`}
                         </div>
                         <p className="text-[10px] text-gray-500">Recorded outreach engagement</p>
                       </>
@@ -687,7 +741,12 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                 <span className="text-gray-500">Outreach Channel:</span>
                 <button
                   type="button"
-                  onClick={() => setSelectedChannel('email')}
+                  onClick={() => {
+                    setSelectedChannel('email');
+                    setCustomDraft('');
+                    setActionError(null);
+                    setActionNotice(null);
+                  }}
                   className={`px-3 py-1.5 rounded-lg border cursor-pointer ${
                     selectedChannel === 'email'
                       ? 'bg-blue-900 text-white border-blue-900'
@@ -698,7 +757,12 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setSelectedChannel('whatsapp')}
+                  onClick={() => {
+                    setSelectedChannel('whatsapp');
+                    setCustomDraft('');
+                    setActionError(null);
+                    setActionNotice(null);
+                  }}
                   className={`px-3 py-1.5 rounded-lg border cursor-pointer ${
                     selectedChannel === 'whatsapp'
                       ? 'bg-emerald-700 text-white border-emerald-700'
@@ -714,9 +778,17 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                 <div className="bg-gray-50 px-4 py-2.5 border-b border-gray-200 flex items-center justify-between">
                   <div className="flex items-center gap-2 text-xs font-semibold text-gray-700">
                     <MessageSquare className="w-4 h-4 text-blue-900" />
-                    <span>Personalized Retention Message</span>
-                    <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-900 border border-indigo-200">
-                      AI-Generated
+                    <span>Retention Outreach Draft</span>
+                    <span className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border ${
+                      activeMessage?.isUserEdited || activeMessage?.contentSource === 'user_edited'
+                        ? 'bg-amber-50 text-amber-900 border-amber-300'
+                        : 'bg-slate-100 text-slate-800 border-slate-200'
+                    }`}>
+                      {activeMessage?.isUserEdited || activeMessage?.contentSource === 'user_edited'
+                        ? 'User-Edited Draft'
+                        : customer.retentionRecommendation && origin.origin === 'gemini_ai'
+                        ? 'Gemini AI Draft'
+                        : 'Deterministic Rule Template'}
                     </span>
                   </div>
 
@@ -773,6 +845,18 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
 
               {/* Human Approval Controls (Requirement 4, 17 & 18) */}
               <div className="bg-gray-50 p-4 rounded-xl border border-gray-200 space-y-3">
+                {actionError && (
+                  <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-900 flex items-center gap-2">
+                    <XCircle className="w-4 h-4 text-red-600 shrink-0" />
+                    <span>{actionError}</span>
+                  </div>
+                )}
+                {actionNotice && !actionError && (
+                  <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>{actionNotice}</span>
+                  </div>
+                )}
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="text-xs text-gray-600">
                     <span className="font-semibold text-gray-900 block">Approve before sending</span>
@@ -937,7 +1021,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
         {/* Footer */}
         <div className="px-6 py-3 border-t border-gray-200 bg-gray-50/80 flex items-center justify-between text-xs">
           <div className="text-gray-500">
-            Last evaluated: {new Date(customer.lastAnalyzedAt || Date.now()).toLocaleDateString()}
+            Last evaluated: {customer.lastAnalyzedAt ? new Date(customer.lastAnalyzedAt).toLocaleDateString() : 'Not analyzed yet'}
           </div>
           <button
             onClick={onClose}

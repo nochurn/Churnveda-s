@@ -1,9 +1,16 @@
 import { db, DbWorkspaceIntegrationConnection } from './db.ts';
 import { decryptIntegrationCredentials, encryptIntegrationCredentials, maskCredentialHint } from './integrationCrypto.ts';
-import { Customer, IntegrationCategoryKey, IntegrationConnectionState, IntegrationStatus } from '../src/types.ts';
+import {
+  Customer,
+  IntegrationCategoryKey,
+  IntegrationConnectionState,
+  IntegrationStatus,
+  WhatsAppTemplateItem
+} from '../src/types.ts';
 import { computeAnalyticsAwareRiskScore } from './analyticsScoring.ts';
 import { buildEvidenceSummary, selectSpecificNextAction, assessUrgency } from '../src/utils/weeklyAttentionEngine.ts';
 import type { TelemetryProvenanceMap } from '../src/utils/telemetryProvenance.ts';
+import { getCashfreeConfig } from './cashfree.ts';
 
 export interface IntegrationCatalogEntry {
   id: string;
@@ -14,24 +21,43 @@ export interface IntegrationCatalogEntry {
   description: string;
   dataImported: string;
   benefit: string;
-  connectionType: 'oauth' | 'api_key' | 'workspace_google' | 'platform_channel' | 'coming_soon';
+  connectionType: 'oauth' | 'api_key' | 'workspace_google' | 'platform_channel' | 'infrastructure' | 'coming_soon';
   recommended: boolean;
   syncFrequency: 'Every 24 Hours' | 'Real-time' | 'Manual';
+  permissionsRequired?: string[];
+  availableDataTypes?: string[];
 }
 
 export const INTEGRATION_CATALOG: IntegrationCatalogEntry[] = [
+  {
+    id: 'cashfree',
+    name: 'Cashfree Payments',
+    category: 'billing',
+    categoryLabel: 'Billing & Subscription Data',
+    icon: 'CreditCard',
+    description: 'Platform subscription checkout, verified webhooks, and billing status synchronization for Churnveda plans.',
+    dataImported: 'Subscription orders, payment verification receipts, webhook lifecycle events, and refund status',
+    benefit: 'Handles Churnveda SaaS subscription billing securely with server-verified HMAC webhooks.',
+    connectionType: 'infrastructure',
+    recommended: true,
+    syncFrequency: 'Real-time',
+    permissionsRequired: ['Server-side API Key', 'Webhook Secret'],
+    availableDataTypes: ['Orders', 'Payments', 'Webhooks', 'Subscriptions']
+  },
   {
     id: 'stripe',
     name: 'Stripe',
     category: 'billing',
     categoryLabel: 'Billing & Subscription Data',
     icon: 'CreditCard',
-    description: 'One-click Stripe Connect sync for SaaS subscriptions, MRR, failed invoices, and renewal dates.',
+    description: 'Planned future integration for Stripe subscription billing sync. Not currently active or connected.',
     dataImported: 'Customers, subscriptions, invoices, cancellations, renewal dates, and payment failures',
-    benefit: 'Automatically surface revenue at risk, past-due renewals, and payment failure churn signals.',
-    connectionType: 'oauth',
-    recommended: true,
-    syncFrequency: 'Real-time'
+    benefit: 'Will automatically surface revenue at risk and failed invoice signals once launched.',
+    connectionType: 'coming_soon',
+    recommended: false,
+    syncFrequency: 'Real-time',
+    permissionsRequired: ['Read-only Connect OAuth (Planned)'],
+    availableDataTypes: ['Subscriptions', 'Invoices', 'Renewals']
   },
   {
     id: 'gmail',
@@ -164,17 +190,34 @@ export const INTEGRATION_CATALOG: IntegrationCatalogEntry[] = [
     syncFrequency: 'Every 24 Hours'
   },
   {
+    id: 'freshdesk',
+    name: 'Freshdesk',
+    category: 'support',
+    categoryLabel: 'Support & Feedback',
+    icon: 'LifeBuoy',
+    description: 'Connect Freshdesk via domain and API key to track open, pending, and unresolved customer tickets.',
+    dataImported: 'Ticket counts, unresolved issues, priority levels, and requester email mapping',
+    benefit: 'Detect repeated unresolved support friction early before customers escalate or cancel.',
+    connectionType: 'api_key',
+    recommended: false,
+    syncFrequency: 'Every 24 Hours',
+    permissionsRequired: ['Freshdesk API Key (Read Tickets & Contacts)'],
+    availableDataTypes: ['Open Tickets', 'Pending Issues', 'Ticket Priority', 'Last Updated']
+  },
+  {
     id: 'zendesk',
     name: 'Zendesk',
     category: 'support',
     categoryLabel: 'Support & Feedback',
     icon: 'LifeBuoy',
-    description: 'Track escalated support tickets, SLA breaches, and CSAT ratings.',
-    dataImported: 'Support tickets, priority escalations, and customer satisfaction feedback',
+    description: 'Connect Zendesk via subdomain, agent email, and API token to ingest open and escalated support tickets.',
+    dataImported: 'Support tickets, status counts (open/pending/hold), and requester identity mapping',
     benefit: 'Automatically elevate churn risk when key accounts experience repeated support friction.',
-    connectionType: 'coming_soon',
+    connectionType: 'api_key',
     recommended: false,
-    syncFrequency: 'Every 24 Hours'
+    syncFrequency: 'Every 24 Hours',
+    permissionsRequired: ['Agent Email', 'Zendesk API Token (Read Tickets)'],
+    availableDataTypes: ['Open Tickets', 'Escalations', 'Unresolved Threads']
   },
   {
     id: 'crisp',
@@ -187,7 +230,39 @@ export const INTEGRATION_CATALOG: IntegrationCatalogEntry[] = [
     benefit: 'Identify customers struggling during onboarding before they abandon your product.',
     connectionType: 'coming_soon',
     recommended: false,
-    syncFrequency: 'Every 24 Hours'
+    syncFrequency: 'Every 24 Hours',
+    permissionsRequired: ['Crisp API Token (Planned)'],
+    availableDataTypes: ['Live Chat Conversations']
+  },
+  {
+    id: 'neon_postgres',
+    name: 'Neon PostgreSQL',
+    category: 'database',
+    categoryLabel: 'Platform Infrastructure',
+    icon: 'Database',
+    description: 'Managed relational database backing workspace isolation, telemetry signals, message approvals, and billing state.',
+    dataImported: 'Authoritative workspace records, sessions, customer telemetry, and audit logs',
+    benefit: 'ACID-compliant persistence with multi-tenant workspace isolation.',
+    connectionType: 'infrastructure',
+    recommended: false,
+    syncFrequency: 'Real-time',
+    permissionsRequired: ['Server-side DATABASE_URL'],
+    availableDataTypes: ['Workspaces', 'Customers', 'Signals', 'Approvals', 'Billing']
+  },
+  {
+    id: 'firebase_firestore',
+    name: 'Firebase / Firestore',
+    category: 'database',
+    categoryLabel: 'Platform Infrastructure',
+    icon: 'Database',
+    description: 'Cloud document mirror and Google Authentication identity provider.',
+    dataImported: 'Synced workspace mirror documents and Google OAuth authentication state',
+    benefit: 'Enables Google Sign-In popup auth and workspace cloud backup.',
+    connectionType: 'infrastructure',
+    recommended: false,
+    syncFrequency: 'Real-time',
+    permissionsRequired: ['Firebase Web Config / Server Credentials'],
+    availableDataTypes: ['Auth Identity', 'Mirrored Documents']
   }
 ];
 
@@ -208,6 +283,9 @@ function applySharedAttentionScoring(customer: Customer): Customer {
     topFactors: scored.topFactors,
     churnProbability: scored.churnProbability,
     recommendedAction: scored.recommendedAction,
+    riskDimensions: scored.riskDimensions,
+    trendDirection: scored.trendDirection,
+    scoringModelVersion: scored.scoringModelVersion,
     isAiAnalyzed: false,
     lastAnalyzedAt: new Date().toISOString()
   };
@@ -412,17 +490,86 @@ export async function buildWorkspaceIntegrationsList(workspaceId: string): Promi
   );
   const envResendConfigured = Boolean(process.env.RESEND_API_KEY?.trim());
   const envResendFrom = (process.env.RESEND_FROM_EMAIL || 'onboarding@resend.dev').trim();
+  const dbHealth = await db.getHealth().catch(() => null);
 
   return INTEGRATION_CATALOG.map((item) => {
+    const baseMeta = {
+      permissionsRequired: item.permissionsRequired || [],
+      availableDataTypes: item.availableDataTypes || [item.dataImported]
+    };
+
     if (item.connectionType === 'coming_soon') {
       return {
         ...item,
+        ...baseMeta,
         status: 'coming_soon' as IntegrationConnectionState,
+        authStatus: 'unavailable' as const,
         isConnected: false,
         lastSyncAt: null,
         syncedRecordsCount: 0,
         statusText: 'Coming Soon',
         accountLabel: null,
+        lastError: null,
+        webhookStatus: null
+      };
+    }
+
+    if (item.id === 'cashfree') {
+      const cf = getCashfreeConfig();
+      const status: IntegrationConnectionState =
+        cf.configured ? 'connected' : cf.configError === 'MISSING_CREDENTIALS' ? 'not_connected' : 'error';
+      return {
+        ...item,
+        ...baseMeta,
+        status,
+        authStatus: cf.configured ? ('platform_managed' as const) : ('unauthenticated' as const),
+        isConnected: cf.configured,
+        lastSyncAt: null,
+        syncedRecordsCount: 0,
+        statusText: cf.configured
+          ? `Configured (${cf.mode === 'production' ? 'Live' : 'Sandbox'})`
+          : cf.configError === 'MISSING_CREDENTIALS'
+          ? 'Not Configured'
+          : `Configuration Error (${cf.configError})`,
+        accountLabel: cf.configured ? `Cashfree ${cf.mode === 'production' ? 'Production' : 'Sandbox'}` : null,
+        lastError: cf.configured || cf.configError === 'MISSING_CREDENTIALS' ? null : cf.configError || 'Invalid credentials',
+        webhookStatus: cf.webhookSecret ? 'HMAC Secret Set' : 'Pending Secret'
+      };
+    }
+
+    if (item.id === 'neon_postgres') {
+      const isPg = dbHealth?.engine === 'postgresql';
+      const isHealthy = dbHealth?.status === 'ok' || dbHealth?.status === 'healthy';
+      return {
+        ...item,
+        ...baseMeta,
+        status: isPg && isHealthy ? ('live' as IntegrationConnectionState) : ('not_connected' as IntegrationConnectionState),
+        authStatus: isPg ? ('platform_managed' as const) : ('unauthenticated' as const),
+        isConnected: isPg && isHealthy,
+        lastSyncAt: null,
+        syncedRecordsCount: 0,
+        statusText: isPg
+          ? `Live (PostgreSQL${dbHealth?.isPersistent ? ' · persistent' : ''})`
+          : `Local Fallback (${dbHealth?.engine || 'unavailable'})`,
+        accountLabel: isPg ? 'Neon PostgreSQL' : 'SQLite Local DB',
+        lastError: null,
+        webhookStatus: null
+      };
+    }
+
+    if (item.id === 'firebase_firestore') {
+      const fbProject = (process.env.FIREBASE_PROJECT_ID || '').trim();
+      const hasConfig = Boolean(fbProject);
+      return {
+        ...item,
+        ...baseMeta,
+        status: hasConfig ? ('connected' as IntegrationConnectionState) : ('not_connected' as IntegrationConnectionState),
+        authStatus: hasConfig ? ('platform_managed' as const) : ('unauthenticated' as const),
+        isConnected: hasConfig,
+        lastSyncAt: null,
+        syncedRecordsCount: 0,
+        statusText: hasConfig ? `Configured (${fbProject})` : 'Not Configured on Server',
+        accountLabel: hasConfig ? fbProject : null,
         lastError: null,
         webhookStatus: null
       };
@@ -434,7 +581,9 @@ export async function buildWorkspaceIntegrationsList(workspaceId: string): Promi
         row.status === 'connected' ? 'connected' : row.status === 'error' ? 'error' : 'not_connected';
       return {
         ...item,
+        ...baseMeta,
         status: state,
+        authStatus: state === 'connected' ? ('authenticated' as const) : state === 'error' ? ('error' as const) : ('unauthenticated' as const),
         isConnected: state === 'connected',
         lastSyncAt: row.last_sync_at || null,
         syncedRecordsCount: Number(row.synced_records_count || 0),
@@ -454,7 +603,9 @@ export async function buildWorkspaceIntegrationsList(workspaceId: string): Promi
     if (item.id === 'whatsapp' && envWaConfigured) {
       return {
         ...item,
+        ...baseMeta,
         status: 'connected',
+        authStatus: 'platform_managed',
         isConnected: true,
         lastSyncAt: null,
         syncedRecordsCount: 0,
@@ -468,7 +619,9 @@ export async function buildWorkspaceIntegrationsList(workspaceId: string): Promi
     if (item.id === 'resend' && envResendConfigured) {
       return {
         ...item,
+        ...baseMeta,
         status: 'connected',
+        authStatus: 'platform_managed',
         isConnected: true,
         lastSyncAt: null,
         syncedRecordsCount: 0,
@@ -481,7 +634,9 @@ export async function buildWorkspaceIntegrationsList(workspaceId: string): Promi
 
     return {
       ...item,
+      ...baseMeta,
       status: 'not_connected',
+      authStatus: 'unauthenticated',
       isConnected: false,
       lastSyncAt: null,
       syncedRecordsCount: 0,
@@ -884,4 +1039,279 @@ export async function saveEncryptedWorkspaceConnection(params: {
     synced_records_count: params.syncedRecordsCount ?? 0,
     last_error: null
   });
+}
+
+// ---------------------------------------------------------------------------
+// META WHATSAPP CLOUD API — TEMPLATE RETRIEVAL & PAYLOAD BUILDER
+// ---------------------------------------------------------------------------
+export async function fetchWhatsAppMessageTemplates(params: {
+  accessToken: string;
+  businessAccountId: string;
+  fetchFn?: typeof fetch;
+}): Promise<{ templates: WhatsAppTemplateItem[] }> {
+  const fetcher = params.fetchFn || fetch;
+  const wabaId = String(params.businessAccountId || '').trim();
+  const token = String(params.accessToken || '').trim();
+  if (!wabaId || !token) {
+    throw new Error('WhatsApp Business Account ID and Access Token are required to retrieve message templates.');
+  }
+  const url = `https://graph.facebook.com/v18.0/${encodeURIComponent(wabaId)}/message_templates?fields=id,name,status,category,language,components&limit=50`;
+  const res = await fetcher(url, {
+    signal: AbortSignal.timeout(12000),
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  const data = await res.json().catch(() => ({} as any));
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `Meta WhatsApp templates API returned HTTP ${res.status}.`);
+  }
+  const rawList: any[] = Array.isArray(data?.data) ? data.data : [];
+  const templates: WhatsAppTemplateItem[] = rawList.map((t) => {
+    const bodyComp = Array.isArray(t?.components) ? t.components.find((c: any) => c?.type === 'BODY') : null;
+    return {
+      id: String(t?.id || t?.name || ''),
+      name: String(t?.name || ''),
+      status: String(t?.status || 'UNKNOWN'),
+      category: String(t?.category || 'UTILITY'),
+      language: String(t?.language || 'en_US'),
+      bodyText: typeof bodyComp?.text === 'string' ? bodyComp.text : undefined
+    };
+  });
+  return { templates };
+}
+
+export function buildWhatsAppOutboundPayload(params: {
+  toNormalized: string;
+  textBody: string;
+  templateName?: string;
+  templateLanguage?: string;
+  templateParams?: string[];
+}): Record<string, unknown> {
+  const tplName = String(params.templateName || '').trim();
+  if (tplName) {
+    const components =
+      Array.isArray(params.templateParams) && params.templateParams.length > 0
+        ? [
+            {
+              type: 'body',
+              parameters: params.templateParams.slice(0, 10).map((val) => ({
+                type: 'text',
+                text: String(val).slice(0, 500)
+              }))
+            }
+          ]
+        : undefined;
+    return {
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: params.toNormalized,
+      type: 'template',
+      template: {
+        name: tplName,
+        language: { code: String(params.templateLanguage || 'en_US').trim() || 'en_US' },
+        ...(components ? { components } : {})
+      }
+    };
+  }
+  return {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to: params.toNormalized,
+    type: 'text',
+    text: {
+      preview_url: false,
+      body: params.textBody
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// REAL FRESHDESK SUPPORT CONNECTOR (SSRF-SAFE DOMAIN + API KEY BASIC AUTH)
+// ---------------------------------------------------------------------------
+export function validateSafeSubdomainHost(rawInput: string, suffix: string): string {
+  let clean = String(rawInput || '').trim().toLowerCase();
+  clean = clean.replace(/^https?:\/\//, '').replace(/\/.*$/, '').replace(new RegExp(`${suffix.replace(/\./g, '\\.')}$`), '');
+  if (!clean || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(clean)) {
+    throw new Error(`Invalid subdomain "${rawInput}". Provide only the workspace subdomain (letters, numbers, hyphens).`);
+  }
+  if (clean === 'localhost' || clean === 'internal') {
+    throw new Error('Disallowed subdomain hostname.');
+  }
+  return `${clean}${suffix}`;
+}
+
+export async function verifyFreshdeskCredentials(
+  domain: string,
+  apiKey: string,
+  fetchFn: typeof fetch = fetch
+): Promise<{ accountLabel: string; host: string }> {
+  const host = validateSafeSubdomainHost(domain, '.freshdesk.com');
+  const key = String(apiKey || '').trim();
+  if (key.length < 8) {
+    throw new Error('A valid Freshdesk API key is required.');
+  }
+  const basic = Buffer.from(`${key}:X`).toString('base64');
+  const res = await fetchFn(`https://${host}/api/v2/tickets?per_page=1`, {
+    signal: AbortSignal.timeout(12000),
+    headers: {
+      Authorization: `Basic ${basic}`,
+      Accept: 'application/json'
+    }
+  });
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({} as any));
+    throw new Error(errData?.description || errData?.message || `Freshdesk authentication failed (${res.status}).`);
+  }
+  return { accountLabel: host, host };
+}
+
+export async function syncFreshdeskWorkspaceSignals(
+  workspaceId: string,
+  domain: string,
+  apiKey: string,
+  existingCustomers: Customer[],
+  fetchFn: typeof fetch = fetch
+): Promise<{ syncedCount: number; updatedCustomers: Customer[] }> {
+  const host = validateSafeSubdomainHost(domain, '.freshdesk.com');
+  const basic = Buffer.from(`${String(apiKey || '').trim()}:X`).toString('base64');
+  const headers = { Authorization: `Basic ${basic}`, Accept: 'application/json' };
+
+  const res = await fetchFn(`https://${host}/api/v2/tickets?per_page=50&include=requester`, {
+    signal: AbortSignal.timeout(15000),
+    headers
+  });
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({} as any));
+    throw new Error(errData?.description || errData?.message || `Freshdesk tickets sync failed (${res.status}).`);
+  }
+  const tickets: any[] = await res.json().catch(() => []);
+  const openByEmail = new Map<string, number>();
+
+  for (const t of Array.isArray(tickets) ? tickets : []) {
+    // Freshdesk status codes: 2 = Open, 3 = Pending, 4 = Resolved, 5 = Closed
+    const statusCode = Number(t?.status);
+    if (statusCode === 4 || statusCode === 5) continue;
+    const email = String(t?.requester?.email || t?.email || '').trim().toLowerCase();
+    if (email) {
+      openByEmail.set(email, (openByEmail.get(email) || 0) + 1);
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const updatedCustomers: Customer[] = [];
+  for (const c of existingCustomers) {
+    if ((c.workspaceId || 'ws-default') !== workspaceId) continue;
+    const email = String(c.email || '').trim().toLowerCase();
+    if (email && openByEmail.has(email)) {
+      const openTickets = openByEmail.get(email)!;
+      updatedCustomers.push(
+        applySharedAttentionScoring({
+          ...c,
+          openTicketsCount: openTickets,
+          open_support_tickets: openTickets,
+          lastSyncedAt: nowIso,
+          telemetryProvenance: {
+            ...(c.telemetryProvenance || {}),
+            openTicketsCount: { source: 'support_integration', basis: 'measured', updatedAt: nowIso, provider: 'freshdesk' }
+          }
+        })
+      );
+    }
+  }
+  return { syncedCount: Array.isArray(tickets) ? tickets.length : 0, updatedCustomers };
+}
+
+// ---------------------------------------------------------------------------
+// REAL ZENDESK SUPPORT CONNECTOR (SSRF-SAFE SUBDOMAIN + EMAIL/TOKEN AUTH)
+// ---------------------------------------------------------------------------
+export async function verifyZendeskCredentials(
+  subdomain: string,
+  agentEmail: string,
+  apiToken: string,
+  fetchFn: typeof fetch = fetch
+): Promise<{ accountLabel: string; host: string }> {
+  const host = validateSafeSubdomainHost(subdomain, '.zendesk.com');
+  const email = String(agentEmail || '').trim();
+  const token = String(apiToken || '').trim();
+  if (!email || !email.includes('@') || token.length < 8) {
+    throw new Error('Valid Zendesk agent email and API token are required.');
+  }
+  const basic = Buffer.from(`${email}/token:${token}`).toString('base64');
+  const res = await fetchFn(`https://${host}/api/v2/users/me.json`, {
+    signal: AbortSignal.timeout(12000),
+    headers: {
+      Authorization: `Basic ${basic}`,
+      Accept: 'application/json'
+    }
+  });
+  const data = await res.json().catch(() => ({} as any));
+  if (!res.ok) {
+    throw new Error(data?.error || data?.description || `Zendesk authentication failed (${res.status}).`);
+  }
+  return { accountLabel: `${data?.user?.name || email} (${host})`, host };
+}
+
+export async function syncZendeskWorkspaceSignals(
+  workspaceId: string,
+  subdomain: string,
+  agentEmail: string,
+  apiToken: string,
+  existingCustomers: Customer[],
+  fetchFn: typeof fetch = fetch
+): Promise<{ syncedCount: number; updatedCustomers: Customer[] }> {
+  const host = validateSafeSubdomainHost(subdomain, '.zendesk.com');
+  const basic = Buffer.from(`${String(agentEmail).trim()}/token:${String(apiToken).trim()}`).toString('base64');
+  const headers = { Authorization: `Basic ${basic}`, Accept: 'application/json' };
+
+  const res = await fetchFn(`https://${host}/api/v2/tickets.json?per_page=50&include=users`, {
+    signal: AbortSignal.timeout(15000),
+    headers
+  });
+  const data = await res.json().catch(() => ({} as any));
+  if (!res.ok) {
+    throw new Error(data?.error || data?.description || `Zendesk tickets sync failed (${res.status}).`);
+  }
+  const tickets: any[] = Array.isArray(data?.tickets) ? data.tickets : [];
+  const usersById = new Map<string, string>();
+  for (const u of Array.isArray(data?.users) ? data.users : []) {
+    if (u?.id !== undefined && u?.email) {
+      usersById.set(String(u.id), String(u.email).trim().toLowerCase());
+    }
+  }
+  const openByRequesterId = new Map<string, number>();
+
+  for (const t of tickets) {
+    const st = String(t?.status || '').toLowerCase();
+    if (st === 'solved' || st === 'closed') continue;
+    const reqEmail = String(
+      t?.requester_email || (t?.requester_id !== undefined ? usersById.get(String(t.requester_id)) : '') || ''
+    )
+      .trim()
+      .toLowerCase();
+    if (reqEmail) {
+      openByRequesterId.set(reqEmail, (openByRequesterId.get(reqEmail) || 0) + 1);
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const updatedCustomers: Customer[] = [];
+  for (const c of existingCustomers) {
+    if ((c.workspaceId || 'ws-default') !== workspaceId) continue;
+    const email = String(c.email || '').trim().toLowerCase();
+    if (email && openByRequesterId.has(email)) {
+      const openTickets = openByRequesterId.get(email)!;
+      updatedCustomers.push(
+        applySharedAttentionScoring({
+          ...c,
+          openTicketsCount: openTickets,
+          open_support_tickets: openTickets,
+          lastSyncedAt: nowIso,
+          telemetryProvenance: {
+            ...(c.telemetryProvenance || {}),
+            openTicketsCount: { source: 'support_integration', basis: 'measured', updatedAt: nowIso, provider: 'zendesk' }
+          }
+        })
+      );
+    }
+  }
+  return { syncedCount: tickets.length, updatedCustomers };
 }

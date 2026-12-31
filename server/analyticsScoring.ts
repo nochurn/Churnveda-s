@@ -1,8 +1,19 @@
-import type { AnalysisOrigin, Customer, RiskCategory, RiskFactor, UrgencyAssessment, UrgencyLevel } from '../src/types.ts';
+import type {
+  AnalysisOrigin,
+  Customer,
+  HealthTrendDirection,
+  RiskCategory,
+  RiskDimensions,
+  RiskFactor,
+  UrgencyAssessment,
+  UrgencyLevel
+} from '../src/types.ts';
 import { getCanonicalRiskCategory } from '../src/config/riskThresholds.ts';
 import { assessUrgency, resolveAnalysisOrigin } from '../src/utils/weeklyAttentionEngine.ts';
 import type { DbAnalyticsCustomerMetric } from './db.ts';
-import { isUsableTelemetryNumber, toNullableFiniteNumber } from '../src/utils/telemetryProvenance.ts';
+import { evaluateTelemetryFreshness, isUsableTelemetryNumber, toNullableFiniteNumber } from '../src/utils/telemetryProvenance.ts';
+
+export const SCORING_MODEL_VERSION = 'v2.0-evidence-weighted';
 
 export type RiskConfidenceLevel = 'High' | 'Medium' | 'Low' | 'Insufficient Data';
 
@@ -31,6 +42,22 @@ export interface AnalyticsEnhancedRiskResult {
     day90: number;
   };
   recommendedAction: string;
+  riskDimensions: RiskDimensions;
+  trendDirection: HealthTrendDirection;
+  scoringModelVersion: string;
+}
+
+function urgencyLevelToIndex(level: UrgencyLevel): number {
+  switch (level) {
+    case 'immediate':
+      return 95;
+    case 'this_week':
+      return 70;
+    case 'soon':
+      return 45;
+    default:
+      return 15;
+  }
 }
 
 function resolveLifecycleStage(customer: Partial<Customer>): CustomerLifecycleStage {
@@ -228,40 +255,86 @@ export function computeAnalyticsAwareRiskScore(
         }
       ],
       churnProbability: { day30: 0, day60: 0, day90: 0 },
-      recommendedAction: 'Connect billing or product analytics to establish a usage baseline'
+      recommendedAction: 'Connect billing or product analytics to establish a usage baseline',
+      riskDimensions: {
+        behavioral: null,
+        support: null,
+        billing: coverage.hasBillingSignal ? 0 : null,
+        productUsage: null,
+        engagement: null,
+        urgency: urgencyLevelToIndex(insufficientUrgency.level)
+      },
+      trendDirection: 'insufficient_data',
+      scoringModelVersion: SCORING_MODEL_VERSION
     };
   }
 
   let score = 15; // neutral healthy baseline
   const factors: RiskFactor[] = [];
+  let billingDimRaw = coverage.hasBillingSignal ? 0 : null;
+  let behavioralDimRaw: number | null = (coverage.hasAnalyticsSignal || coverage.hasLoginSignal) ? 0 : null;
+  let productUsageDimRaw: number | null = (coverage.hasAnalyticsSignal || isUsableTelemetryNumber(customer, 'usageTrendPercentage', customer.usageTrendPercentage)) ? 0 : null;
+  let supportDimRaw: number | null = coverage.hasSupportSignal ? 0 : null;
+  let engagementDimRaw: number | null = coverage.hasRelationshipSignal ? 0 : null;
+  let positiveSignalsCount = 0;
+
+  const payProv = customer.telemetryProvenance?.paymentStatus;
+  const payFreshness = evaluateTelemetryFreshness('paymentStatus', payProv).label;
+  const loginProv = customer.telemetryProvenance?.lastLoginDays;
+  const loginFreshness = evaluateTelemetryFreshness('lastLoginDays', loginProv).label;
+  const usageProv = customer.telemetryProvenance?.usageTrendPercentage;
+  const usageFreshness = evaluateTelemetryFreshness('usageTrendPercentage', usageProv).label;
+  const supportProv = customer.telemetryProvenance?.openTicketsCount;
+  const supportFreshness = evaluateTelemetryFreshness('openTicketsCount', supportProv).label;
+  const npsProv = customer.telemetryProvenance?.npsScore;
+  const npsFreshness = evaluateTelemetryFreshness('npsScore', npsProv).label;
 
   // ---------------------------------------------------------------------------
-  // 1. Billing Signals (max 40 pts)
+  // 1. Billing Signals (max 40 pts) — distinguishes hard failure from retry delay
   // ---------------------------------------------------------------------------
   if (customer.paymentStatus === 'Failed') {
     score += 36;
+    billingDimRaw = 85;
     factors.push({
       factor: 'Subscription payment failed on current cycle',
       points: 36,
-      description: 'Recurring payment failed; account faces involuntary churn unless payment details are updated.',
-      category: 'payment'
+      description: 'Confirmed payment failure; account faces involuntary churn unless payment details are updated.',
+      category: 'payment',
+      source: payProv?.provider || payProv?.source || 'billing',
+      evidenceRef: `billing:payment_failed:${customer.id}`,
+      freshness: payFreshness,
+      eventTimestamp: payProv?.updatedAt || null
     });
   } else if (customer.paymentStatus === 'Disputed') {
     score += 40;
+    billingDimRaw = 100;
     factors.push({
       factor: 'Chargeback dispute filed via card issuer',
       points: 40,
-      description: 'Payment dispute detected; requires immediate billing and executive resolution.',
-      category: 'payment'
+      description: 'Active payment dispute detected; requires immediate billing and executive resolution.',
+      category: 'payment',
+      source: payProv?.provider || payProv?.source || 'billing',
+      evidenceRef: `billing:chargeback_dispute:${customer.id}`,
+      freshness: payFreshness,
+      eventTimestamp: payProv?.updatedAt || null
     });
   } else if (customer.paymentStatus === 'Retried') {
-    score += 18;
+    // Distinguish normal payment retry / bank hold from confirmed billing failure
+    score += 12;
+    billingDimRaw = 35;
     factors.push({
-      factor: 'Payment retry in progress',
-      points: 18,
-      description: 'Recent charge required retry after bank hold or card issue.',
-      category: 'payment'
+      factor: 'Temporary payment retry in progress (not yet failed)',
+      points: 12,
+      description: 'Bank hold or automatic retry pending; monitored separately from confirmed payment failures.',
+      category: 'payment',
+      source: payProv?.provider || payProv?.source || 'billing',
+      evidenceRef: `billing:payment_retry:${customer.id}`,
+      freshness: payFreshness,
+      eventTimestamp: payProv?.updatedAt || null
     });
+  } else if (coverage.hasBillingSignal) {
+    billingDimRaw = 10;
+    positiveSignalsCount += 1;
   }
 
   // ---------------------------------------------------------------------------
@@ -294,6 +367,8 @@ export function computeAnalyticsAwareRiskScore(
   }
 
   // A. Baseline-relative event contraction (requires prior baseline >= 3 events)
+  const analyticsProvider = analyticsMetric?.provider_id || customer.analyticsSummary?.providerId || 'product_analytics';
+  const analyticsSyncedAt = analyticsMetric?.synced_at || customer.analyticsSummary?.syncedAt || usageProv?.updatedAt || null;
   if (
     eventsCurr !== null &&
     eventsPrev !== null &&
@@ -302,22 +377,47 @@ export function computeAnalyticsAwareRiskScore(
   ) {
     if (analyticsChange <= -60) {
       usagePillarPoints += 26;
+      productUsageDimRaw = Math.max(productUsageDimRaw ?? 0, 82);
       factors.push({
         factor: `Sharp product activity contraction (${Math.round(analyticsChange)}% vs prior baseline)`,
         points: 26,
         description: `Tracked product events dropped from ${eventsPrev} to ${eventsCurr} compared to this customer's prior period baseline.`,
-        category: 'usage'
+        category: 'usage',
+        source: analyticsProvider,
+        evidenceRef: `analytics:${analyticsProvider}:events:${eventsPrev}->${eventsCurr}`,
+        freshness: 'current',
+        eventTimestamp: analyticsSyncedAt
       });
     } else if (analyticsChange <= -25) {
       usagePillarPoints += 15;
+      productUsageDimRaw = Math.max(productUsageDimRaw ?? 0, 54);
       factors.push({
         factor: `Declining product activity (${Math.round(analyticsChange)}% vs prior baseline)`,
         points: 15,
         description: `Tracked events fell from ${eventsPrev} to ${eventsCurr} against their own prior baseline.`,
-        category: 'usage'
+        category: 'usage',
+        source: analyticsProvider,
+        evidenceRef: `analytics:${analyticsProvider}:events:${eventsPrev}->${eventsCurr}`,
+        freshness: 'current',
+        eventTimestamp: analyticsSyncedAt
       });
     } else if (analyticsChange >= 15) {
       usagePillarPoints -= 6; // Healthy expansion offset
+      productUsageDimRaw = 8;
+      positiveSignalsCount += 1;
+      factors.push({
+        factor: `Improving product usage (+${Math.round(analyticsChange)}% vs prior baseline)`,
+        points: -6,
+        description: `Positive health signal: tracked events grew from ${eventsPrev} to ${eventsCurr}.`,
+        category: 'usage',
+        source: analyticsProvider,
+        evidenceRef: `analytics:${analyticsProvider}:expansion:${eventsPrev}->${eventsCurr}`,
+        freshness: 'current',
+        eventTimestamp: analyticsSyncedAt
+      });
+    } else {
+      productUsageDimRaw = 18;
+      positiveSignalsCount += 1;
     }
   } else if (
     !coverage.hasAnalyticsSignal &&
@@ -327,22 +427,44 @@ export function computeAnalyticsAwareRiskScore(
     const clampedTrend = Math.max(-100, customer.usageTrendPercentage);
     if (clampedTrend <= -50) {
       usagePillarPoints += 24;
+      productUsageDimRaw = Math.max(productUsageDimRaw ?? 0, 76);
       factors.push({
         factor: `Severe usage contraction (${clampedTrend}%)`,
         points: 24,
         description: 'Core product usage dropped over 50% compared to prior baseline.',
-        category: 'usage'
+        category: 'usage',
+        source: usageProv?.provider || usageProv?.source || 'telemetry',
+        evidenceRef: `usage:trend:${clampedTrend}pct:${customer.id}`,
+        freshness: usageFreshness,
+        eventTimestamp: usageProv?.updatedAt || null
       });
     } else if (clampedTrend <= -20) {
       usagePillarPoints += 14;
+      productUsageDimRaw = Math.max(productUsageDimRaw ?? 0, 48);
       factors.push({
         factor: `Usage decline (${clampedTrend}%)`,
         points: 14,
         description: 'Product engagement contracted compared to prior period.',
-        category: 'usage'
+        category: 'usage',
+        source: usageProv?.provider || usageProv?.source || 'telemetry',
+        evidenceRef: `usage:trend:${clampedTrend}pct:${customer.id}`,
+        freshness: usageFreshness,
+        eventTimestamp: usageProv?.updatedAt || null
       });
     } else if (clampedTrend > 15) {
       usagePillarPoints -= 6;
+      productUsageDimRaw = 10;
+      positiveSignalsCount += 1;
+      factors.push({
+        factor: `Growing product usage (+${clampedTrend}%)`,
+        points: -6,
+        description: 'Positive health signal: customer usage expanded relative to prior period.',
+        category: 'usage',
+        source: usageProv?.provider || usageProv?.source || 'telemetry',
+        evidenceRef: `usage:expansion:${clampedTrend}pct:${customer.id}`,
+        freshness: usageFreshness,
+        eventTimestamp: usageProv?.updatedAt || null
+      });
     }
   }
 
@@ -359,6 +481,7 @@ export function computeAnalyticsAwareRiskScore(
       const add = Math.min(isNewOnboardingAccount ? 16 : 24, Math.max(8, 36 - usagePillarPoints));
       if (add > 0) {
         usagePillarPoints += add;
+        behavioralDimRaw = Math.max(behavioralDimRaw ?? 0, isNewOnboardingAccount ? 55 : 85);
         factors.push({
           factor: isNewOnboardingAccount
             ? `Onboarding activation gap (${lastActiveDays}d since activity)`
@@ -367,13 +490,18 @@ export function computeAnalyticsAwareRiskScore(
           description: isNewOnboardingAccount
             ? 'New account has limited early activation activity — guide them to first value rather than treating this as established churn.'
             : 'Customer has had zero recorded sessions or feature events beyond normal cadence.',
-          category: 'usage'
+          category: 'behavioral',
+          source: loginProv?.provider || loginProv?.source || analyticsProvider,
+          evidenceRef: `behavior:inactivity:${lastActiveDays}d:${customer.id}`,
+          freshness: loginFreshness,
+          eventTimestamp: lastActiveAt || loginProv?.updatedAt || null
         });
       }
     } else if (lastActiveDays >= 14 && !hasSteadyBaseline) {
       const add = Math.min(isNewOnboardingAccount ? 10 : 14, Math.max(5, 28 - usagePillarPoints));
       if (add > 0) {
         usagePillarPoints += add;
+        behavioralDimRaw = Math.max(behavioralDimRaw ?? 0, isNewOnboardingAccount ? 38 : 58);
         factors.push({
           factor: isNewOnboardingAccount
             ? `Early onboarding check-in needed (${lastActiveDays}d quiet)`
@@ -382,9 +510,16 @@ export function computeAnalyticsAwareRiskScore(
           description: isNewOnboardingAccount
             ? 'New workspace has not returned within the first two weeks; confirm onboarding blockers.'
             : 'Recency slipped past 14 days without matching steady baseline activity.',
-          category: 'usage'
+          category: 'behavioral',
+          source: loginProv?.provider || loginProv?.source || analyticsProvider,
+          evidenceRef: `behavior:quiet:${lastActiveDays}d:${customer.id}`,
+          freshness: loginFreshness,
+          eventTimestamp: lastActiveAt || loginProv?.updatedAt || null
         });
       }
+    } else {
+      behavioralDimRaw = lastActiveDays <= 7 ? 10 : 22;
+      if (lastActiveDays <= 7) positiveSignalsCount += 1;
     }
   }
 
@@ -440,33 +575,69 @@ export function computeAnalyticsAwareRiskScore(
       : null;
   if (safeOpenTickets !== null && safeOpenTickets >= 3) {
     score += 20;
+    supportDimRaw = 80;
     factors.push({
       factor: `${safeOpenTickets} unresolved support tickets`,
       points: 20,
       description: 'Multiple open support conversations indicate unresolved product friction.',
-      category: 'support'
+      category: 'support',
+      source: supportProv?.provider || supportProv?.source || 'support',
+      evidenceRef: `support:open_tickets:${safeOpenTickets}:${customer.id}`,
+      freshness: supportFreshness,
+      eventTimestamp: supportProv?.updatedAt || null
     });
   } else if (safeOpenTickets !== null && safeOpenTickets > 0) {
     score += 10;
+    supportDimRaw = 42;
     factors.push({
       factor: `${safeOpenTickets} open support ticket${safeOpenTickets > 1 ? 's' : ''}`,
       points: 10,
       description: 'Active support inquiry requires timely follow-up.',
-      category: 'support'
+      category: 'support',
+      source: supportProv?.provider || supportProv?.source || 'support',
+      evidenceRef: `support:open_tickets:${safeOpenTickets}:${customer.id}`,
+      freshness: supportFreshness,
+      eventTimestamp: supportProv?.updatedAt || null
     });
+  } else if (safeOpenTickets === 0 && coverage.hasSupportSignal) {
+    supportDimRaw = 8;
+    positiveSignalsCount += 1;
   }
 
   // ---------------------------------------------------------------------------
   // 4. Relationship Signals (Renewal proximity drives Urgency ONLY, never churn risk probability)
   // ---------------------------------------------------------------------------
-  if (typeof customer.npsScore === 'number' && customer.npsScore <= 6) {
-    score += 12;
-    factors.push({
-      factor: `Detractor NPS (${customer.npsScore}/10)`,
-      points: 12,
-      description: 'Low satisfaction feedback indicates elevated churn likelihood.',
-      category: 'engagement'
-    });
+  if (isUsableTelemetryNumber(customer, 'npsScore', customer.npsScore)) {
+    if (customer.npsScore <= 6) {
+      score += 12;
+      engagementDimRaw = 75;
+      factors.push({
+        factor: `Detractor NPS (${customer.npsScore}/10)`,
+        points: 12,
+        description: 'Low satisfaction feedback indicates elevated churn likelihood.',
+        category: 'engagement',
+        source: npsProv?.provider || npsProv?.source || 'feedback',
+        evidenceRef: `engagement:nps:${customer.npsScore}:${customer.id}`,
+        freshness: npsFreshness,
+        eventTimestamp: npsProv?.updatedAt || null
+      });
+    } else if (customer.npsScore >= 9) {
+      score -= 4;
+      engagementDimRaw = 8;
+      positiveSignalsCount += 1;
+      factors.push({
+        factor: `Promoter NPS (${customer.npsScore}/10)`,
+        points: -4,
+        description: 'Positive advocacy signal indicates healthy customer sentiment.',
+        category: 'engagement',
+        source: npsProv?.provider || npsProv?.source || 'feedback',
+        evidenceRef: `engagement:nps:${customer.npsScore}:${customer.id}`,
+        freshness: npsFreshness,
+        eventTimestamp: npsProv?.updatedAt || null
+      });
+    } else {
+      engagementDimRaw = 25;
+    }
   }
 
   const finalScore = Math.min(100, Math.max(5, Math.round(score)));
@@ -522,10 +693,34 @@ export function computeAnalyticsAwareRiskScore(
       ? 'Schedule founder check-in and value review ahead of renewal'
       : 'Maintain proactive lifecycle check-ins and monitor usage baseline';
 
+  const riskDimensions: RiskDimensions = {
+    behavioral: behavioralDimRaw !== null ? Math.min(100, Math.max(0, Math.round(behavioralDimRaw))) : null,
+    support: supportDimRaw !== null ? Math.min(100, Math.max(0, Math.round(supportDimRaw))) : null,
+    billing: billingDimRaw !== null ? Math.min(100, Math.max(0, Math.round(billingDimRaw))) : null,
+    productUsage: productUsageDimRaw !== null ? Math.min(100, Math.max(0, Math.round(productUsageDimRaw))) : null,
+    engagement: engagementDimRaw !== null ? Math.min(100, Math.max(0, Math.round(engagementDimRaw))) : null,
+    urgency: urgencyLevelToIndex(urgency.level)
+  };
+
+  const hasPositiveExpansion =
+    (typeof analyticsChange === 'number' && analyticsChange >= 15) ||
+    (!coverage.hasAnalyticsSignal &&
+      isUsableTelemetryNumber(customer, 'usageTrendPercentage', customer.usageTrendPercentage) &&
+      customer.usageTrendPercentage > 15);
+  const scoreDelta = finalScore - previousRiskScore;
+  const trendDirection: HealthTrendDirection =
+    hasPositiveExpansion && finalScore <= 35
+      ? 'improving'
+      : positiveSignalsCount >= 2 && scoreDelta <= -5
+      ? 'improving'
+      : scoreDelta >= 10 || finalScore >= 61
+      ? 'declining'
+      : 'stable';
+
   return {
     riskScore: finalScore,
     previousRiskScore,
-    riskScoreDelta: finalScore - previousRiskScore,
+    riskScoreDelta: scoreDelta,
     riskCategory,
     riskConfidence: coverage.confidence,
     lifecycleStage,
@@ -544,6 +739,9 @@ export function computeAnalyticsAwareRiskScore(
       day60: Math.min(97, Math.round(finalScore * 0.86)),
       day90: finalScore
     },
-    recommendedAction
+    recommendedAction,
+    riskDimensions,
+    trendDirection,
+    scoringModelVersion: SCORING_MODEL_VERSION
   };
 }

@@ -163,14 +163,29 @@ import {
   syncIntercomWorkspaceSignals,
   verifyMixpanelCredentials,
   syncMixpanelWorkspaceSignals,
+  fetchWhatsAppMessageTemplates,
+  buildWhatsAppOutboundPayload,
+  verifyFreshdeskCredentials,
+  syncFreshdeskWorkspaceSignals,
+  verifyZendeskCredentials,
+  syncZendeskWorkspaceSignals,
   saveEncryptedWorkspaceConnection,
   INTEGRATION_CATALOG
 } from './server/integrationsService.ts';
 import {
+  normalizeTelemetryBatch,
+  applyUnifiedSignalsToCustomer,
+  type RawTelemetrySignalInput
+} from './server/telemetryEngine.ts';
+import {
   decryptIntegrationCredentials,
   maskCredentialHint
 } from './server/integrationCrypto.ts';
-import { computeAnalyticsAwareRiskScore, evaluateCustomerSignalCoverage } from './server/analyticsScoring.ts';
+import {
+  computeAnalyticsAwareRiskScore,
+  evaluateCustomerSignalCoverage,
+  SCORING_MODEL_VERSION
+} from './server/analyticsScoring.ts';
 import {
   WEEKLY_TOP_LIMIT,
   assessUrgency,
@@ -3542,38 +3557,7 @@ async function syncSingleConnectedIntegration(
   const nowIso = new Date().toISOString();
 
   if (integrationId === 'stripe') {
-    if (!conn || conn.status !== 'connected' || !conn.encrypted_credentials) {
-      throw new Error('Stripe is not connected yet. Connect your Stripe account first.');
-    }
-    const creds = decryptIntegrationCredentials(conn.encrypted_credentials);
-    if (!creds?.accessToken) {
-      await db.integrationConnections.upsert({
-        ...conn,
-        status: 'error',
-        last_error: 'Stripe authorization expired. Please reconnect Stripe.'
-      });
-      throw new Error('Stripe authorization missing or invalid. Please reconnect.');
-    }
-    try {
-      const { syncedCount, customers } = await syncStripeWorkspaceCustomers(workspaceId, String(creds.accessToken));
-      await upsertSyncedWorkspaceCustomers(workspaceId, customers, fbCtx, { strictPersistence: true });
-      await db.integrationConnections.upsert({
-        ...conn,
-        status: 'connected',
-        last_sync_at: nowIso,
-        synced_records_count: syncedCount,
-        last_error: null,
-        metadata_json: { ...(conn.metadata_json || {}), statusText: `Synced ${syncedCount} customer(s) via Stripe` }
-      });
-      return { syncedCount, message: `Synced ${syncedCount} Stripe customer account(s).`, customersMutated: customers.length > 0 };
-    } catch (err: any) {
-      await db.integrationConnections.upsert({
-        ...conn,
-        status: 'error',
-        last_error: sanitizeErrorMessage(err?.message || 'Stripe sync failed')
-      });
-      throw err;
-    }
+    throw new Error('Stripe is marked Coming Soon and is not available yet.');
   }
 
   if (integrationId === 'intercom') {
@@ -3603,6 +3587,73 @@ async function syncSingleConnectedIntegration(
         ...conn,
         status: 'error',
         last_error: sanitizeErrorMessage(err?.message || 'Intercom sync failed')
+      });
+      throw err;
+    }
+  }
+
+  if (integrationId === 'freshdesk') {
+    if (!conn || conn.status !== 'connected' || !conn.encrypted_credentials) {
+      throw new Error('Freshdesk is not connected yet.');
+    }
+    const creds = decryptIntegrationCredentials(conn.encrypted_credentials);
+    try {
+      const wsCustomers = customersDatabase.filter((c) => (c.workspaceId || 'ws-default') === workspaceId);
+      const { syncedCount, updatedCustomers } = await syncFreshdeskWorkspaceSignals(
+        workspaceId,
+        String(creds?.domain || ''),
+        String(creds?.apiKey || ''),
+        wsCustomers
+      );
+      await upsertSyncedWorkspaceCustomers(workspaceId, updatedCustomers, fbCtx, { strictPersistence: true });
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'connected',
+        last_sync_at: nowIso,
+        synced_records_count: syncedCount,
+        last_error: null,
+        metadata_json: { ...(conn.metadata_json || {}), statusText: `Synced ${syncedCount} Freshdesk ticket(s)` }
+      });
+      return { syncedCount, message: `Synced ${syncedCount} Freshdesk support tickets.`, customersMutated: updatedCustomers.length > 0 };
+    } catch (err: any) {
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'error',
+        last_error: sanitizeErrorMessage(err?.message || 'Freshdesk sync failed')
+      });
+      throw err;
+    }
+  }
+
+  if (integrationId === 'zendesk') {
+    if (!conn || conn.status !== 'connected' || !conn.encrypted_credentials) {
+      throw new Error('Zendesk is not connected yet.');
+    }
+    const creds = decryptIntegrationCredentials(conn.encrypted_credentials);
+    try {
+      const wsCustomers = customersDatabase.filter((c) => (c.workspaceId || 'ws-default') === workspaceId);
+      const { syncedCount, updatedCustomers } = await syncZendeskWorkspaceSignals(
+        workspaceId,
+        String(creds?.subdomain || ''),
+        String(creds?.email || ''),
+        String(creds?.apiToken || ''),
+        wsCustomers
+      );
+      await upsertSyncedWorkspaceCustomers(workspaceId, updatedCustomers, fbCtx, { strictPersistence: true });
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'connected',
+        last_sync_at: nowIso,
+        synced_records_count: syncedCount,
+        last_error: null,
+        metadata_json: { ...(conn.metadata_json || {}), statusText: `Synced ${syncedCount} Zendesk ticket(s)` }
+      });
+      return { syncedCount, message: `Synced ${syncedCount} Zendesk support tickets.`, customersMutated: updatedCustomers.length > 0 };
+    } catch (err: any) {
+      await db.integrationConnections.upsert({
+        ...conn,
+        status: 'error',
+        last_error: sanitizeErrorMessage(err?.message || 'Zendesk sync failed')
       });
       throw err;
     }
@@ -3980,40 +4031,13 @@ app.post('/api/integrations/toggle', requireAuth, async (req, res) => {
   return res.json({ success: true, integrations });
 });
 
-// 8B. One-Click Stripe Connect Authorization Initiation (JSON authUrl)
-app.post('/api/integrations/stripe/connect', requireAuth, async (req, res) => {
-  const workspaceId = (req as any).workspaceId as string;
-  const authUser = (req as any).user as DbUser;
-  const clientId = (process.env.STRIPE_CLIENT_ID || '').trim();
-  const stripeSecret = (process.env.STRIPE_SECRET_KEY || '').trim();
-
-  if (!clientId || !stripeSecret) {
-    return res.status(400).json({
-      success: false,
-      code: 'STRIPE_PLATFORM_NOT_CONFIGURED',
-      error:
-        'Stripe Connect requires platform OAuth credentials (STRIPE_CLIENT_ID and STRIPE_SECRET_KEY) configured on the Churnveda server.'
-    });
-  }
-
-  const canonicalUrl = new URL(resolveCanonicalSiteUrl());
-  const forwardedProto = String(req.headers['x-forwarded-proto'] || req.protocol || canonicalUrl.protocol.replace(':', '')).split(',')[0].trim();
-  const host = String(req.headers['x-forwarded-host'] || req.get('host') || canonicalUrl.host).split(',')[0].trim();
-  const redirectUri = `${forwardedProto}://${host}/api/stripe/oauth/callback`;
-
-  const state = crypto.randomBytes(24).toString('hex');
-  sessionsDatabase.set(`stripe_state_${state}`, {
-    userId: authUser.id,
-    email: authUser.email,
-    workspaceId,
-    expiresAt: Date.now() + 600000
+// 8B. Stripe is intentionally marked Coming Soon (Cashfree is the active billing provider)
+app.post('/api/integrations/stripe/connect', requireAuth, async (_req, res) => {
+  return res.status(501).json({
+    success: false,
+    code: 'COMING_SOON',
+    error: 'Stripe integration is Coming Soon and is not available yet.'
   });
-
-  const authUrl = `https://connect.stripe.com/oauth/authorize?response_type=code&client_id=${encodeURIComponent(
-    clientId
-  )}&scope=read_write&state=${state}&redirect_uri=${encodeURIComponent(redirectUri)}`;
-
-  return res.json({ success: true, authUrl });
 });
 
 app.post('/api/integrations/stripe/disconnect', requireAuth, async (req, res) => {
@@ -4214,6 +4238,280 @@ app.post('/api/integrations/intercom/connect', requireAuth, async (req, res) => 
     return res.status(400).json({
       success: false,
       error: sanitizeErrorMessage(err?.message || 'Failed to verify Intercom access token.')
+    });
+  }
+});
+
+// 8E-2. WhatsApp Approved Message Templates Retrieval (read-only; never exposes access token)
+app.get('/api/integrations/whatsapp/templates', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const waCfg = await getEffectiveWhatsAppConfig(workspaceId);
+    if (!waCfg.configured || !waCfg.accessToken || !waCfg.businessAccountId) {
+      return res.status(400).json({
+        success: false,
+        code: 'WHATSAPP_NOT_CONFIGURED',
+        error: 'WhatsApp Cloud API access token and Business Account ID must be configured to retrieve message templates.'
+      });
+    }
+    const { templates } = await fetchWhatsAppMessageTemplates({
+      accessToken: waCfg.accessToken,
+      businessAccountId: waCfg.businessAccountId
+    });
+    return res.json({
+      success: true,
+      count: templates.length,
+      approvedCount: templates.filter((t) => t.status === 'APPROVED').length,
+      templates
+    });
+  } catch (err: any) {
+    return res.status(400).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to retrieve WhatsApp message templates.')
+    });
+  }
+});
+
+// 8E-3. Gmail Integration Status (strictly separate from Resend transactional email)
+app.get('/api/integrations/gmail/status', requireAuth, async (req, res) => {
+  const workspaceId = (req as any).workspaceId as string;
+  const resendCfg = await getEffectiveResendConfig(workspaceId);
+  const serverOAuthConfigured = Boolean(
+    process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET && process.env.GOOGLE_REFRESH_TOKEN
+  );
+  return res.json({
+    success: true,
+    provider: 'gmail',
+    authMode: 'client_popup_oauth_memory_only',
+    serverOAuthConfigured,
+    scopes: [
+      'https://www.googleapis.com/auth/gmail.send',
+      'https://www.googleapis.com/auth/gmail.readonly'
+    ],
+    separateFromResend: true,
+    resendConfigured: resendCfg.configured,
+    note: 'Gmail sends through the authenticated Google Workspace mailbox via client-side popup OAuth (tokens kept in browser memory only) and is separate from Resend transactional email.'
+  });
+});
+
+// 8E-4. Freshdesk Support Connector
+app.post('/api/integrations/freshdesk/connect', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const authUser = (req as any).user as DbUser;
+    const fbCtx = getFirebaseCtx(req);
+    const { domain, apiKey } = req.body || {};
+
+    if (!domain || !apiKey) {
+      return res.status(400).json({ success: false, error: 'Freshdesk domain and API key are required.' });
+    }
+    const verified = await verifyFreshdeskCredentials(String(domain), String(apiKey));
+    const wsCustomers = customersDatabase.filter((c) => (c.workspaceId || 'ws-default') === workspaceId);
+    const { syncedCount, updatedCustomers } = await syncFreshdeskWorkspaceSignals(
+      workspaceId,
+      verified.host,
+      String(apiKey),
+      wsCustomers
+    );
+    await upsertSyncedWorkspaceCustomers(workspaceId, updatedCustomers, fbCtx);
+
+    await saveEncryptedWorkspaceConnection({
+      workspaceId,
+      providerId: 'freshdesk',
+      accountLabel: verified.accountLabel,
+      credentials: { domain: verified.host, apiKey: String(apiKey).trim() },
+      syncedRecordsCount: syncedCount,
+      statusText: `Connected (${syncedCount} tickets synced)`
+    });
+
+    const integrations = await buildWorkspaceIntegrationsList(workspaceId);
+    await db.auditLogs.record({
+      workspaceId,
+      actorId: authUser.id,
+      actorEmail: authUser.email,
+      action: 'integration.freshdesk_connected',
+      targetType: 'integration',
+      targetId: 'freshdesk'
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      syncedCount,
+      message: `Connected Freshdesk (${verified.accountLabel}) and synced ${syncedCount} tickets.`,
+      integrations
+    });
+  } catch (err: any) {
+    return res.status(400).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to verify Freshdesk credentials.')
+    });
+  }
+});
+
+// 8E-5. Zendesk Support Connector
+app.post('/api/integrations/zendesk/connect', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const authUser = (req as any).user as DbUser;
+    const fbCtx = getFirebaseCtx(req);
+    const { subdomain, email, apiToken } = req.body || {};
+
+    if (!subdomain || !email || !apiToken) {
+      return res.status(400).json({ success: false, error: 'Zendesk subdomain, agent email, and API token are required.' });
+    }
+    const verified = await verifyZendeskCredentials(String(subdomain), String(email), String(apiToken));
+    const wsCustomers = customersDatabase.filter((c) => (c.workspaceId || 'ws-default') === workspaceId);
+    const { syncedCount, updatedCustomers } = await syncZendeskWorkspaceSignals(
+      workspaceId,
+      verified.host,
+      String(email),
+      String(apiToken),
+      wsCustomers
+    );
+    await upsertSyncedWorkspaceCustomers(workspaceId, updatedCustomers, fbCtx);
+
+    await saveEncryptedWorkspaceConnection({
+      workspaceId,
+      providerId: 'zendesk',
+      accountLabel: verified.accountLabel,
+      credentials: { subdomain: verified.host, email: String(email).trim(), apiToken: String(apiToken).trim() },
+      syncedRecordsCount: syncedCount,
+      statusText: `Connected (${syncedCount} tickets synced)`
+    });
+
+    const integrations = await buildWorkspaceIntegrationsList(workspaceId);
+    await db.auditLogs.record({
+      workspaceId,
+      actorId: authUser.id,
+      actorEmail: authUser.email,
+      action: 'integration.zendesk_connected',
+      targetType: 'integration',
+      targetId: 'zendesk'
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      syncedCount,
+      message: `Connected Zendesk (${verified.accountLabel}) and synced ${syncedCount} tickets.`,
+      integrations
+    });
+  } catch (err: any) {
+    return res.status(400).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to verify Zendesk credentials.')
+    });
+  }
+});
+
+// 8E-6. Unified Customer Telemetry Engine Endpoints (workspace-isolated, SHA-256 deduplicated)
+app.get('/api/telemetry/signals', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const customerId = typeof req.query.customerId === 'string' ? req.query.customerId.trim() : undefined;
+    const sourceIntegration = typeof req.query.sourceIntegration === 'string' ? req.query.sourceIntegration.trim() : undefined;
+    const limit = Math.min(500, Math.max(1, Number(req.query.limit || 100)));
+    const signals = await db.telemetrySignals.listByWorkspace(workspaceId, { customerId, sourceIntegration, limit });
+    return res.json({ success: true, count: signals.length, signals });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to load unified telemetry signals.')
+    });
+  }
+});
+
+app.get('/api/telemetry/summary', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const signals = await db.telemetrySignals.listByWorkspace(workspaceId, { limit: 1000 });
+    const bySource: Record<string, number> = {};
+    const byFreshness: Record<string, number> = { current: 0, stale: 0, unknown: 0 };
+    const coveredCustomers = new Set<string>();
+    for (const s of signals) {
+      bySource[s.sourceIntegration] = (bySource[s.sourceIntegration] || 0) + 1;
+      byFreshness[s.freshness] = (byFreshness[s.freshness] || 0) + 1;
+      if (s.customerId) coveredCustomers.add(s.customerId);
+    }
+    return res.json({
+      success: true,
+      totalSignals: signals.length,
+      coveredCustomerCount: coveredCustomers.size,
+      bySource,
+      byFreshness,
+      scoringModelVersion: SCORING_MODEL_VERSION
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to summarize telemetry signals.')
+    });
+  }
+});
+
+app.post('/api/telemetry/ingest', requireAuth, async (req, res) => {
+  try {
+    const workspaceId = (req as any).workspaceId as string;
+    const fbCtx = getFirebaseCtx(req);
+    const rawItems = Array.isArray(req.body?.signals) ? (req.body.signals as RawTelemetrySignalInput[]) : null;
+    if (!rawItems) {
+      return res.status(400).json({ success: false, error: 'Request body must include a signals array.' });
+    }
+    if (rawItems.length > 500) {
+      return res.status(400).json({ success: false, error: 'Maximum 500 signals per ingest batch.' });
+    }
+
+    const wsCustomers = customersDatabase.filter((c) => (c.workspaceId || 'ws-default') === workspaceId);
+    const batch = normalizeTelemetryBatch({
+      workspaceId,
+      inputs: rawItems,
+      workspaceCustomers: wsCustomers
+    });
+
+    const candidateHashes = batch.accepted.map((s) => s.signalHash);
+    const existingHashes = await db.telemetrySignals.listExistingHashes(workspaceId, candidateHashes);
+    const freshSignals = batch.accepted.filter((s) => !existingHashes.has(s.signalHash));
+    const dbDuplicateCount = batch.accepted.length - freshSignals.length;
+
+    const insertedCount = await db.telemetrySignals.insertBatch(freshSignals);
+
+    const touchedIds = new Set(freshSignals.map((s) => s.customerId));
+    const updatedCustomers: Customer[] = [];
+    for (const c of wsCustomers) {
+      if (!touchedIds.has(c.id)) continue;
+      const customerSignals = await db.telemetrySignals.listByWorkspace(workspaceId, { customerId: c.id, limit: 200 });
+      const merged = applyUnifiedSignalsToCustomer(c, customerSignals);
+      const scored = computeAnalyticsAwareRiskScore(merged);
+      updatedCustomers.push({
+        ...merged,
+        riskScore: scored.riskScore ?? 0,
+        risk_score: scored.riskScore ?? 0,
+        riskCategory: scored.riskCategory,
+        riskConfidence: scored.riskConfidence,
+        topFactors: scored.topFactors,
+        riskDimensions: scored.riskDimensions,
+        trendDirection: scored.trendDirection,
+        scoringModelVersion: scored.scoringModelVersion
+      });
+    }
+
+    if (updatedCustomers.length > 0) {
+      await upsertSyncedWorkspaceCustomers(workspaceId, updatedCustomers, fbCtx);
+    }
+
+    return res.json({
+      success: true,
+      insertedCount,
+      deduplicatedCount: batch.deduplicatedCount + dbDuplicateCount,
+      rejectedAggregateCount: batch.rejectedAggregateCount,
+      unmatchedIdentityCount: batch.unmatchedIdentityCount,
+      invalidCount: batch.invalidCount,
+      updatedCustomerCount: updatedCustomers.length,
+      reasons: batch.reasons.slice(0, 20)
+    });
+  } catch (err: any) {
+    return res.status(400).json({
+      success: false,
+      error: sanitizeErrorMessage(err?.message || 'Failed to ingest telemetry signals.')
     });
   }
 });
@@ -14150,7 +14448,10 @@ app.post('/api/messages/send', requireAuth, messagingLimiter, async (req, res) =
       subject,
       content,
       customerId,
-      customerName
+      customerName,
+      templateName,
+      templateLanguage,
+      templateParams
     } = req.body;
 
     if (!messageId || !channel || !content) {
@@ -14291,16 +14592,15 @@ app.post('/api/messages/send', requireAuth, messagingLimiter, async (req, res) =
               'Authorization': `Bearer ${waCfg.accessToken}`,
               'Content-Type': 'application/json'
             },
-            body: JSON.stringify({
-              messaging_product: 'whatsapp',
-              recipient_type: 'individual',
-              to: phoneValidation.normalized,
-              type: 'text',
-              text: {
-                preview_url: false,
-                body: content
-              }
-            })
+            body: JSON.stringify(
+              buildWhatsAppOutboundPayload({
+                toNormalized: phoneValidation.normalized,
+                textBody: String(content),
+                templateName: typeof templateName === 'string' && templateName.trim() ? templateName.trim() : undefined,
+                templateLanguage: typeof templateLanguage === 'string' && templateLanguage.trim() ? templateLanguage.trim() : 'en_US',
+                templateParams: Array.isArray(templateParams) ? templateParams.map((p) => String(p)) : undefined
+              })
+            )
           });
 
           const waData = await waRes.json().catch(() => ({}));

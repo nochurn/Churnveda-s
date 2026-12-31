@@ -20,8 +20,23 @@ export interface RiskFactor {
   factor: string;
   points: number;
   description: string;
-  category: 'payment' | 'usage' | 'support' | 'engagement';
+  category: 'payment' | 'usage' | 'support' | 'engagement' | 'behavioral';
+  source?: string;
+  evidenceRef?: string;
+  freshness?: 'current' | 'stale' | 'unknown';
+  eventTimestamp?: string | null;
 }
+
+export interface RiskDimensions {
+  behavioral: number | null;
+  support: number | null;
+  billing: number | null;
+  productUsage: number | null;
+  engagement: number | null;
+  urgency: number; // 0-100 separate urgency index (renewal + acute triggers)
+}
+
+export type HealthTrendDirection = 'improving' | 'stable' | 'declining' | 'insufficient_data';
 
 export interface ChurnProbability {
   day30: number; // percentage e.g. 72%
@@ -138,6 +153,9 @@ export interface Customer {
   missingSignals?: string[];
   behavioralBaselineContext?: string;
   telemetryCompletenessPercent?: number;
+  riskDimensions?: RiskDimensions;
+  trendDirection?: HealthTrendDirection;
+  scoringModelVersion?: string;
   analyticsSummary?: {
     providerId: string;
     totalEventsCurrent: number;
@@ -345,12 +363,22 @@ export interface ManualCustomerInput {
 
 export type IntegrationCategoryKey = 'billing' | 'communication' | 'analytics' | 'behavior' | 'crm' | 'support' | 'usage' | 'engagement' | 'database';
 
-export type IntegrationConnectionState = 'connected' | 'not_connected' | 'error' | 'coming_soon';
+export type IntegrationConnectionState =
+  | 'live'
+  | 'connected'
+  | 'not_connected'
+  | 'beta'
+  | 'coming_soon'
+  | 'error'
+  | 'syncing';
 
 export interface IntegrationStatus {
   id:
     | 'stripe'
     | 'razorpay'
+    | 'cashfree'
+    | 'neon_postgres'
+    | 'firebase_firestore'
     | 'gmail'
     | 'whatsapp'
     | 'resend'
@@ -360,6 +388,7 @@ export interface IntegrationStatus {
     | 'ga4'
     | 'clarity'
     | 'intercom'
+    | 'freshdesk'
     | 'hubspot'
     | 'zendesk'
     | 'crisp'
@@ -371,11 +400,14 @@ export interface IntegrationStatus {
   description: string;
   dataImported?: string;
   benefit?: string;
-  connectionType?: 'oauth' | 'api_key' | 'workspace_google' | 'platform_channel' | 'coming_soon';
+  connectionType?: 'oauth' | 'api_key' | 'workspace_google' | 'platform_channel' | 'infrastructure' | 'coming_soon';
   status?: IntegrationConnectionState;
   isConnected: boolean;
   recommended?: boolean;
   accountLabel?: string | null;
+  authStatus?: 'authenticated' | 'unauthenticated' | 'platform_managed' | 'error' | 'unavailable';
+  permissionsRequired?: string[];
+  availableDataTypes?: string[];
   lastError?: string | null;
   webhookStatus?: string | null;
   lastSyncAt: string | null;
@@ -383,6 +415,46 @@ export interface IntegrationStatus {
   syncFrequency: 'Every 24 Hours' | 'Real-time' | 'Manual';
   statusText: string;
   isFallbackCatalog?: boolean;
+}
+
+export type UnifiedSignalKey =
+  | 'last_active_date'
+  | 'login_frequency'
+  | 'feature_usage_frequency'
+  | 'usage_decline_percentage'
+  | 'important_feature_adoption'
+  | 'session_activity'
+  | 'support_ticket_frequency'
+  | 'repeated_unresolved_issues'
+  | 'billing_failures'
+  | 'payment_status'
+  | 'renewal_date'
+  | 'engagement_trend';
+
+export interface UnifiedCustomerSignal {
+  id: string;
+  workspaceId: string;
+  customerId: string;
+  sourceIntegration: string;
+  signalKey: UnifiedSignalKey;
+  signalValue: string | number | boolean | null;
+  numericValue: number | null;
+  eventTimestamp: string;
+  ingestionTimestamp: string;
+  freshness: 'current' | 'stale' | 'unknown';
+  confidence: 'measured' | 'calculated' | 'manual' | 'unavailable';
+  evidenceRef: string;
+  identityMatchMethod: 'email' | 'customer_id' | 'verified_domain' | 'manual' | 'unmatched';
+  signalHash: string;
+}
+
+export interface WhatsAppTemplateItem {
+  id: string;
+  name: string;
+  status: string;
+  category: string;
+  language: string;
+  bodyText?: string;
 }
 
 export interface DailyAlert {
@@ -731,6 +803,11 @@ export interface Top5CustomerPriority {
   emailDraftStatus?: MessageStatus;
   emailContentSource?: 'generated' | 'user_edited';
   messageStatus: MessageStatus;
+  riskDimensions?: RiskDimensions;
+  trendDirection?: HealthTrendDirection;
+  signalsChanged?: string[];
+  renewalSituation?: string;
+  humanApprovalStatus?: 'awaiting_approval' | 'approved' | 'revoked' | 'rejected' | 'sent';
 }
 
 export interface WeeklyAttentionBrief {

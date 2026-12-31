@@ -127,7 +127,7 @@ async function migrate() {
       await pool.query(
         `INSERT INTO billing_plans (
           id, name, tier, billing_cycle, amount_paise, amount_inr, currency, razorpay_plan_id, is_active, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true, NOW(), NOW())
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), NOW())
         ON CONFLICT (id) DO UPDATE SET
           name = EXCLUDED.name,
           amount_paise = EXCLUDED.amount_paise,
@@ -135,7 +135,7 @@ async function migrate() {
           razorpay_plan_id = EXCLUDED.razorpay_plan_id,
           is_active = EXCLUDED.is_active,
           updated_at = NOW()`,
-        [plan.id, plan.name, plan.tier, plan.billing_cycle, plan.amount_paise, plan.amount_inr, plan.currency, plan.razorpay_plan_id]
+        [plan.id, plan.name, plan.tier, plan.billing_cycle, plan.amount_paise, plan.amount_inr, plan.currency, plan.razorpay_plan_id, Boolean(plan.is_active)]
       );
     }
     console.log(`✅ [Churnveda Migration] Seeded/updated ${plansToSeed.length} authoritative billing plans.`);

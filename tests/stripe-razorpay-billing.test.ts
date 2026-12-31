@@ -90,7 +90,7 @@ describe('Churnveda — Integrations Catalog, Tenant Crypto & Stripe Webhook Sec
     }
   });
 
-  test('1. Integrations catalog returns all 13 active SaaS providers (Razorpay removed) with honest disconnected/coming_soon states', async () => {
+  test('1. Integrations catalog returns all 17 providers (Razorpay removed) with honest disconnected/coming_soon states', async () => {
     assert.ok(ownerToken, 'Owner token must be present');
     const res = await fetch(`${testBaseUrl}/api/integrations`, {
       headers: { Authorization: `Bearer ${ownerToken}` }
@@ -98,7 +98,7 @@ describe('Churnveda — Integrations Catalog, Tenant Crypto & Stripe Webhook Sec
     assert.equal(res.status, 200);
     const list = await res.json();
     assert.ok(Array.isArray(list));
-    assert.equal(list.length, 13);
+    assert.equal(list.length, 17);
 
     const stripeItem = list.find((i: any) => i.id === 'stripe');
     const rzpItem = list.find((i: any) => i.id === 'razorpay');
@@ -139,9 +139,9 @@ describe('Churnveda — Integrations Catalog, Tenant Crypto & Stripe Webhook Sec
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerToken}` }
     });
-    assert.equal(connectStripeRes.status, 400);
+    assert.equal(connectStripeRes.status, 501);
     const connectStripeBody = await connectStripeRes.json();
-    assert.equal(connectStripeBody.code, 'STRIPE_PLATFORM_NOT_CONFIGURED');
+    assert.equal(connectStripeBody.code, 'COMING_SOON');
 
     const connectRzpRemoved = await fetch(`${testBaseUrl}/api/integrations/razorpay/connect`, {
       method: 'POST',

@@ -510,14 +510,14 @@ export const DEFAULT_INTEGRATIONS: IntegrationStatus[] = [
     description: 'One-click Stripe Connect sync for SaaS subscriptions, MRR, failed invoices, and renewal dates.',
     dataImported: 'Customers, subscriptions, invoices, cancellations, renewal dates, and payment failures',
     benefit: 'Automatically surface revenue at risk, past-due renewals, and payment failure churn signals.',
-    connectionType: 'oauth',
-    recommended: true,
-    status: 'not_connected',
+    connectionType: 'coming_soon',
+    recommended: false,
+    status: 'coming_soon',
     isConnected: false,
     lastSyncAt: null,
     syncedRecordsCount: 0,
     syncFrequency: 'Real-time',
-    statusText: 'Not Connected',
+    statusText: 'Coming Soon',
     isFallbackCatalog: true
   },
   {
@@ -719,14 +719,14 @@ export const DEFAULT_INTEGRATIONS: IntegrationStatus[] = [
     description: 'Track escalated support tickets, SLA breaches, and CSAT ratings.',
     dataImported: 'Support tickets, priority escalations, and customer satisfaction feedback',
     benefit: 'Automatically elevate churn risk when key accounts experience repeated support friction.',
-    connectionType: 'coming_soon',
+    connectionType: 'api_key',
     recommended: false,
-    status: 'coming_soon',
+    status: 'not_connected',
     isConnected: false,
     lastSyncAt: null,
     syncedRecordsCount: 0,
     syncFrequency: 'Every 24 Hours',
-    statusText: 'Coming Soon',
+    statusText: 'Not Connected',
     isFallbackCatalog: true
   },
   {
@@ -842,6 +842,117 @@ export async function connectIntercomIntegration(payload: {
     body: JSON.stringify(payload)
   });
   return parseJsonResponse(res, 'Failed to connect Intercom');
+}
+
+export async function connectFreshdeskIntegration(payload: {
+  domain: string;
+  apiKey: string;
+}): Promise<{ success: boolean; syncedCount: number; message: string; integrations: IntegrationStatus[] }> {
+  const res = await apiFetch('/api/integrations/freshdesk/connect', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  return parseJsonResponse(res, 'Failed to connect Freshdesk');
+}
+
+export async function connectZendeskIntegration(payload: {
+  subdomain: string;
+  email: string;
+  apiToken: string;
+}): Promise<{ success: boolean; syncedCount: number; message: string; integrations: IntegrationStatus[] }> {
+  const res = await apiFetch('/api/integrations/zendesk/connect', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  return parseJsonResponse(res, 'Failed to connect Zendesk');
+}
+
+export async function fetchWhatsAppTemplates(): Promise<{
+  success: boolean;
+  count: number;
+  approvedCount: number;
+  templates: Array<{
+    id: string;
+    name: string;
+    language: string;
+    category: string;
+    status: string;
+    bodyPreview?: string;
+  }>;
+}> {
+  const res = await apiFetch('/api/integrations/whatsapp/templates', {
+    method: 'GET',
+    headers: getAuthHeaders()
+  });
+  return parseJsonResponse(res, 'Failed to load WhatsApp message templates');
+}
+
+export async function fetchGmailServerStatus(): Promise<{
+  success: boolean;
+  provider: string;
+  authMode: string;
+  serverOAuthConfigured: boolean;
+  scopes: string[];
+  separateFromResend: boolean;
+  resendConfigured: boolean;
+  note: string;
+}> {
+  const res = await apiFetch('/api/integrations/gmail/status', {
+    method: 'GET',
+    headers: getAuthHeaders()
+  });
+  return parseJsonResponse(res, 'Failed to load Gmail integration status');
+}
+
+export async function fetchTelemetrySignals(params?: {
+  customerId?: string;
+  sourceIntegration?: string;
+  limit?: number;
+}): Promise<{ success: boolean; count: number; signals: any[] }> {
+  const qs = new URLSearchParams();
+  if (params?.customerId) qs.set('customerId', params.customerId);
+  if (params?.sourceIntegration) qs.set('sourceIntegration', params.sourceIntegration);
+  if (params?.limit) qs.set('limit', String(params.limit));
+  const res = await apiFetch(`/api/telemetry/signals${qs.toString() ? `?${qs.toString()}` : ''}`, {
+    method: 'GET',
+    headers: getAuthHeaders()
+  });
+  return parseJsonResponse(res, 'Failed to load unified telemetry signals');
+}
+
+export async function fetchTelemetrySummary(): Promise<{
+  success: boolean;
+  totalSignals: number;
+  coveredCustomerCount: number;
+  bySource: Record<string, number>;
+  byFreshness: Record<string, number>;
+  scoringModelVersion: string;
+}> {
+  const res = await apiFetch('/api/telemetry/summary', {
+    method: 'GET',
+    headers: getAuthHeaders()
+  });
+  return parseJsonResponse(res, 'Failed to load telemetry summary');
+}
+
+export async function ingestTelemetrySignals(signals: any[]): Promise<{
+  success: boolean;
+  insertedCount: number;
+  deduplicatedCount: number;
+  rejectedAggregateCount: number;
+  unmatchedIdentityCount: number;
+  invalidCount: number;
+  updatedCustomerCount: number;
+  reasons: string[];
+}> {
+  const res = await apiFetch('/api/telemetry/ingest', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ signals })
+  });
+  return parseJsonResponse(res, 'Failed to ingest telemetry signals');
 }
 
 export async function connectMixpanelIntegration(payload: {

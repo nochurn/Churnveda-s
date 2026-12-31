@@ -135,7 +135,7 @@ export function calculateDeterministicRiskScore(customer: Customer): number {
 
   if (paymentStatus === 'disputed') score += 40;
   else if (paymentStatus === 'failed') score += 36;
-  else if (paymentStatus === 'retried') score += 18;
+  else if (paymentStatus === 'retried') score += 12;
 
   if (openTickets >= 3) score += 20;
   else if (openTickets > 0) score += 10;
@@ -149,10 +149,14 @@ export function calculateDeterministicRiskScore(customer: Customer): number {
     score += 24;
   } else if (typeof customer.usageTrendPercentage === 'number' && customer.usageTrendPercentage <= -20) {
     score += 14;
+  } else if (typeof customer.usageTrendPercentage === 'number' && customer.usageTrendPercentage >= 15) {
+    score -= 6;
   }
 
   if (typeof customer.npsScore === 'number' && customer.npsScore <= 6) {
     score += 12;
+  } else if (typeof customer.npsScore === 'number' && customer.npsScore >= 9) {
+    score -= 4;
   }
 
   return Math.min(99, Math.max(5, score));

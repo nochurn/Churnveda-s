@@ -16,7 +16,7 @@
 
 import crypto from 'crypto';
 import { db, type DbOutboundQueueItem } from './db.ts';
-import { getEffectiveWhatsAppConfig, getEffectiveResendConfig } from './integrationsService.ts';
+import { getEffectiveWhatsAppConfig, getEffectiveResendConfig, buildWhatsAppOutboundPayload } from './integrationsService.ts';
 import { checkStagingEmailRecipientAllowed, checkStagingWhatsappRecipientAllowed } from './stagingGuard.ts';
 import { resolveCanonicalSiteUrl } from './supabaseServer.ts';
 
@@ -659,16 +659,15 @@ async function dispatchQueueItem(
           'Authorization': `Bearer ${token}`,
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({
-          messaging_product: 'whatsapp',
-          recipient_type: 'individual',
-          to: phoneValidation.normalized,
-          type: 'text',
-          text: {
-            preview_url: false,
-            body: item.content
-          }
-        })
+        body: JSON.stringify(
+          buildWhatsAppOutboundPayload({
+            toNormalized: phoneValidation.normalized,
+            textBody: item.content,
+            templateName: (item as any).templateName,
+            templateLanguage: (item as any).templateLanguage,
+            templateParams: (item as any).templateParams
+          })
+        )
       });
 
       const responseData = await response.json().catch(() => ({}));

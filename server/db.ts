@@ -20,7 +20,8 @@ import type {
   Customer,
   ImportHistoryRecord,
   FeatureAdoptionStatus,
-  AnalyticsSiteInsight
+  AnalyticsSiteInsight,
+  UnifiedCustomerSignal
 } from '../src/types.ts';
 import {
   isStagingRuntime,
@@ -591,7 +592,7 @@ let activeSchemaVersion: string | null = null;
 let lastDatabaseError: string | null = null;
 let initDatabasePromise: Promise<{ isPostgres: boolean; target: string }> | null = null;
 
-export const CURRENT_SCHEMA_VERSION = '2026_12_30_v5_telemetry_integrity';
+export const CURRENT_SCHEMA_VERSION = '2026_12_31_v6_unified_telemetry_signals';
 
 function toNullableInt(val: unknown): number | null {
   if (val === null || val === undefined || val === '') return null;
@@ -1859,6 +1860,25 @@ export async function runPostgresMigrations(
       );
       CREATE INDEX IF NOT EXISTS idx_analytics_site_ws ON analytics_site_insights(workspace_id);
 
+      CREATE TABLE IF NOT EXISTS unified_telemetry_signals (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        customer_id TEXT NOT NULL,
+        source_integration TEXT NOT NULL,
+        signal_key TEXT NOT NULL,
+        signal_value TEXT,
+        numeric_value DOUBLE PRECISION,
+        event_timestamp TIMESTAMPTZ NOT NULL,
+        ingestion_timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        freshness TEXT NOT NULL DEFAULT 'current',
+        confidence TEXT NOT NULL DEFAULT 'measured',
+        evidence_ref TEXT NOT NULL,
+        identity_match_method TEXT NOT NULL DEFAULT 'customer_id',
+        signal_hash TEXT NOT NULL,
+        CONSTRAINT unique_pg_ws_signal_hash UNIQUE (workspace_id, signal_hash)
+      );
+      CREATE INDEX IF NOT EXISTS idx_telemetry_sig_ws_cust ON unified_telemetry_signals(workspace_id, customer_id, event_timestamp DESC);
+
       CREATE TABLE IF NOT EXISTS early_access_profiles (
         id TEXT PRIMARY KEY,
         workspace_id TEXT UNIQUE NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -2002,7 +2022,7 @@ export async function runPostgresMigrations(
               'unsubscribed_contacts', 'scheduler_settings', 'owner_briefs', 'outbound_messages_log',
               'retention_messages', 'outbound_queue_items', 'outbound_send_attempts',
               'workspace_integration_connections', 'analytics_customer_metrics',
-              'analytics_feature_usage', 'analytics_site_insights'
+              'analytics_feature_usage', 'analytics_site_insights', 'unified_telemetry_signals'
             ])
         LOOP
           EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', tbl);
@@ -2377,6 +2397,25 @@ function runSqliteMigrations(db: DatabaseSync) {
       synced_at TEXT NOT NULL,
       UNIQUE(workspace_id, provider_id)
     );
+
+    CREATE TABLE IF NOT EXISTS unified_telemetry_signals (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      customer_id TEXT NOT NULL,
+      source_integration TEXT NOT NULL,
+      signal_key TEXT NOT NULL,
+      signal_value TEXT,
+      numeric_value REAL,
+      event_timestamp TEXT NOT NULL,
+      ingestion_timestamp TEXT NOT NULL,
+      freshness TEXT NOT NULL DEFAULT 'current',
+      confidence TEXT NOT NULL DEFAULT 'measured',
+      evidence_ref TEXT NOT NULL,
+      identity_match_method TEXT NOT NULL DEFAULT 'customer_id',
+      signal_hash TEXT NOT NULL,
+      UNIQUE(workspace_id, signal_hash)
+    );
+    CREATE INDEX IF NOT EXISTS idx_telemetry_sig_ws_cust ON unified_telemetry_signals(workspace_id, customer_id, event_timestamp);
 
     CREATE TABLE IF NOT EXISTS early_access_profiles (
       id TEXT PRIMARY KEY,
@@ -6967,6 +7006,124 @@ export const db = {
     }
   },
 
+  telemetrySignals: {
+    async listExistingHashes(workspaceId: string, hashes: string[]): Promise<Set<string>> {
+      if (!hashes.length) return new Set();
+      if (!databaseInitialized) await initDatabase();
+      if (isPostgresActive && pgPool) {
+        const res = await pgPool.query(
+          'SELECT signal_hash FROM unified_telemetry_signals WHERE workspace_id = $1 AND signal_hash = ANY($2::text[])',
+          [workspaceId, hashes]
+        );
+        return new Set(res.rows.map((r: any) => String(r.signal_hash)));
+      }
+      const placeholders = hashes.map(() => '?').join(',');
+      const rows = sqliteDb!.prepare(
+        `SELECT signal_hash FROM unified_telemetry_signals WHERE workspace_id = ? AND signal_hash IN (${placeholders})`
+      ).all(workspaceId, ...hashes) as Array<{ signal_hash: string }>;
+      return new Set(rows.map((r) => String(r.signal_hash)));
+    },
+
+    async insertBatch(signals: UnifiedCustomerSignal[]): Promise<number> {
+      if (!signals.length) return 0;
+      if (!databaseInitialized) await initDatabase();
+      let inserted = 0;
+      if (isPostgresActive && pgPool) {
+        for (const s of signals) {
+          const res = await pgPool.query(
+            `INSERT INTO unified_telemetry_signals (
+              id, workspace_id, customer_id, source_integration, signal_key,
+              signal_value, numeric_value, event_timestamp, ingestion_timestamp,
+              freshness, confidence, evidence_ref, identity_match_method, signal_hash
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+            ON CONFLICT (workspace_id, signal_hash) DO NOTHING`,
+            [
+              s.id, s.workspaceId, s.customerId, s.sourceIntegration, s.signalKey,
+              s.signalValue === null || s.signalValue === undefined ? null : String(s.signalValue),
+              s.numericValue, s.eventTimestamp, s.ingestionTimestamp,
+              s.freshness, s.confidence, s.evidenceRef, s.identityMatchMethod, s.signalHash
+            ]
+          );
+          inserted += res.rowCount || 0;
+        }
+        return inserted;
+      }
+      const stmt = sqliteDb!.prepare(
+        `INSERT OR IGNORE INTO unified_telemetry_signals (
+          id, workspace_id, customer_id, source_integration, signal_key,
+          signal_value, numeric_value, event_timestamp, ingestion_timestamp,
+          freshness, confidence, evidence_ref, identity_match_method, signal_hash
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+      );
+      for (const s of signals) {
+        const info = stmt.run(
+          s.id, s.workspaceId, s.customerId, s.sourceIntegration, s.signalKey,
+          s.signalValue === null || s.signalValue === undefined ? null : String(s.signalValue),
+          s.numericValue, s.eventTimestamp, s.ingestionTimestamp,
+          s.freshness, s.confidence, s.evidenceRef, s.identityMatchMethod, s.signalHash
+        );
+        inserted += Number(info.changes || 0);
+      }
+      return inserted;
+    },
+
+    async listByWorkspace(
+      workspaceId: string,
+      opts?: { customerId?: string; sourceIntegration?: string; limit?: number }
+    ): Promise<UnifiedCustomerSignal[]> {
+      if (!databaseInitialized) await initDatabase();
+      const limit = Math.min(Math.max(1, Number(opts?.limit || 100)), 500);
+      const mapRow = (r: any): UnifiedCustomerSignal => ({
+        id: String(r.id),
+        workspaceId: String(r.workspace_id),
+        customerId: String(r.customer_id),
+        sourceIntegration: String(r.source_integration),
+        signalKey: r.signal_key,
+        signalValue: r.numeric_value !== null && r.numeric_value !== undefined ? Number(r.numeric_value) : r.signal_value,
+        numericValue: r.numeric_value !== null && r.numeric_value !== undefined ? Number(r.numeric_value) : null,
+        eventTimestamp: r.event_timestamp instanceof Date ? r.event_timestamp.toISOString() : String(r.event_timestamp),
+        ingestionTimestamp: r.ingestion_timestamp instanceof Date ? r.ingestion_timestamp.toISOString() : String(r.ingestion_timestamp),
+        freshness: r.freshness,
+        confidence: r.confidence,
+        evidenceRef: String(r.evidence_ref),
+        identityMatchMethod: r.identity_match_method,
+        signalHash: String(r.signal_hash)
+      });
+
+      if (isPostgresActive && pgPool) {
+        const params: any[] = [workspaceId];
+        let sql = 'SELECT * FROM unified_telemetry_signals WHERE workspace_id = $1';
+        if (opts?.customerId) {
+          params.push(opts.customerId);
+          sql += ` AND customer_id = $${params.length}`;
+        }
+        if (opts?.sourceIntegration) {
+          params.push(opts.sourceIntegration);
+          sql += ` AND source_integration = $${params.length}`;
+        }
+        params.push(limit);
+        sql += ` ORDER BY event_timestamp DESC LIMIT $${params.length}`;
+        const res = await pgPool.query(sql, params);
+        return res.rows.map(mapRow);
+      }
+
+      const params: any[] = [workspaceId];
+      let sql = 'SELECT * FROM unified_telemetry_signals WHERE workspace_id = ?';
+      if (opts?.customerId) {
+        params.push(opts.customerId);
+        sql += ' AND customer_id = ?';
+      }
+      if (opts?.sourceIntegration) {
+        params.push(opts.sourceIntegration);
+        sql += ' AND source_integration = ?';
+      }
+      params.push(limit);
+      sql += ' ORDER BY event_timestamp DESC LIMIT ?';
+      const rows = sqliteDb!.prepare(sql).all(...params) as any[];
+      return rows.map(mapRow);
+    }
+  },
+
   analytics: {
     async replaceProviderUsageData(
       workspaceId: string,
@@ -7761,6 +7918,7 @@ export const db = {
           await del('analytics_customer_metrics', 'DELETE FROM analytics_customer_metrics WHERE workspace_id = $1', [workspaceId]);
           await del('analytics_feature_usage', 'DELETE FROM analytics_feature_usage WHERE workspace_id = $1', [workspaceId]);
           await del('analytics_site_insights', 'DELETE FROM analytics_site_insights WHERE workspace_id = $1', [workspaceId]);
+          await del('unified_telemetry_signals', 'DELETE FROM unified_telemetry_signals WHERE workspace_id = $1', [workspaceId]);
           await del('early_access_profiles', 'DELETE FROM early_access_profiles WHERE workspace_id = $1', [workspaceId]);
           await del('customer_feedback_items', 'DELETE FROM customer_feedback_items WHERE workspace_id = $1', [workspaceId]);
           await del('audit_logs', 'DELETE FROM audit_logs WHERE workspace_id = $1 OR actor_id = $2', [workspaceId, userId]);
@@ -7798,6 +7956,7 @@ export const db = {
         delSqlite('analytics_customer_metrics', 'DELETE FROM analytics_customer_metrics WHERE workspace_id = ?', workspaceId);
         delSqlite('analytics_feature_usage', 'DELETE FROM analytics_feature_usage WHERE workspace_id = ?', workspaceId);
         delSqlite('analytics_site_insights', 'DELETE FROM analytics_site_insights WHERE workspace_id = ?', workspaceId);
+        delSqlite('unified_telemetry_signals', 'DELETE FROM unified_telemetry_signals WHERE workspace_id = ?', workspaceId);
         delSqlite('early_access_profiles', 'DELETE FROM early_access_profiles WHERE workspace_id = ?', workspaceId);
         delSqlite('customer_feedback_items', 'DELETE FROM customer_feedback_items WHERE workspace_id = ?', workspaceId);
         delSqlite('audit_logs', 'DELETE FROM audit_logs WHERE workspace_id = ? OR actor_id = ?', workspaceId, userId);

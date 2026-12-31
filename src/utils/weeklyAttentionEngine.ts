@@ -915,7 +915,25 @@ export function buildWeeklyAttentionBrief(params: {
       emailDraft,
       emailDraftStatus,
       emailContentSource,
-      messageStatus
+      messageStatus,
+      riskDimensions: customer.riskDimensions,
+      trendDirection: customer.trendDirection,
+      signalsChanged: evidence.evidencePoints.slice(0, 4),
+      renewalSituation: (() => {
+        const renewalDays = resolveRenewalDaysLeft(customer);
+        if (renewalDays === null) return 'No renewal date connected';
+        if (renewalDays < 0) return `Renewal overdue by ${Math.abs(renewalDays)}d`;
+        if (renewalDays === 0) return 'Renewal due today';
+        return `Renews in ${renewalDays}d`;
+      })(),
+      humanApprovalStatus:
+        messageStatus === 'sent'
+          ? 'sent'
+          : messageStatus === 'approved'
+          ? 'approved'
+          : messageStatus === 'rejected'
+          ? 'rejected'
+          : 'awaiting_approval'
     };
 
     qualified.push({

@@ -45,6 +45,9 @@ import {
   connectWhatsAppIntegration,
   connectResendIntegration,
   connectIntercomIntegration,
+  connectFreshdeskIntegration,
+  connectZendeskIntegration,
+  fetchWhatsAppTemplates,
   connectMixpanelIntegration,
   fetchPostHogProjects,
   connectPostHogIntegration,
@@ -171,6 +174,11 @@ const CATEGORY_ORDER: Array<{ key: IntegrationCategoryKey; title: string; subtit
     key: 'support',
     title: 'Support & Feedback',
     subtitle: 'Escalate churn signals from helpdesk tickets and live chat.'
+  },
+  {
+    key: 'database',
+    title: 'Database & Persistence Infrastructure',
+    subtitle: 'Live health of primary relational and document persistence layers.'
   }
 ];
 
@@ -191,7 +199,7 @@ export const DataIntegrationView: React.FC<DataIntegrationViewProps> = ({
   const [hubTab, setHubTab] = useState<'catalog' | 'import'>(initialSection);
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'all' | 'recommended' | IntegrationCategoryKey>('all');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'connected' | 'not_connected' | 'error' | 'coming_soon'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'live' | 'connected' | 'not_connected' | 'beta' | 'syncing' | 'error' | 'coming_soon'>('all');
 
   // Gmail live Google Workspace auth state (memory-only token)
   const [gmailState, setGmailState] = useState<GmailConnectionState>({
@@ -224,6 +232,16 @@ export const DataIntegrationView: React.FC<DataIntegrationViewProps> = ({
   const [resendFromEmail, setResendFromEmail] = useState('Churnveda <onboarding@resend.dev>');
 
   const [intercomToken, setIntercomToken] = useState('');
+
+  const [freshdeskDomain, setFreshdeskDomain] = useState('');
+  const [freshdeskApiKey, setFreshdeskApiKey] = useState('');
+
+  const [zendeskSubdomain, setZendeskSubdomain] = useState('');
+  const [zendeskEmail, setZendeskEmail] = useState('');
+  const [zendeskApiToken, setZendeskApiToken] = useState('');
+
+  const [waTemplates, setWaTemplates] = useState<Array<{ id: string; name: string; language: string; category: string; status: string; bodyPreview?: string }>>([]);
+  const [waTemplatesLoading, setWaTemplatesLoading] = useState(false);
 
   const [mixpanelProjectId, setMixpanelProjectId] = useState('');
   const [mixpanelRegion, setMixpanelRegion] = useState<'us' | 'eu'>('us');
@@ -419,6 +437,8 @@ export const DataIntegrationView: React.FC<DataIntegrationViewProps> = ({
       return <AnalyticsBrandLogo providerId={id} className="w-7 h-7" />;
     }
     switch (id) {
+      case 'cashfree':
+        return <CreditCard className="w-5 h-5 text-emerald-700" />;
       case 'stripe':
         return <CreditCard className="w-5 h-5 text-indigo-700" />;
       case 'gmail':
@@ -431,10 +451,16 @@ export const DataIntegrationView: React.FC<DataIntegrationViewProps> = ({
         return <MessageSquare className="w-5 h-5 text-sky-700" />;
       case 'hubspot':
         return <Building2 className="w-5 h-5 text-orange-600" />;
+      case 'freshdesk':
+        return <LifeBuoy className="w-5 h-5 text-teal-700" />;
       case 'zendesk':
         return <LifeBuoy className="w-5 h-5 text-emerald-700" />;
       case 'crisp':
         return <MessageCircle className="w-5 h-5 text-blue-600" />;
+      case 'neon_postgres':
+        return <Database className="w-5 h-5 text-emerald-700" />;
+      case 'firebase_firestore':
+        return <Database className="w-5 h-5 text-amber-600" />;
       default:
         return <Database className="w-5 h-5 text-slate-600" />;
     }
@@ -447,6 +473,12 @@ export const DataIntegrationView: React.FC<DataIntegrationViewProps> = ({
     setWaBusinessAccountId('');
     setResendApiKey('');
     setIntercomToken('');
+    setFreshdeskDomain('');
+    setFreshdeskApiKey('');
+    setZendeskSubdomain('');
+    setZendeskEmail('');
+    setZendeskApiToken('');
+    setWaTemplates([]);
     setMixpanelProjectId('');
     setMixpanelRegion('us');
     setMixpanelUser('');
@@ -585,6 +617,61 @@ export const DataIntegrationView: React.FC<DataIntegrationViewProps> = ({
       setModalError(err?.message || 'Failed to connect Intercom.');
     } finally {
       setModalBusy(false);
+    }
+  };
+
+  const handleFreshdeskSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setModalBusy(true);
+    setModalError(null);
+    try {
+      const res = await connectFreshdeskIntegration({
+        domain: freshdeskDomain,
+        apiKey: freshdeskApiKey
+      });
+      if (onRefreshIntegrations) await onRefreshIntegrations();
+      if (onRefreshCustomers) await onRefreshCustomers();
+      if (onShowToast) onShowToast(res.message || 'Freshdesk connected.', 'success');
+      closeModal();
+    } catch (err: any) {
+      setModalError(err?.message || 'Failed to connect Freshdesk.');
+    } finally {
+      setModalBusy(false);
+    }
+  };
+
+  const handleZendeskSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setModalBusy(true);
+    setModalError(null);
+    try {
+      const res = await connectZendeskIntegration({
+        subdomain: zendeskSubdomain,
+        email: zendeskEmail,
+        apiToken: zendeskApiToken
+      });
+      if (onRefreshIntegrations) await onRefreshIntegrations();
+      if (onRefreshCustomers) await onRefreshCustomers();
+      if (onShowToast) onShowToast(res.message || 'Zendesk connected.', 'success');
+      closeModal();
+    } catch (err: any) {
+      setModalError(err?.message || 'Failed to connect Zendesk.');
+    } finally {
+      setModalBusy(false);
+    }
+  };
+
+  const handleLoadWhatsAppTemplates = async () => {
+    setWaTemplatesLoading(true);
+    setModalError(null);
+    try {
+      const res = await fetchWhatsAppTemplates();
+      setWaTemplates(res.templates || []);
+      if (onShowToast) onShowToast(`Loaded ${res.approvedCount} approved template(s).`, 'success');
+    } catch (err: any) {
+      setModalError(err?.message || 'Failed to load WhatsApp templates.');
+    } finally {
+      setWaTemplatesLoading(false);
     }
   };
 
@@ -995,6 +1082,30 @@ export const DataIntegrationView: React.FC<DataIntegrationViewProps> = ({
         </span>
       );
     }
+    if (item.status === 'live') {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700">
+          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+          <span>LIVE</span>
+        </span>
+      );
+    }
+    if (item.status === 'syncing') {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-700">
+          <RefreshCw className="w-3.5 h-3.5 text-blue-600 animate-spin" />
+          <span>Syncing</span>
+        </span>
+      );
+    }
+    if (item.status === 'beta') {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-700">
+          <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+          <span>Beta</span>
+        </span>
+      );
+    }
     if (item.status === 'connected' || item.isConnected) {
       return (
         <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700">
@@ -1007,7 +1118,7 @@ export const DataIntegrationView: React.FC<DataIntegrationViewProps> = ({
       return (
         <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-red-700">
           <AlertCircle className="w-3.5 h-3.5 text-red-600" />
-          <span>Connection Error</span>
+          <span>Error</span>
         </span>
       );
     }
@@ -1020,61 +1131,19 @@ export const DataIntegrationView: React.FC<DataIntegrationViewProps> = ({
   };
 
   const renderCardActions = (item: IntegrationStatus) => {
-    if (item.connectionType === 'coming_soon' || item.status === 'coming_soon') {
+    if (item.connectionType === 'coming_soon' || item.status === 'coming_soon' || item.id === 'stripe') {
       return (
         <span className="text-xs font-medium text-slate-400">
-          Planned integration · Available soon
+          Planned integration · Coming Soon
         </span>
       );
     }
 
-    if (item.id === 'stripe') {
-      if (item.isConnected) {
-        return (
-          <div className="flex items-center justify-between gap-2 w-full">
-            <div className="flex items-center gap-2">
-              <button
-                onClick={() => openModal('stripe')}
-                className="px-3 py-1.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5"
-              >
-                <Settings2 className="w-3.5 h-3.5" />
-                <span>Manage Connection</span>
-              </button>
-              <button
-                onClick={() => setDisconnectConfirmTarget(item)}
-                className="px-2.5 py-1.5 text-xs font-medium text-slate-500 hover:text-red-700 hover:bg-red-50 rounded-lg transition-colors cursor-pointer"
-              >
-                Disconnect
-              </button>
-            </div>
-            <button
-              onClick={() => onSyncOne('stripe')}
-              disabled={isSyncing}
-              className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-50 cursor-pointer"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-              <span>Sync Now</span>
-            </button>
-          </div>
-        );
-      }
-
+    if (item.connectionType === 'infrastructure') {
       return (
-        <div className="flex items-center justify-between gap-2 w-full">
-          <button
-            onClick={handleConnectStripe}
-            disabled={stripeConnecting}
-            className="px-4 py-2 bg-blue-900 hover:bg-blue-800 text-white rounded-lg text-xs font-semibold transition-colors flex items-center gap-2 disabled:opacity-60 cursor-pointer"
-          >
-            {stripeConnecting ? (
-              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <ExternalLink className="w-3.5 h-3.5" />
-            )}
-            <span>{stripeConnecting ? 'Connecting Stripe...' : 'Connect Stripe Account'}</span>
-          </button>
-          <span className="text-[11px] text-slate-500">1-click OAuth setup</span>
-        </div>
+        <span className="text-xs font-medium text-slate-600">
+          {item.isConnected ? 'Managed server-side infrastructure' : 'Requires server environment configuration'}
+        </span>
       );
     }
 
@@ -1384,9 +1453,12 @@ export const DataIntegrationView: React.FC<DataIntegrationViewProps> = ({
                 className="px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-700 cursor-pointer"
               >
                 <option value="all">All Statuses</option>
+                <option value="live">LIVE</option>
                 <option value="connected">Connected</option>
                 <option value="not_connected">Not Connected</option>
-                <option value="error">Connection Error</option>
+                <option value="beta">Beta</option>
+                <option value="syncing">Syncing</option>
+                <option value="error">Error</option>
                 <option value="coming_soon">Coming Soon</option>
               </select>
             </div>
@@ -1459,6 +1531,24 @@ export const DataIntegrationView: React.FC<DataIntegrationViewProps> = ({
                                 <span className="font-semibold text-slate-800">Why connect: </span>
                                 <span className="text-slate-600">{item.benefit || 'Powers churn detection and retention outreach.'}</span>
                               </div>
+                              {item.authStatus && (
+                                <div>
+                                  <span className="font-semibold text-slate-800">Auth status: </span>
+                                  <span className="text-slate-600">{item.authStatus}</span>
+                                </div>
+                              )}
+                              {item.availableDataTypes && item.availableDataTypes.length > 0 && (
+                                <div>
+                                  <span className="font-semibold text-slate-800">Data types: </span>
+                                  <span className="text-slate-600">{item.availableDataTypes.join(', ')}</span>
+                                </div>
+                              )}
+                              {item.permissionsRequired && item.permissionsRequired.length > 0 && (
+                                <div>
+                                  <span className="font-semibold text-slate-800">Permissions: </span>
+                                  <span className="text-slate-600">{item.permissionsRequired.join(', ')}</span>
+                                </div>
+                              )}
                             </div>
 
                             {/* Active Connection Metadata */}
@@ -2034,6 +2124,15 @@ export const DataIntegrationView: React.FC<DataIntegrationViewProps> = ({
                 />
               </div>
               <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={handleLoadWhatsAppTemplates}
+                  disabled={waTemplatesLoading}
+                  className="mr-auto px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg font-semibold flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                >
+                  {waTemplatesLoading && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                  <span>Load Approved Templates</span>
+                </button>
                 <button type="button" onClick={closeModal} className="px-3.5 py-2 text-slate-600 hover:bg-slate-100 rounded-lg font-semibold cursor-pointer">
                   Cancel
                 </button>
@@ -2046,6 +2145,20 @@ export const DataIntegrationView: React.FC<DataIntegrationViewProps> = ({
                   <span>Verify &amp; Connect</span>
                 </button>
               </div>
+              {waTemplates.length > 0 && (
+                <div className="pt-2 space-y-1.5 max-h-40 overflow-y-auto border-t border-slate-100">
+                  <p className="font-semibold text-slate-700">Message Templates ({waTemplates.length})</p>
+                  {waTemplates.map((tpl) => (
+                    <div key={`${tpl.id}-${tpl.name}`} className="p-2 bg-slate-50 border border-slate-200 rounded-lg text-[11px]">
+                      <div className="flex items-center justify-between font-semibold text-slate-800">
+                        <span>{tpl.name} ({tpl.language})</span>
+                        <span className={tpl.status === 'APPROVED' ? 'text-emerald-700' : 'text-amber-700'}>{tpl.status}</span>
+                      </div>
+                      {tpl.bodyPreview && <p className="text-slate-600 mt-0.5 line-clamp-2">{tpl.bodyPreview}</p>}
+                    </div>
+                  ))}
+                </div>
+              )}
             </form>
           </div>
         </div>
@@ -2153,6 +2266,137 @@ export const DataIntegrationView: React.FC<DataIntegrationViewProps> = ({
                 >
                   {modalBusy && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
                   <span>Verify &amp; Sync Threads</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* 6B. FRESHDESK CONNECT MODAL */}
+      {activeModalProvider === 'freshdesk' && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl border border-slate-200 max-w-lg w-full p-6 space-y-4 shadow-xl">
+            <div className="flex items-start justify-between border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2.5">
+                <LifeBuoy className="w-5 h-5 text-teal-700" />
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">Connect Freshdesk Support</h3>
+                  <p className="text-xs text-slate-500">Sync open &amp; pending helpdesk tickets by requester email</p>
+                </div>
+              </div>
+              <button onClick={closeModal} className="text-slate-400 hover:text-slate-600 p-1 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            {modalError && (
+              <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800">{modalError}</div>
+            )}
+            <form onSubmit={handleFreshdeskSubmit} className="space-y-3 text-xs">
+              <div>
+                <label className="font-semibold text-slate-700 block mb-1">Freshdesk Subdomain</label>
+                <input
+                  type="text"
+                  required
+                  value={freshdeskDomain}
+                  onChange={(e) => setFreshdeskDomain(e.target.value)}
+                  placeholder="yourcompany (or yourcompany.freshdesk.com)"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-xs"
+                />
+              </div>
+              <div>
+                <label className="font-semibold text-slate-700 block mb-1">Freshdesk API Key</label>
+                <input
+                  type="password"
+                  required
+                  value={freshdeskApiKey}
+                  onChange={(e) => setFreshdeskApiKey(e.target.value)}
+                  placeholder="API key from Freshdesk Profile Settings"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-xs"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+                <button type="button" onClick={closeModal} className="px-3.5 py-2 text-slate-600 hover:bg-slate-100 rounded-lg font-semibold cursor-pointer">
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={modalBusy}
+                  className="px-4 py-2 bg-blue-900 hover:bg-blue-800 text-white rounded-lg font-semibold flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                >
+                  {modalBusy && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                  <span>Verify &amp; Sync Tickets</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* 6C. ZENDESK CONNECT MODAL */}
+      {activeModalProvider === 'zendesk' && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl border border-slate-200 max-w-lg w-full p-6 space-y-4 shadow-xl">
+            <div className="flex items-start justify-between border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2.5">
+                <LifeBuoy className="w-5 h-5 text-emerald-700" />
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">Connect Zendesk Support</h3>
+                  <p className="text-xs text-slate-500">Sync open, pending &amp; escalated Zendesk tickets by requester email</p>
+                </div>
+              </div>
+              <button onClick={closeModal} className="text-slate-400 hover:text-slate-600 p-1 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            {modalError && (
+              <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800">{modalError}</div>
+            )}
+            <form onSubmit={handleZendeskSubmit} className="space-y-3 text-xs">
+              <div>
+                <label className="font-semibold text-slate-700 block mb-1">Zendesk Subdomain</label>
+                <input
+                  type="text"
+                  required
+                  value={zendeskSubdomain}
+                  onChange={(e) => setZendeskSubdomain(e.target.value)}
+                  placeholder="yourcompany (or yourcompany.zendesk.com)"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-xs"
+                />
+              </div>
+              <div>
+                <label className="font-semibold text-slate-700 block mb-1">Agent Email</label>
+                <input
+                  type="email"
+                  required
+                  value={zendeskEmail}
+                  onChange={(e) => setZendeskEmail(e.target.value)}
+                  placeholder="support@yourcompany.com"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs"
+                />
+              </div>
+              <div>
+                <label className="font-semibold text-slate-700 block mb-1">Zendesk API Token</label>
+                <input
+                  type="password"
+                  required
+                  value={zendeskApiToken}
+                  onChange={(e) => setZendeskApiToken(e.target.value)}
+                  placeholder="Token from Admin Center → Apps and integrations → Zendesk API"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono text-xs"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+                <button type="button" onClick={closeModal} className="px-3.5 py-2 text-slate-600 hover:bg-slate-100 rounded-lg font-semibold cursor-pointer">
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={modalBusy}
+                  className="px-4 py-2 bg-blue-900 hover:bg-blue-800 text-white rounded-lg font-semibold flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                >
+                  {modalBusy && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                  <span>Verify &amp; Sync Tickets</span>
                 </button>
               </div>
             </form>
